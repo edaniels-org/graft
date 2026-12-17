@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -45,24 +46,6 @@ func killTestCommandHolders(t *testing.T, dir string) {
 
 		if state.HolderPID > 0 && state.HolderPID != os.Getpid() {
 			errors.Unchecked(syscall.Kill(state.HolderPID, syscall.SIGKILL))
-		}
-	}
-}
-
-// waitForCondition polls check until it passes or ten seconds elapse.
-func waitForCondition(t *testing.T, what string, check func() bool) {
-	t.Helper()
-
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-
-	deadline := time.After(10 * time.Second)
-
-	for !check() {
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatalf("timed out waiting for %s", what)
 		}
 	}
 }
@@ -118,16 +101,30 @@ func killCommandOnDaemon(t *testing.T, client graftv1.GraftServiceClient, comman
 	_, err := client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
 	test.That(t, err, test.ShouldBeNil)
 
-	waitForCondition(t, "the command process to exit", func() bool {
-		return syscall.Kill(pid, 0) != nil
-	})
+	waitForProcessGone(t, pid)
 	waitForCommandState(t, client, func(infos []*graftv1.CommandInfo) bool {
-		return len(infos) == 1 && !infos[0].GetRunning()
+		// An attached client that received the exit status removes it.
+		return len(infos) == 0 || (len(infos) == 1 && !infos[0].GetRunning())
 	})
 }
 
 func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 	defaultArgv := []string{"sh", "-c", "echo ready; head -n 1; exit 7"}
+
+	// The daemons here share the test process, but a restarted daemon is a
+	// new process that its holders do not descend from. setsid -f detaches
+	// each holder from the test process the same way.
+	if setsidPath, err := exec.LookPath("setsid"); err == nil {
+		testBinary, err := os.Executable()
+		test.That(t, err, test.ShouldBeNil)
+
+		defaultHolderArgv := commandHolderArgv
+		commandHolderArgv = func(dir, id string) []string {
+			return append([]string{setsidPath, "-f", testBinary}, defaultHolderArgv(dir, id)[1:]...)
+		}
+
+		t.Cleanup(func() { commandHolderArgv = defaultHolderArgv })
+	}
 
 	// A port no one listens on, for the command that listens after adoption.
 	var listenConfig net.ListenConfig
@@ -141,7 +138,7 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		pty  bool
-		argv []string // defaultArgv when empty; must print "ready"
+		argv []string // defaultArgv when empty, and must print "ready"
 		// afterAdoption exercises the adopted command on the new daemon.
 		afterAdoption func(t *testing.T, client graftv1.GraftServiceClient, commandID string, pid int)
 	}{
@@ -193,6 +190,30 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 			afterAdoption: killCommandOnDaemon,
 		},
 		{
+			name: "kill reaches a command that does not read its stdin backlog",
+			pty:  false,
+			argv: []string{"sh", "-c", "echo ready; exec sleep 300"},
+			afterAdoption: func(t *testing.T, client graftv1.GraftServiceClient, commandID string, pid int) {
+				t.Helper()
+
+				attachClient, _ := attachCommandOnDaemon(t, client, commandID, 0)
+
+				// Far more than the pipes and sockets on the way can buffer.
+				go func() {
+					chunk := make([]byte, 64<<10)
+					for range 256 {
+						if attachClient.Send(&graftv1.RunCommandRequest{
+							Data: &graftv1.RunCommandRequest_Stdin{Stdin: chunk},
+						}) != nil {
+							return
+						}
+					}
+				}()
+
+				killCommandOnDaemon(t, client, commandID, pid)
+			},
+		},
+		{
 			name: "ports the command listens on are watched",
 			pty:  false,
 			argv: []string{
@@ -202,6 +223,10 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 			},
 			afterAdoption: func(t *testing.T, client graftv1.GraftServiceClient, commandID string, pid int) {
 				t.Helper()
+
+				if runtime.GOOS != osLinux {
+					t.Skip("port watching reads /proc")
+				}
 
 				watchClient, err := client.WatchPorts(t.Context(), &graftv1.WatchPortsRequest{})
 				test.That(t, err, test.ShouldBeNil)
@@ -249,18 +274,29 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 
 			pid := managed.PID()
 
-			// A daemon that crashes leaves commands.json behind, and the next
-			// daemon kills every process group listed there. A command the
-			// daemon spawns itself makes it write the file.
-			ownedClient, _, _ := startCommandOnDaemon(t, firstClient, "true",
-				graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL)
-			test.That(t, recvExitStatus(t, ownedClient), test.ShouldEqual, 0)
-
-			stateRd, err := os.ReadFile(firstDaemon.cmdRegistry.statePath)
+			// Other users cannot reach holder sockets, not even between bind
+			// and chmod.
+			holderDirInfo, err := os.Stat(firstDaemon.cmdRegistry.holderDir)
 			test.That(t, err, test.ShouldBeNil)
-			test.That(t, string(stateRd), test.ShouldNotContainSubstring, commandID)
+			test.That(t, holderDirInfo.Mode().Perm(), test.ShouldEqual, os.FileMode(0o700))
 
 			stopFirstDaemon()
+
+			// The stopped daemon lists the command as held, so a daemon without
+			// command holders terminates it like any other leftover while the
+			// next daemon here leaves it to adoption.
+			stateRd, err := os.ReadFile(firstDaemon.cmdRegistry.statePath)
+			test.That(t, err, test.ShouldBeNil)
+
+			var entries []commandStateEntry
+			test.That(t, json.Unmarshal(stateRd, &entries), test.ShouldBeNil)
+			test.That(t, entries, test.ShouldResemble, []commandStateEntry{{
+				ID:            commandID,
+				PID:           pid,
+				StartedAtUnix: before[0].GetStartedAtUnix(),
+				Display:       before[0].GetCommand(),
+				Held:          true,
+			}})
 
 			test.That(t, syscall.Kill(pid, 0), test.ShouldBeNil)
 
@@ -284,11 +320,11 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 			// and exits.
 			holderState := commandHolderFiles(firstDaemon.cmdRegistry.holderDir, commandID).state
 
-			waitForCondition(t, "the holder to remove its state file", func() bool {
+			test.That(t, waitFor(t, func() bool {
 				_, statErr := os.Stat(holderState)
 
 				return os.IsNotExist(statErr)
-			})
+			}), test.ShouldBeNil)
 		})
 	}
 }
@@ -321,14 +357,34 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 			filesKept: true,
 		},
 		{
-			name: "holder process gone",
+			name: "holder process gone, its command group terminated",
 			setup: func(t *testing.T, dir string) string {
 				t.Helper()
 
 				exited := exec.CommandContext(t.Context(), "true")
 				test.That(t, exited.Run(), test.ShouldBeNil)
 
-				writeTestHolderState(t, dir, "gone0001", exited.Process.Pid)
+				// The command the dead holder ran, still alive in its own group.
+				orphan, err := ExecuteLocalCommand(t.Context(), []string{"sleep", "300"}, false, false, false)
+				test.That(t, err, test.ShouldBeNil)
+
+				orphanDone := make(chan struct{})
+
+				go func() {
+					errors.UncheckedValue(orphan.Wait())
+					close(orphanDone)
+				}()
+
+				t.Cleanup(func() {
+					select {
+					case <-orphanDone:
+					case <-time.After(10 * time.Second):
+						t.Error("the orphaned command group was not terminated")
+						errors.Unchecked(orphan.Signal(SignalKill))
+					}
+				})
+
+				writeTestHolderState(t, dir, "gone0001", exited.Process.Pid, orphan.PID())
 
 				return "gone0001"
 			},
@@ -347,7 +403,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 					errors.Unchecked(alive.Wait())
 				})
 
-				writeTestHolderState(t, dir, "mute0001", alive.Process.Pid)
+				writeTestHolderState(t, dir, "mute0001", alive.Process.Pid, 0)
 
 				return "mute0001"
 			},
@@ -360,7 +416,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 				t.Helper()
 
 				serveTestHolderWelcome(t, commandHolderFiles(dir, "newv0001").socket, holderProtocolVersion+1)
-				writeTestHolderState(t, dir, "newv0001", os.Getpid())
+				writeTestHolderState(t, dir, "newv0001", os.Getpid(), 0)
 
 				return "newv0001"
 			},
@@ -403,8 +459,9 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 	}
 }
 
-// writeTestHolderState writes a holder state file and log for a holder pid.
-func writeTestHolderState(t *testing.T, dir, id string, holderPID int) {
+// writeTestHolderState writes a holder state file and log for a holder pid
+// and its command pid.
+func writeTestHolderState(t *testing.T, dir, id string, holderPID, pid int) {
 	t.Helper()
 
 	files := commandHolderFiles(dir, id)
@@ -412,6 +469,7 @@ func writeTestHolderState(t *testing.T, dir, id string, holderPID int) {
 		Version:   holderProtocolVersion,
 		ID:        id,
 		HolderPID: holderPID,
+		PID:       pid,
 		Display:   "test",
 	}), test.ShouldBeNil)
 	test.That(t, os.WriteFile(files.log, nil, 0o600), test.ShouldBeNil)

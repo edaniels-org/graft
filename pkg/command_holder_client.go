@@ -52,8 +52,8 @@ func selfExecutablePath() string {
 // spawnCommandHolder starts a holder process for the command id in dir,
 // waits until it reports the command started, and connects to it.
 func spawnCommandHolder(dir, id string, launch holderLaunch) (*holderProcess, error) {
-	if err := os.MkdirAll(dir, DirPerms); err != nil {
-		return nil, errors.Wrap(err)
+	if err := mkdirPrivate(dir); err != nil {
+		return nil, err
 	}
 
 	launchJSON, err := json.Marshal(launch)
@@ -76,13 +76,13 @@ func spawnCommandHolder(dir, id string, launch holderLaunch) (*holderProcess, er
 	defer readyR.Close()
 
 	argv := commandHolderArgv(dir, id)
-	holderCmd := exec.Command(argv[0], argv[1:]...) //nolint:gosec,noctx // our own binary; outlives any context
+	holderCmd := exec.Command(argv[0], argv[1:]...) //nolint:gosec,noctx // our own binary, which outlives any context
 	holderCmd.Args[0] = Name
 	holderCmd.Stdin = bytes.NewReader(launchJSON)
 	holderCmd.Stdout = readyW
 	holderCmd.Stderr = logFile
-	// Its own session: a daemon exit, a kill of the daemon's process group,
-	// or a hangup of the daemon's terminal must not reach the holder.
+	// The holder gets its own session, so a daemon exit, a kill of the
+	// daemon's process group, or a hangup of its terminal cannot reach it.
 	holderCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	startErr := holderCmd.Start()
@@ -98,6 +98,7 @@ func spawnCommandHolder(dir, id string, launch holderLaunch) (*holderProcess, er
 
 	if err := readHolderReady(readyR); err != nil {
 		errors.Unchecked(holderCmd.Process.Kill())
+		removeHolderFiles(files)
 
 		return nil, err
 	}
@@ -105,7 +106,14 @@ func spawnCommandHolder(dir, id string, launch holderLaunch) (*holderProcess, er
 	return dialCommandHolder(files.socket)
 }
 
-// readHolderReady reads a new holder's ready line: nil for "ok", the holder's
+// mkdirPrivate creates dir, accessible to its owner only, if it does not
+// exist. Sockets bound inside it are unreachable for other users in the
+// moment between bind and chmod.
+func mkdirPrivate(dir string) error {
+	return errors.Wrap(os.MkdirAll(dir, 0o700))
+}
+
+// readHolderReady reads a new holder's ready line and returns nil for "ok", the holder's
 // reason for "error: <reason>", or an error if neither arrives in time.
 func readHolderReady(readyR *os.File) error {
 	if err := readyR.SetReadDeadline(time.Now().Add(holderStartTimeout)); err != nil {
@@ -197,7 +205,7 @@ func handshakeCommandHolder(conn net.Conn) (*holderProcess, error) {
 }
 
 // A holderProcess is a daemon's connection to a command holder. It stands in
-// for the held command: input and signals go to the holder as frames, and
+// for the held command. Input and signals go to the holder as frames, and
 // drainInto copies the holder's output and exit into the daemon's registry.
 type holderProcess struct {
 	conn         net.Conn
@@ -234,8 +242,6 @@ func (hp *holderProcess) drainInto(stdoutRing, stderrRing *outputRing, wg *sync.
 	for {
 		frameType, payload, err := readHolderFrame(hp.reader)
 		if err != nil {
-			hp.exitErr = errors.Wrap(errCommandHolderLost)
-
 			return
 		}
 
@@ -260,10 +266,10 @@ func (hp *holderProcess) drainInto(stdoutRing, stderrRing *outputRing, wg *sync.
 			}
 
 			return
-		case holderFrameHello, holderFrameStdin, holderFrameSignal, holderFrameResize, holderFrameExitAck:
+		case holderFrameHello, holderFrameStdin, holderFrameResize, holderFrameExitAck:
 			// Not sent by holders.
 		default:
-			// Unknown frames come from a newer holder; ignore them.
+			// Unknown frames come from a newer holder and are ignored.
 		}
 	}
 }
@@ -280,18 +286,15 @@ func writeHolderOutput(ring *outputRing, payload []byte) {
 // PID returns the held command's pid.
 func (hp *holderProcess) PID() int { return hp.pid }
 
-// Stdin returns a writer that sends stdin frames. Closing it does nothing:
+// Stdin returns a writer that sends stdin frames. Closing it does nothing, since
 // held commands keep stdin open for later attachments.
 func (hp *holderProcess) Stdin() io.WriteCloser { return holderStdin{hp: hp} }
 
-// Signal asks the holder to signal the command's process group. It returns
-// errUnknownSignal for a name signalFromName does not know.
+// Signal signals the command's process group directly rather than through
+// the holder, so a stdin backlog in the holder cannot delay a kill. It
+// returns errUnknownSignal for a name signalFromName does not know.
 func (hp *holderProcess) Signal(sig string) error {
-	if _, err := signalFromName(sig); err != nil {
-		return err
-	}
-
-	return hp.send(holderFrameSignal, []byte(sig))
+	return signalCommandGroup(hp.pid, sig)
 }
 
 // SetEnvVar fails like it does for any started command.
@@ -313,8 +316,12 @@ func (hp *holderProcess) NotifyWindowChange(h, w int) error {
 func (hp *holderProcess) Wait() (int, error) {
 	<-hp.done
 
-	if !hp.gotExit && hp.exitErr == nil {
-		return -1, errors.Wrap(errCommandHolderLost)
+	if !hp.gotExit {
+		if hp.exitErr == nil {
+			return -1, errors.Wrap(errCommandHolderLost)
+		}
+
+		return -1, hp.exitErr
 	}
 
 	return hp.exitStatus, hp.exitErr

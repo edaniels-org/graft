@@ -96,6 +96,7 @@ type commandStateEntry struct {
 	PID           int    `json:"pid"`
 	StartedAtUnix int64  `json:"startedAtUnix"`
 	Display       string `json:"display"`
+	Held          bool   `json:"held,omitempty"` // runs under a command holder
 }
 
 // ManagedCommandSpec describes a command being registered.
@@ -122,7 +123,7 @@ func (a *commandAttachment) Canceled() <-chan struct{} {
 	return a.canceled
 }
 
-// managedProcess is the process behind a managed command: a
+// managedProcess is the process behind a managed command, either a
 // LocalRunningCommand the daemon spawned itself, or a holderProcess standing
 // in for a command a command holder runs.
 type managedProcess interface {
@@ -149,7 +150,7 @@ type ManagedCommand struct {
 	startedAt   time.Time
 
 	cmd        managedProcess
-	holder     *holderProcess // the command's holder connection; nil for a command the daemon spawned itself
+	holder     *holderProcess // the command's holder connection, nil for a command the daemon spawned itself
 	stdoutRing *outputRing
 	stderrRing *outputRing
 
@@ -370,11 +371,11 @@ func (mc *ManagedCommand) info() *graftv1.CommandInfo {
 // A CommandRegistry owns all managed commands of a daemon. It keeps an
 // on-disk state file of running process groups so a fresh daemon can clean up
 // what a crashed predecessor left behind. Commands started through a command
-// holder (see command_holder.go) are not in that file: they outlive the
+// holder (see command_holder.go) are not in that file, because they outlive the
 // daemon and the next daemon adopts them.
 type CommandRegistry struct {
 	statePath       string
-	holderDir       string // where command holders keep their files; empty disables holders
+	holderDir       string // where command holders keep their files, empty to disable holders
 	killGrace       time.Duration
 	detachKillDelay time.Duration
 	drainGrace      time.Duration
@@ -535,13 +536,14 @@ func (reg *CommandRegistry) registerHeld(
 
 	if _, exists := reg.commands[id]; reg.closed || exists {
 		reg.mu.Unlock()
-		// The holder keeps running; the next daemon adopts it.
+		// The holder keeps running and the next daemon adopts it.
 		hp.disconnect()
 
 		return nil, errors.New("command registry is closed or already has command " + id)
 	}
 
 	reg.commands[id] = mc
+	reg.writeStateLocked()
 	reg.mu.Unlock()
 
 	mc.drainWg.Add(1)
@@ -594,6 +596,8 @@ func (reg *CommandRegistry) adoptHolder(id string) {
 			return
 		}
 
+		// The command may outlive its holder in a process group no one owns now.
+		terminateStaleGroup(state.PID, state.StartedAtUnix, reg.killGrace, id, state.Display)
 		slog.Info("removing files of a command holder that is gone", "id", id, "command", state.Display)
 		removeHolderFiles(files)
 
@@ -732,9 +736,8 @@ func (reg *CommandRegistry) List() []*graftv1.CommandInfo {
 	return infos
 }
 
-// HeldPIDs returns the pids of running commands started through a command
-// holder.
-func (reg *CommandRegistry) HeldPIDs() []int {
+// RunningPIDs returns the pids of running managed commands.
+func (reg *CommandRegistry) RunningPIDs() []int {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
@@ -745,7 +748,7 @@ func (reg *CommandRegistry) HeldPIDs() []int {
 		running := !mc.exited
 		mc.mu.Unlock()
 
-		if mc.holder != nil && running {
+		if running {
 			pids = append(pids, mc.PID())
 		}
 	}
@@ -828,7 +831,7 @@ func (reg *CommandRegistry) ReapExited(budget int64) {
 // CloseAll disconnects from every held command, leaving it running in its
 // holder for the next daemon to adopt, and terminates every other managed
 // command's process group (with SIGKILL escalation), blocking until those
-// have exited. Used at daemon shutdown: a command the daemon spawned itself
+// have exited. Used at daemon shutdown, because a command the daemon spawned itself
 // has nobody to drain or re-attach it without the daemon, so leaving it
 // running would only orphan it.
 func (reg *CommandRegistry) CloseAll() {
@@ -904,38 +907,51 @@ func (reg *CommandRegistry) ReconcileStale() {
 	}
 
 	for _, entry := range entries {
-		if entry.PID <= 0 {
+		// Held commands are AdoptHolders' to adopt or clean up. They are
+		// listed so that a daemon without command holders, which does not
+		// know this field, terminates them like any other leftover.
+		if entry.Held {
 			continue
 		}
 
-		// The group id equals the leader pid we spawned. If the leader is
-		// still alive it must both lead its group and carry the graft spawn
-		// marker (PID reuse guard). If the leader is gone but the group still
-		// has members, those members can only be descendants of our group
-		// (group ids are not reused while members remain).
-		if pgid, pgErr := syscall.Getpgid(entry.PID); pgErr == nil {
-			if pgid != entry.PID || !processLooksGraftSpawned(entry.PID, entry.StartedAtUnix) {
-				continue
-			}
-		} else if syscall.Kill(-entry.PID, syscall.Signal(0)) != nil {
-			continue
-		}
-
-		slog.Info("terminating command group left behind by a previous daemon",
-			"id", entry.ID, "pid", entry.PID, "command", entry.Display)
-
-		if killErr := syscall.Kill(-entry.PID, syscall.SIGTERM); killErr != nil {
-			slog.Debug("error terminating stale command group", "pid", entry.PID, "error", killErr)
-
-			continue
-		}
-
-		go escalateStaleKill(entry.PID, entry.StartedAtUnix, reg.killGrace)
+		terminateStaleGroup(entry.PID, entry.StartedAtUnix, reg.killGrace, entry.ID, entry.Display)
 	}
 
 	reg.mu.Lock()
 	reg.writeStateLocked()
 	reg.mu.Unlock()
+}
+
+// terminateStaleGroup terminates the process group a previous daemon
+// recorded for a command, escalating to SIGKILL after grace. The group id
+// equals the leader pid graft spawned. If the leader is still alive it must
+// both lead its group and carry the graft spawn marker (PID reuse guard). If
+// the leader is gone but the group still has members, those members can only
+// be descendants of that group (group ids are not reused while members
+// remain).
+func terminateStaleGroup(pid int, startedAtUnix int64, grace time.Duration, id, display string) {
+	if pid <= 0 {
+		return
+	}
+
+	if pgid, pgErr := syscall.Getpgid(pid); pgErr == nil {
+		if pgid != pid || !processLooksGraftSpawned(pid, startedAtUnix) {
+			return
+		}
+	} else if syscall.Kill(-pid, syscall.Signal(0)) != nil {
+		return
+	}
+
+	slog.Info("terminating command group left behind by a previous daemon",
+		"id", id, "pid", pid, "command", display)
+
+	if killErr := syscall.Kill(-pid, syscall.SIGTERM); killErr != nil {
+		slog.Debug("error terminating stale command group", "pid", pid, "error", killErr)
+
+		return
+	}
+
+	go escalateStaleKill(pid, startedAtUnix, grace)
 }
 
 // escalateStaleKill force-kills a stale process group if it survived SIGTERM
@@ -1039,11 +1055,13 @@ func (reg *CommandRegistry) writeStateLocked() {
 	for _, mc := range reg.commands {
 		mc.mu.Lock()
 		exited := mc.exited
+		exitErr := mc.exitErr
 		mc.mu.Unlock()
 
-		// Held commands outlive the daemon on purpose; ReconcileStale must
-		// not kill them.
-		if exited || mc.holder != nil {
+		// A held command whose holder connection ended may still be running,
+		// for example after this daemon disconnected at shutdown.
+		held := mc.holder != nil
+		if exited && (!held || !errors.Is(exitErr, errCommandHolderLost)) {
 			continue
 		}
 
@@ -1052,6 +1070,7 @@ func (reg *CommandRegistry) writeStateLocked() {
 			PID:           mc.PID(),
 			StartedAtUnix: mc.startedAt.Unix(),
 			Display:       mc.display,
+			Held:          held,
 		})
 	}
 

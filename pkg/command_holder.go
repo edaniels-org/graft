@@ -20,32 +20,36 @@ import (
 
 // A command holder is a small process, graft's own binary run as
 // `graft command-holder`, that owns one kept managed command for the remote
-// daemon: it is the command's parent, holds its pty or pipes, drains its
+// daemon. It is the command's parent, holds its pty or pipes, drains its
 // output into its own ring buffers, and serves a unix socket. It runs in its
 // own session, so the daemon can exit, crash, or be replaced by another
-// version while the command keeps running; the next daemon adopts every live
-// holder it finds in its holder directory.
+// version while the command keeps running, and the next daemon adopts every
+// live holder it finds in its holder directory.
 //
-// Each holder has three files in the holder directory, named by command id:
-// <id>.json (holderState, written once the socket listens), <id>.sock, and
-// <id>.log (the holder's own stderr). The holder removes them when it exits.
+// Each holder has three files in the holder directory, named by command id.
+// <id>.json is the holderState, written once the socket listens, <id>.sock is
+// the socket, and <id>.log is the holder's own stderr. The holder removes them
+// when it exits.
 //
 // The socket protocol is a sequence of frames, each a type byte, a big-endian
 // uint32 payload length, and the payload. Both sides ignore frame types they
 // do not know and JSON fields they do not know, so frames and fields can be
 // added without a version bump. holderProtocolVersion changes only for an
-// incompatible change, and a daemon adopts only holders that speak a version
-// it supports.
+// incompatible change, and a daemon adopts only holders that speak its
+// version.
 //
-//	daemon -> holder: H hello (holderHello JSON), I stdin bytes, S signal
-//	                  name, W window size (rows, cols as big-endian uint16),
-//	                  X exit received (the holder may exit)
-//	holder -> daemon: H welcome (holderWelcome JSON), O stdout and E stderr
-//	                  (big-endian uint64 absolute offset, then the bytes),
-//	                  Z exit (holderExit JSON, sent after all output)
+//	daemon to holder   H hello (holderHello JSON), I stdin bytes, W window
+//	                   size (rows, cols as big-endian uint16), X exit
+//	                   received (the holder may exit)
 //
-// A holder serves one daemon connection at a time; a new connection replaces
-// the previous one.
+// The daemon signals the command's process group itself, so a stdin backlog
+// in the holder cannot delay a kill.
+//	holder to daemon   H welcome (holderWelcome JSON), O stdout and E stderr
+//	                   (big-endian uint64 absolute offset, then the bytes),
+//	                   Z exit (holderExit JSON, sent after all output)
+//
+// A holder serves one daemon connection at a time, and a new connection
+// replaces the previous one.
 
 const (
 	// CommandHolderSubcommand is the argv[1] that runs graft as a command holder.
@@ -72,7 +76,6 @@ type holderFrameType byte
 const (
 	holderFrameHello   holderFrameType = 'H'
 	holderFrameStdin   holderFrameType = 'I'
-	holderFrameSignal  holderFrameType = 'S'
 	holderFrameResize  holderFrameType = 'W'
 	holderFrameExitAck holderFrameType = 'X'
 	holderFrameStdout  holderFrameType = 'O'
@@ -80,7 +83,7 @@ const (
 	holderFrameExit    holderFrameType = 'Z'
 )
 
-// holderHello is the daemon's first frame: the protocol version it speaks and
+// holderHello is the daemon's first frame, with the protocol version it speaks and
 // the absolute output offsets it wants output from.
 type holderHello struct {
 	Version      int    `json:"version"`
@@ -88,7 +91,7 @@ type holderHello struct {
 	StderrOffset uint64 `json:"stderrOffset"`
 }
 
-// holderWelcome is the holder's reply to a hello: its protocol version, the
+// holderWelcome is the holder's reply to a hello, with its protocol version, the
 // command's pid, and the offsets output will actually start from (the
 // requested ones, raised to the earliest the holder still retains).
 type holderWelcome struct {
@@ -104,7 +107,7 @@ type holderExit struct {
 	Error  string `json:"error,omitempty"`
 }
 
-// holderLaunch is what the daemon sends a new holder on stdin: the command
+// holderLaunch is what the daemon sends a new holder on stdin, the command
 // line to run and how to wire it.
 type holderLaunch struct {
 	Argv           []string `json:"argv"`
@@ -385,7 +388,7 @@ func (holder *commandHolder) acceptConnections() {
 	}
 }
 
-// serve handles one daemon connection: the hello exchange, output from the
+// serve handles one daemon connection, with the hello exchange, output from the
 // requested offsets, input frames, and finally the exit frame. It returns
 // when the connection ends or is replaced.
 func (holder *commandHolder) serve(conn net.Conn, stop <-chan struct{}, closeConn func()) {
@@ -524,10 +527,6 @@ func (holder *commandHolder) forwardInput(reader *bufio.Reader, closeConn func()
 			if _, err := managed.Stdin().Write(payload); err != nil {
 				slog.Debug("error writing command stdin", "error", err)
 			}
-		case holderFrameSignal:
-			if err := managed.Signal(string(payload)); err != nil {
-				slog.Debug("error signaling command", "error", err)
-			}
 		case holderFrameResize:
 			if len(payload) < 4 {
 				continue
@@ -546,12 +545,12 @@ func (holder *commandHolder) forwardInput(reader *bufio.Reader, closeConn func()
 
 				return
 			default:
-				// An exit ack before the exit is a protocol error; ignore it.
+				// An exit ack before the exit is a protocol error and is ignored.
 			}
 		case holderFrameHello, holderFrameStdout, holderFrameStderr, holderFrameExit:
 			// Not sent by daemons.
 		default:
-			// Unknown frames come from a newer daemon; ignore them.
+			// Unknown frames come from a newer daemon and are ignored.
 		}
 	}
 }

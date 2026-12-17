@@ -822,21 +822,19 @@ func (srv *Server) ForwardSSHAgent(server graftv1.GraftService_ForwardSSHAgentSe
 
 	agentOverGRPCClient := agent.NewClient(newForwardSSHAgentStreamServerWrapper(server))
 
-	sockFile, err := os.CreateTemp("", "graft-ssh-agent-*.sock")
-	if err != nil {
-		return errors.Wrap(err)
+	// One stable path per origin connection in a private directory, so a
+	// held command that outlives this daemon or this forward gets the agent
+	// back when the next forward binds the same path, and no other user can
+	// bind or reach it.
+	sockDir := filepath.Join(filepath.Dir(srv.sockPath), "agent")
+	if mkdirErr := mkdirPrivate(sockDir); mkdirErr != nil {
+		return mkdirErr
 	}
 
-	sockFile.Close()
-	os.Remove(sockFile.Name())
+	connNameHash := sha256.Sum256([]byte(connName))
+	sockPath := filepath.Join(sockDir, hex.EncodeToString(connNameHash[:8])+".sock")
 
-	slog.DebugContext(server.Context(), "local ssh agent uds sock", "path", sockFile.Name(), "connection", connName)
-
-	listener, err := listenUnixSocket(sockFile.Name())
-	if err != nil {
-		// TODO(erd): Listen failure may leave restore goroutine blocked indefinitely.
-		return errors.Wrap(err)
-	}
+	slog.DebugContext(server.Context(), "local ssh agent uds sock", "path", sockPath, "connection", connName)
 
 	// Sockets are keyed per origin connection name so connections sharing
 	// this remote daemon (same host+identity) can have independent
@@ -857,25 +855,38 @@ func (srv *Server) ForwardSSHAgent(server graftv1.GraftService_ForwardSSHAgentSe
 
 	if old, active := srv.sshAuthSockPaths[connName]; active {
 		old.listener.Close()
-		os.Remove(old.sockPath)
 	}
 
-	entry := &sshAgentForward{sockPath: sockFile.Name(), listener: listener}
+	// A crashed daemon may have left the socket file behind.
+	if removeErr := os.Remove(sockPath); removeErr != nil && !os.IsNotExist(removeErr) {
+		srv.serverMu.Unlock()
+
+		return errors.Wrap(removeErr)
+	}
+
+	listener, err := listenUnixSocket(sockPath)
+	if err != nil {
+		srv.serverMu.Unlock()
+
+		// TODO(erd): Listen failure may leave restore goroutine blocked indefinitely.
+		return errors.Wrap(err)
+	}
+
+	entry := &sshAgentForward{sockPath: sockPath, listener: listener}
 	srv.sshAuthSockPaths[connName] = entry
 	srv.serverMu.Unlock()
 
 	defer func() {
-		// Remove only our own entry: a newer forward may have replaced it
-		// while this handler was parked in Accept.
+		// Clean up only our own entry and socket. A newer forward may have
+		// replaced it, at the same path, while this handler was parked in
+		// Accept.
 		srv.serverMu.Lock()
+		defer srv.serverMu.Unlock()
 
 		if srv.sshAuthSockPaths[connName] == entry {
 			delete(srv.sshAuthSockPaths, connName)
+			os.Remove(sockPath)
 		}
-
-		srv.serverMu.Unlock()
-
-		os.Remove(sockFile.Name())
 	}()
 
 	// listener.Accept() only unblocks on a new connection or a closed

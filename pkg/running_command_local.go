@@ -86,6 +86,13 @@ func (rc *LocalRunningCommand) Stderr() io.Reader {
 }
 
 func (rc *LocalRunningCommand) Signal(sig string) error {
+	return signalCommandGroup(rc.execCmd.Process.Pid, sig)
+}
+
+// signalCommandGroup sends the named signal to the process group led by pid,
+// or to pid alone if the group is already gone. It returns errUnknownSignal
+// for a name signalFromName does not know.
+func signalCommandGroup(pid int, sig string) error {
 	sigNum, err := signalFromName(sig)
 	if err != nil {
 		return err
@@ -93,9 +100,8 @@ func (rc *LocalRunningCommand) Signal(sig string) error {
 
 	// Commands are started as process group leaders (Setsid for pty commands,
 	// Setpgid otherwise), so signal the whole group to reach grandchildren.
-	// Fall back to the direct pid if the group is already gone.
-	if err := syscall.Kill(-rc.execCmd.Process.Pid, sigNum); err != nil {
-		if err := syscall.Kill(rc.execCmd.Process.Pid, sigNum); err != nil {
+	if err := syscall.Kill(-pid, sigNum); err != nil {
+		if err := syscall.Kill(pid, sigNum); err != nil {
 			return errors.WrapPrefix(err, "error sending kill signal via syscall")
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -87,7 +88,12 @@ func waitForAgentForwardEntry(
 }
 
 func TestForwardSSHAgentReplacesStaleForward(t *testing.T) {
-	srv := &Server{role: ServerRoleRemote}
+	// A short path keeps the agent socket under the unix socket path limit.
+	stateDir, err := os.MkdirTemp("/tmp", "af-") //nolint:usetesting // t.TempDir path too long for Unix socket
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() { os.RemoveAll(stateDir) })
+
+	srv := &Server{role: ServerRoleRemote, sockPath: filepath.Join(stateDir, "graftd.sock")}
 
 	// First forward registers and parks in Accept.
 	ctx1 := t.Context()
@@ -97,6 +103,12 @@ func TestForwardSSHAgentReplacesStaleForward(t *testing.T) {
 	go func() { err1 <- srv.ForwardSSHAgent(newFakeAgentForwardServer(ctx1, "c")) }()
 
 	first := waitForAgentForwardEntry(t, srv, "c", func(e *sshAgentForward) bool { return e != nil })
+
+	// The socket lives in a directory only its owner can enter.
+	sockDirInfo, err := os.Stat(filepath.Dir(first.sockPath))
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, sockDirInfo.Mode().Perm(), test.ShouldEqual, os.FileMode(0o700))
+	test.That(t, filepath.Dir(filepath.Dir(first.sockPath)), test.ShouldEqual, stateDir)
 
 	// A second forward for the same connection arrives while the first is
 	// still registered (its stream outlived the local side, so cleanup never
@@ -111,9 +123,12 @@ func TestForwardSSHAgentReplacesStaleForward(t *testing.T) {
 	go func() { err2 <- srv.ForwardSSHAgent(newFakeAgentForwardServer(ctx2, "c")) }()
 
 	second := waitForAgentForwardEntry(t, srv, "c", func(e *sshAgentForward) bool {
-		return e != nil && e.sockPath != first.sockPath
+		return e != nil && e != first
 	})
-	test.That(t, second, test.ShouldNotEqual, first)
+
+	// The replacement binds the same path, so commands holding the old
+	// SSH_AUTH_SOCK reach the agent again.
+	test.That(t, second.sockPath, test.ShouldEqual, first.sockPath)
 
 	// Exactly one entry exists, and it's the replacement's.
 	srv.serverMu.Lock()
@@ -129,8 +144,8 @@ func TestForwardSSHAgentReplacesStaleForward(t *testing.T) {
 		test.That(t, "timeout waiting for replaced handler to unwind", test.ShouldBeEmpty)
 	}
 
-	_, statErr := os.Stat(first.sockPath)
-	test.That(t, os.IsNotExist(statErr), test.ShouldBeTrue)
+	_, statErr := os.Stat(second.sockPath)
+	test.That(t, statErr, test.ShouldBeNil)
 
 	srv.serverMu.Lock()
 	test.That(t, srv.sshAuthSockPaths["c"], test.ShouldEqual, second)

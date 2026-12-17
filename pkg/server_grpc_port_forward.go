@@ -15,10 +15,10 @@ import (
 )
 
 // portScanRoots returns the pids whose process trees own the ports
-// WatchPorts reports: this daemon and every held command, since an adopted
+// WatchPorts reports, which are this daemon and every managed command. An adopted
 // holder is not this daemon's descendant.
 func (srv *Server) portScanRoots() []int {
-	return append([]int{os.Getpid()}, srv.cmdRegistry.HeldPIDs()...)
+	return append([]int{os.Getpid()}, srv.cmdRegistry.RunningPIDs()...)
 }
 
 // WatchPorts polls for listening ports owned by this daemon's process tree and

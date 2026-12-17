@@ -132,8 +132,8 @@ func (srv *Server) runManagedLocalCommand(
 		err     error
 	)
 
-	// Kept commands run under a command holder so they survive this daemon;
-	// kill-policy commands die with their client anyway and skip the extra
+	// Kept commands run under a command holder so they survive this daemon.
+	// Kill-policy commands die with their client anyway and skip the extra
 	// process.
 	if spec.Persistence == persistenceKeep && srv.cmdRegistry.holderDir != "" {
 		managed, err = srv.startHeldCommand(startReqStart, spec)

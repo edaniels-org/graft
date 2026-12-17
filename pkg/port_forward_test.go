@@ -173,7 +173,7 @@ func runTestRemoteDaemon(t *testing.T) (string, *Server, func()) {
 		srv.Close()
 	}
 
-	// Daemons leave held commands running on purpose; kill them once the
+	// Daemons leave held commands running on purpose, so kill them once the
 	// daemon has stopped.
 	holderDir := srv.cmdRegistry.holderDir
 
