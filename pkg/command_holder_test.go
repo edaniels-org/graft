@@ -472,12 +472,15 @@ func writeTestHolderState(t *testing.T, dir, id string, holderPID, pid int) {
 	t.Helper()
 
 	files := commandHolderFiles(dir, id)
+	// A holder records its command's start time, which is how macOS, lacking /proc, tells the
+	// command from a process that reused its pid. The test's command has just started.
 	test.That(t, writeHolderState(files.state, holderState{
-		Version:   holderProtocolVersion,
-		ID:        id,
-		HolderPID: holderPID,
-		PID:       pid,
-		Display:   "test",
+		Version:       holderProtocolVersion,
+		ID:            id,
+		HolderPID:     holderPID,
+		PID:           pid,
+		Display:       "test",
+		StartedAtUnix: time.Now().Unix(),
 	}), test.ShouldBeNil)
 	test.That(t, os.WriteFile(files.log, nil, 0o600), test.ShouldBeNil)
 }
