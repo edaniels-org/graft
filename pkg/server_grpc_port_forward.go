@@ -14,8 +14,16 @@ import (
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
+// portScanRoots returns the pids whose process trees own the ports
+// WatchPorts reports: this daemon and every held command, since an adopted
+// holder is not this daemon's descendant.
+func (srv *Server) portScanRoots() []int {
+	return append([]int{os.Getpid()}, srv.cmdRegistry.HeldPIDs()...)
+}
+
 // WatchPorts polls for listening ports owned by this daemon's process tree and
-// streams snapshots to the local daemon whenever the set changes.
+// its held commands' trees, and streams snapshots to the local daemon whenever
+// the set changes.
 func (srv *Server) WatchPorts(_ *graftv1.WatchPortsRequest, stream graftv1.GraftService_WatchPortsServer) error {
 	if srv.role != ServerRoleRemote {
 		return errors.New("port tracking not available (not a remote daemon)")
@@ -24,7 +32,7 @@ func (srv *Server) WatchPorts(_ *graftv1.WatchPortsRequest, stream graftv1.Graft
 	var lastPorts []ListeningPort
 
 	// Send initial snapshot (may be empty).
-	ports, err := GetPortsForParent(os.Getpid())
+	ports, err := GetPortsForParent(srv.portScanRoots()...)
 	if err == nil {
 		lastPorts = ports
 	}
@@ -39,7 +47,7 @@ func (srv *Server) WatchPorts(_ *graftv1.WatchPortsRequest, stream graftv1.Graft
 	for {
 		select {
 		case <-ticker.C:
-			ports, err := GetPortsForParent(os.Getpid())
+			ports, err := GetPortsForParent(srv.portScanRoots()...)
 			if err != nil {
 				continue
 			}

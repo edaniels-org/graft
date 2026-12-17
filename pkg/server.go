@@ -217,9 +217,12 @@ func NewServer(
 
 	// Remote daemons own the commands they spawn; commands.json records the
 	// running set so a fresh daemon can clean up after a crashed predecessor.
+	// Kept commands run under command holders in commands/ instead, which
+	// outlive the daemon and are adopted by the next one.
 	var cmdRegistry *CommandRegistry
 	if role == ServerRoleRemote {
 		cmdRegistry = NewCommandRegistry(filepath.Join(sockDir, "commands.json"))
+		cmdRegistry.holderDir = filepath.Join(sockDir, "commands")
 	}
 
 	server := &Server{
@@ -267,8 +270,10 @@ func (srv *Server) Run(runCtx context.Context) error {
 
 	if srv.role == ServerRoleRemote {
 		// Clean up command groups a previous daemon incarnation left behind,
-		// then periodically forget exited commands nobody re-attached to.
+		// adopt the held commands it left running, then periodically forget
+		// exited commands nobody re-attached to.
 		srv.cmdRegistry.ReconcileStale()
+		srv.cmdRegistry.AdoptHolders()
 		srv.activeWorkers.Go(func() {
 			srv.commandReapLoop(runCtx)
 		})
@@ -1091,7 +1096,8 @@ func (srv *Server) Close() {
 
 	// Terminate managed commands before stopping gRPC so attached streams can
 	// still observe exit statuses. With no daemon to drain or re-attach them,
-	// surviving commands would only be orphans.
+	// surviving commands would only be orphans. Held commands keep running in
+	// their holders for the next daemon.
 	if srv.cmdRegistry != nil {
 		srv.cmdRegistry.CloseAll()
 	}

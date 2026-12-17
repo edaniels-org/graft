@@ -135,6 +135,17 @@ func startTestRemoteDaemon(t *testing.T) string {
 func startTestRemoteDaemonWithServer(t *testing.T) (string, *Server) {
 	t.Helper()
 
+	useTestStateHome(t)
+
+	sockPath, srv, _ := runTestRemoteDaemon(t)
+
+	return sockPath, srv
+}
+
+// useTestStateHome points GRAFT_STATE_HOME at a fresh directory for the test.
+func useTestStateHome(t *testing.T) {
+	t.Helper()
+
 	// Use a short temp dir path to stay within macOS's 104-byte Unix socket path limit.
 	tmpDir, err := os.MkdirTemp("/tmp", "st-") //nolint:usetesting // t.TempDir path too long for Unix socket
 	test.That(t, err, test.ShouldBeNil)
@@ -142,18 +153,37 @@ func startTestRemoteDaemonWithServer(t *testing.T) (string, *Server) {
 	t.Cleanup(func() { os.RemoveAll(tmpDir) })
 
 	t.Setenv("GRAFT_STATE_HOME", tmpDir)
+}
+
+// runTestRemoteDaemon starts a remote daemon in the current GRAFT_STATE_HOME
+// and returns its socket path, the server, and a func that stops it the way
+// the daemon process does (cancel its run context, then Close). The daemon
+// stops at test cleanup at the latest.
+func runTestRemoteDaemon(t *testing.T) (string, *Server, func()) {
+	t.Helper()
 
 	srv, err := NewServer(&RootConfig{}, ServerRoleRemote, "", true, &BufferedLineWriter{MaxLines: 10}, "", slog.LevelDebug)
 	test.That(t, err, test.ShouldBeNil)
 
-	test.That(t, srv.Run(t.Context()), test.ShouldBeNil)
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	test.That(t, srv.Run(runCtx), test.ShouldBeNil)
 
-	t.Cleanup(srv.Close)
+	stop := func() {
+		cancelRun()
+		srv.Close()
+	}
+
+	// Daemons leave held commands running on purpose; kill them once the
+	// daemon has stopped.
+	holderDir := srv.cmdRegistry.holderDir
+
+	t.Cleanup(func() { killTestCommandHolders(t, holderDir) })
+	t.Cleanup(stop)
 
 	sockPath, err := DaemonSocketPathForCurrentHost(ServerRoleRemote)
 	test.That(t, err, test.ShouldBeNil)
 
-	return sockPath, srv
+	return sockPath, srv, stop
 }
 
 // connectToTestDaemon creates a gRPC client connection to the daemon at sockPath.
