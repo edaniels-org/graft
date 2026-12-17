@@ -102,6 +102,39 @@ func TestKillDaemonByPIDFileLiveProcess(t *testing.T) {
 	test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
 }
 
+func TestKillDaemonByPIDFileStartingProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pid  int
+	}{
+		{name: "the starting daemon itself", pid: os.Getpid()},
+		{name: "the process starting the daemon", pid: os.Getppid()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := processSignal
+
+			t.Cleanup(func() { processSignal = old })
+
+			var signalled []int
+
+			processSignal = func(pid int, _ syscall.Signal) error {
+				signalled = append(signalled, pid)
+
+				return nil
+			}
+
+			pidPath := filepath.Join(t.TempDir(), "graftd.pid")
+			test.That(t, os.WriteFile(pidPath, []byte(strconv.Itoa(tc.pid)), 0o600), test.ShouldBeNil)
+
+			test.That(t, killDaemonByPIDFile(pidPath), test.ShouldBeNil)
+			test.That(t, signalled, test.ShouldBeEmpty)
+
+			_, err := os.Stat(pidPath)
+			test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
+		})
+	}
+}
+
 func TestKillDaemonByPIDFileESRCHRaces(t *testing.T) {
 	t.Run("daemon dies between liveness probe and SIGTERM", func(t *testing.T) {
 		old := processSignal

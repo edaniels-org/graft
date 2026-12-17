@@ -349,7 +349,6 @@ func serveDaemonize(role graft.ServerRole) error {
 	if err != nil {
 		panic(err)
 	}
-	defer signalPipeW.Close()
 
 	cmd.Stdout = outFile
 	cmd.Stderr = errorFile
@@ -359,6 +358,10 @@ func serveDaemonize(role graft.ServerRole) error {
 	if startErr := cmd.Start(); startErr != nil {
 		panic(startErr)
 	}
+
+	// Only the child holds the write end from here, so a child that dies before its ack ends
+	// the read below instead of blocking it forever.
+	errors.Unchecked(signalPipeW.Close())
 
 	go func() {
 		var buf [64]byte
@@ -386,7 +389,7 @@ func serveDaemonize(role graft.ServerRole) error {
 	// just read 1 byte
 	rd, err := signalPipeR.Read(buf[:])
 	if err != nil {
-		panic(err)
+		return errors.WrapPrefix(err, "daemon exited before it was ready")
 	}
 
 	if rd != 1 || len(buf) != 1 {
