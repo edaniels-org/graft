@@ -349,12 +349,27 @@ func (srv *Server) commandReapLoop(runCtx context.Context) {
 	}
 }
 
+// connectionConfigsSnapshot returns a copy of the configured connections, taken under serverMu,
+// which the RPCs that add and change connections hold.
+func (srv *Server) connectionConfigsSnapshot() []ConnectionConfig {
+	srv.serverMu.Lock()
+	defer srv.serverMu.Unlock()
+
+	snapshot := make([]ConnectionConfig, 0, len(srv.rootConfig.Connections))
+	for _, connConfig := range srv.rootConfig.Connections {
+		snapshot = append(snapshot, cloneConnectionConfig(connConfig))
+	}
+
+	return snapshot
+}
+
 // restore is a critical step of server startup. All connections specified in the config are reestablished here.
 func (srv *Server) restore(runCtx context.Context) error {
-	errs := make(chan error, len(srv.rootConfig.Connections))
+	connConfigs := srv.connectionConfigsSnapshot()
+	errs := make(chan error, len(connConfigs))
 
 	// restore each connection in parallel (no limit).
-	for _, connConfig := range srv.rootConfig.Connections {
+	for _, connConfig := range connConfigs {
 		go func(conf ConnectionConfig) {
 			// TODO(erd): conditionally re-install
 			slog.DebugContext(runCtx, "restoring", "name", conf.Name)
@@ -421,8 +436,8 @@ func (srv *Server) restore(runCtx context.Context) error {
 		}(connConfig)
 	}
 
-	allErrs := make([]error, 0, len(srv.rootConfig.Connections))
-	for range len(srv.rootConfig.Connections) {
+	allErrs := make([]error, 0, len(connConfigs))
+	for range connConfigs {
 		allErrs = append(allErrs, <-errs)
 	}
 
@@ -462,14 +477,7 @@ func (srv *Server) reconcileLoop(runCtx context.Context) {
 // desired state is applied to its connection (when Connected). Errors are
 // logged and the next tick will retry.
 func (srv *Server) reconcileConnections(ctx context.Context) {
-	srv.serverMu.Lock()
-	pending := make([]ConnectionConfig, 0, len(srv.rootConfig.Connections))
-
-	for _, connConfig := range srv.rootConfig.Connections {
-		pending = append(pending, cloneConnectionConfig(connConfig))
-	}
-
-	srv.serverMu.Unlock()
+	pending := srv.connectionConfigsSnapshot()
 
 	anyConnected := false
 
