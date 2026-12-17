@@ -29,9 +29,10 @@ var attachCmd = &cobra.Command{
 	Long: "Re-attach to a managed command, replaying recent output.\n\n" +
 		"Signals sent to graft while attached (Ctrl-C, SIGTERM, SIGQUIT,\n" +
 		"SIGUSR1/2) are forwarded to the command, like a local foreground\n" +
-		"process. Detach without stopping the command by running\n" +
-		"`graft detach <command-id>` from another terminal; a detached\n" +
-		"command is kept alive regardless of its previous policy.",
+		"process. Ctrl-] leaves the attachment the way closing the terminal\n" +
+		"does: a kept command keeps running. `graft detach <command-id>` from\n" +
+		"another terminal detaches and keeps the command alive regardless of\n" +
+		"its previous policy.",
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx := newClient(cmd.Context(), cmd, args, false)

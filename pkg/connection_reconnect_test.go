@@ -4,6 +4,11 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +19,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/edaniels/graft/errors"
+	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
 // mockRemoteDaemonConnection implements RemoteDaemonConnection for testing.
@@ -140,7 +146,7 @@ func (m *mockReconnectConnector) Close() error {
 }
 
 // TODO(erd): unify with newRemoteDaemon so tests exercise real construction.
-func newTestDaemon(t *testing.T, connector *mockReconnectConnector) *remoteDaemon {
+func newTestDaemon(t *testing.T, connector RemoteConnector) *remoteDaemon {
 	t.Helper()
 
 	d := newRemoteDaemon(connector, slog.LevelDebug)
@@ -388,4 +394,363 @@ func TestConnectionStateDerivedFromDaemon(t *testing.T) {
 
 	daemonState, _ := daemon.State()
 	test.That(t, daemonState, test.ShouldEqual, ConnectionStateConnected)
+}
+
+// localHostConnector is a RemoteConnector whose remote host is the test
+// process with a home in a temporary directory. Commands run in a real shell,
+// except that starting the daemon binary runs an in-process remote daemon.
+// Copying the binary writes a file with the given mode, and Shutdown stops
+// the daemon.
+type localHostConnector struct {
+	t        *testing.T
+	sockPath string
+	home     string
+	identity string
+
+	mu            sync.Mutex
+	transportErr  error
+	stopDaemon    func() // nil when no daemon runs
+	initTimes     []time.Time
+	onInit        func(attempt int)
+	startAttempts int
+	copies        int
+}
+
+// brokenBinary is the content of a daemon binary that fails to start, as a partly copied one does.
+const brokenBinary = "broken"
+
+func newLocalHostConnector(t *testing.T) *localHostConnector {
+	t.Helper()
+
+	sockPath, err := DaemonSocketPathForCurrentHost(ServerRoleRemote)
+	test.That(t, err, test.ShouldBeNil)
+
+	return &localHostConnector{t: t, sockPath: sockPath, home: t.TempDir()}
+}
+
+// binaryPath returns where the daemon binary lives on the host.
+func (c *localHostConnector) binaryPath() string {
+	dir := c.home
+
+	if c.identity != "" {
+		sockPath, err := DaemonSocketPathForRemote(c.home, c.identity)
+		test.That(c.t, err, test.ShouldBeNil)
+
+		dir = filepath.Dir(sockPath)
+	}
+
+	return filepath.Join(dir, daemonBinName(osLinux, "amd64"))
+}
+
+func (c *localHostConnector) Destination() string                      { return "test://localhost" }
+func (c *localHostConnector) SafeDestination() string                  { return c.Destination() }
+func (c *localHostConnector) Identity() string                         { return c.identity }
+func (c *localHostConnector) StateFields() []any                       { return nil }
+func (c *localHostConnector) DeinitializeRemote(context.Context) error { return nil }
+func (c *localHostConnector) Close() error                             { return nil }
+
+func (c *localHostConnector) InitializeRemote(context.Context) (bool, error) {
+	c.mu.Lock()
+	c.initTimes = append(c.initTimes, time.Now())
+	attempt, onInit, transportErr := len(c.initTimes), c.onInit, c.transportErr
+	c.mu.Unlock()
+
+	if onInit != nil {
+		onInit(attempt)
+	}
+
+	return false, transportErr
+}
+
+func (c *localHostConnector) RunOneShotCommand(ctx context.Context, command string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	switch {
+	case command == unameOSCmd+" && "+unameArchCmd+" && "+homeDirCmd:
+		return "Linux\nx86_64\n" + c.home + "\n", nil
+	case strings.Contains(command, " daemon --as-remote"):
+		c.startAttempts++
+
+		content, err := os.ReadFile(c.binaryPath())
+		if err != nil || string(content) == brokenBinary {
+			return "", errors.New("cannot execute binary file")
+		}
+
+		c.stopDaemonLocked()
+		_, _, c.stopDaemon = runTestRemoteDaemon(c.t)
+
+		return "", nil
+	default:
+		output, err := exec.CommandContext(ctx, "sh", "-c", command).CombinedOutput()
+		if err != nil {
+			return "", errors.WrapSuffix(err, string(output))
+		}
+
+		return string(output), nil
+	}
+}
+
+// stopDaemonLocked stops the host's daemon. Must hold mu.
+func (c *localHostConnector) stopDaemonLocked() {
+	if c.stopDaemon != nil {
+		c.stopDaemon()
+		c.stopDaemon = nil
+	}
+}
+
+// ConnectToRemoteDaemon dials the host's daemon socket and returns false when
+// no daemon answers.
+func (c *localHostConnector) ConnectToRemoteDaemon(ctx context.Context, _, _ string) (RemoteDaemonConnection, bool, error) {
+	var dialer net.Dialer
+
+	probe, err := dialer.DialContext(ctx, "unix", c.sockPath)
+	if err != nil {
+		return nil, false, nil //nolint:nilerr // no daemon answers on the socket
+	}
+
+	errors.Unchecked(probe.Close())
+
+	cc, err := grpc.NewClient("unix://"+c.sockPath,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(c.interceptShutdown))
+	if err != nil {
+		return nil, false, errors.Wrap(err)
+	}
+
+	return &testRemoteDaemonConn{cc: cc}, true, nil
+}
+
+// interceptShutdown stops the host's daemon on a Shutdown call, which on an
+// in-process daemon would signal the test process itself.
+func (c *localHostConnector) interceptShutdown(
+	ctx context.Context,
+	method string,
+	req, reply any,
+	cc *grpc.ClientConn,
+	invoker grpc.UnaryInvoker,
+	opts ...grpc.CallOption,
+) error {
+	if method != graftv1.GraftService_Shutdown_FullMethodName {
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.stopDaemonLocked()
+
+	return nil
+}
+
+// CopyFile writes a working binary at remotePath with exactly the given mode, as a host
+// with umask 0 would.
+func (c *localHostConnector) CopyFile(_ context.Context, _, remotePath, permissions string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.copies++
+
+	mode, err := strconv.ParseUint(permissions, 8, 32)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	if err := os.WriteFile(remotePath, []byte("graft"), 0o600); err != nil {
+		return errors.Wrap(err)
+	}
+
+	return errors.Wrap(os.Chmod(remotePath, os.FileMode(mode)))
+}
+
+// writeTestBinary returns a func that writes a daemon binary with the given content and mode.
+func writeTestBinary(content string, mode os.FileMode) func(t *testing.T, path string) {
+	return func(t *testing.T, path string) {
+		t.Helper()
+
+		test.That(t, os.WriteFile(path, []byte(content), 0o600), test.ShouldBeNil)
+		test.That(t, os.Chmod(path, mode), test.ShouldBeNil)
+	}
+}
+
+// symlinkTestBinary makes the daemon binary path a symlink to a working binary elsewhere.
+// binaryInLooseDirs returns a func that writes a working binary and makes the given number of
+// directories above it writable by their group.
+func binaryInLooseDirs(levels int) func(t *testing.T, path string) {
+	return func(t *testing.T, path string) {
+		t.Helper()
+
+		writeTestBinary("graft", 0o700)(t, path)
+
+		for dir := filepath.Dir(path); levels > 0; levels-- {
+			test.That(t, os.Chmod(dir, 0o775), test.ShouldBeNil)
+			dir = filepath.Dir(dir)
+		}
+	}
+}
+
+func symlinkTestBinary(t *testing.T, path string) {
+	t.Helper()
+
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	writeTestBinary("graft", 0o700)(t, target)
+	test.That(t, os.Symlink(target, path), test.ShouldBeNil)
+}
+
+func TestReconnectRestartsRemoteDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// daemonRuns keeps the daemon running, as when only the transport dropped.
+		daemonRuns bool
+		// noIdentity puts the daemon binary in the home directory, as a daemon without an identity does.
+		noIdentity bool
+		// placeBinary leaves the daemon binary on the host at path in the state the row needs.
+		placeBinary func(t *testing.T, path string)
+		// otherVersion makes the daemon binary on the host another version than ours.
+		otherVersion  bool
+		transportDown bool
+		wantStarts    int
+		wantCopies    int
+	}{
+		{name: "running daemon is kept", daemonRuns: true, placeBinary: writeTestBinary("graft", 0o700)},
+		{name: "binary in place restarts without a copy", placeBinary: writeTestBinary("graft", 0o700), wantStarts: 1},
+		{
+			name: "binary of another version is reinstalled", placeBinary: writeTestBinary("graft", 0o700), otherVersion: true,
+			wantStarts: 2, wantCopies: 1,
+		},
+		{
+			name: "binary that fails to start is reinstalled", placeBinary: writeTestBinary(brokenBinary, 0o700),
+			wantStarts: 2, wantCopies: 1,
+		},
+		{
+			name: "binary others can write is replaced before it runs", placeBinary: writeTestBinary("planted", 0o770),
+			wantStarts: 1, wantCopies: 1,
+		},
+		{
+			name: "binary any user can write is replaced before it runs", placeBinary: writeTestBinary("planted", 0o757),
+			wantStarts: 1, wantCopies: 1,
+		},
+		{
+			name: "binary behind a symlink is replaced before it runs", placeBinary: symlinkTestBinary,
+			wantStarts: 1, wantCopies: 1,
+		},
+		{
+			name: "state directories others can write are made private", placeBinary: binaryInLooseDirs(3),
+			wantStarts: 1,
+		},
+		{
+			name: "binary in a home others can write is copied fresh", noIdentity: true, placeBinary: binaryInLooseDirs(1),
+			wantStarts: 1, wantCopies: 1,
+		},
+		{name: "missing binary is installed", placeBinary: func(*testing.T, string) {}, wantStarts: 1, wantCopies: 1},
+		{name: "transport down backs off", placeBinary: writeTestBinary("graft", 0o700), transportDown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTestStateHome(t)
+			detachTestCommandHolders(t)
+
+			savedBuildVersion, savedOurVersion := buildVersion, ourVersion
+
+			t.Cleanup(func() { buildVersion, ourVersion = savedBuildVersion, savedOurVersion })
+
+			buildVersion = "v1.0.0-test"
+			ourVersion = BuildVersion()
+
+			if tc.otherVersion {
+				ourVersion = &graftv1.VersionInfo{Version: new("v1.0.1-test")}
+			}
+
+			connector := newLocalHostConnector(t)
+			if !tc.noIdentity {
+				connector.identity = "test-identity"
+			}
+
+			test.That(t, os.MkdirAll(filepath.Dir(connector.binaryPath()), 0o700), test.ShouldBeNil)
+			writeTestBinary("graft", 0o700)(t, connector.binaryPath())
+			_, err := connector.RunOneShotCommand(t.Context(), "graft daemon --as-remote")
+			test.That(t, err, test.ShouldBeNil)
+
+			client := graftv1.NewGraftServiceClient(connectToTestDaemon(t, connector.sockPath).ClientConn())
+			runClient, commandID, cancel := startCommandRequestOnDaemon(t, client, &graftv1.StartCommand{
+				Command:     "sh",
+				Arguments:   []string{"-c", "echo ready; exec cat"},
+				Cwd:         "/tmp",
+				Persistence: graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP,
+			})
+			recvUntilStdoutContains(t, runClient, "ready")
+			cancel()
+
+			daemon := newTestDaemon(t, connector)
+			t.Cleanup(func() { errors.Unchecked(daemon.Close()) })
+
+			reconnectCtx, cancelReconnect := context.WithCancel(t.Context())
+			defer cancelReconnect()
+
+			connector.mu.Lock()
+
+			if !tc.daemonRuns {
+				// The daemon stops while the command it holds keeps running.
+				connector.stopDaemonLocked()
+			}
+
+			test.That(t, os.Remove(connector.binaryPath()), test.ShouldBeNil)
+			tc.placeBinary(t, connector.binaryPath())
+
+			connector.startAttempts = 0
+
+			if tc.transportDown {
+				connector.transportErr = errConnectionNotFound
+				connector.onInit = func(attempt int) {
+					if attempt == 3 {
+						cancelReconnect()
+					}
+				}
+			}
+
+			connector.mu.Unlock()
+
+			reconnected := daemon.Reconnect(reconnectCtx)
+
+			connector.mu.Lock()
+			test.That(t, connector.startAttempts, test.ShouldEqual, tc.wantStarts)
+			test.That(t, connector.copies, test.ShouldEqual, tc.wantCopies)
+			initTimes := connector.initTimes
+			connector.mu.Unlock()
+
+			if tc.transportDown {
+				test.That(t, reconnected, test.ShouldBeFalse)
+				test.That(t, len(initTimes), test.ShouldEqual, 3)
+				test.That(t, initTimes[1].Sub(initTimes[0]), test.ShouldBeGreaterThanOrEqualTo, reconnectInitialBackoff)
+				test.That(t, initTimes[2].Sub(initTimes[1]), test.ShouldBeGreaterThanOrEqualTo, 2*reconnectInitialBackoff)
+
+				return
+			}
+
+			test.That(t, reconnected, test.ShouldBeTrue)
+
+			// The binary left on the host is a regular file that only its owner can write.
+			binaryInfo, err := os.Lstat(connector.binaryPath())
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, binaryInfo.Mode().IsRegular(), test.ShouldBeTrue)
+			test.That(t, binaryInfo.Mode().Perm()&0o022, test.ShouldEqual, os.FileMode(0))
+
+			// With an identity, the daemon directory and the two state directories above it are
+			// private to their owner.
+			for dir, levels := filepath.Dir(connector.binaryPath()), 3; !tc.noIdentity && levels > 0; levels-- {
+				dirInfo, err := os.Stat(dir)
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, dirInfo.Mode().Perm(), test.ShouldEqual, os.FileMode(0o700))
+
+				dir = filepath.Dir(dir)
+			}
+
+			state, _ := daemon.State()
+			test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+
+			commands := listCommandsOnDaemon(t, graftv1.NewGraftServiceClient(daemon.RemoteClientConn()))
+			test.That(t, len(commands), test.ShouldEqual, 1)
+			test.That(t, commands[0].GetCommandId(), test.ShouldEqual, commandID)
+			test.That(t, commands[0].GetRunning(), test.ShouldBeTrue)
+		})
+	}
 }

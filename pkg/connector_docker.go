@@ -452,7 +452,8 @@ func (conn *dockerConnector) CopyFile(
 		return errors.Wrap(copyErr)
 	}
 
-	cmd := fmt.Sprintf("chmod %s %s", permissions, remotePath)
+	// The copied file keeps the local owner from the tar header, so hand it to the exec user.
+	cmd := fmt.Sprintf("chown $(id -u) %[2]s && chmod %[1]s %[2]s", permissions, remotePath)
 	slog.DebugContext(ctx, "running", "cmd", cmd)
 
 	if _, runErr := conn.RunOneShotCommand(ctx, cmd); runErr != nil {

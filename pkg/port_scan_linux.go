@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,9 +14,12 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
-// Get all descendant PIDs of a parent (recursive).
-func getDescendants(parentPID int) (map[int]bool, error) {
-	pids := map[int]bool{parentPID: true}
+// getDescendants returns the given pids and all their descendants.
+func getDescendants(rootPIDs ...int) (map[int]bool, error) {
+	pids := map[int]bool{}
+	for _, pid := range rootPIDs {
+		pids[pid] = true
+	}
 
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -55,8 +59,8 @@ func getDescendants(parentPID int) (map[int]bool, error) {
 
 		children[ppid] = append(children[ppid], pid)
 	}
-	// BFS from parentPID
-	queue := []int{parentPID}
+	// BFS from the roots
+	queue := slices.Clone(rootPIDs)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -128,10 +132,11 @@ func getListeningPorts() []ListeningPort {
 	return ports
 }
 
-// GetPortsForParent returns all listening ports owned by the process tree rooted at parentPID.
-func GetPortsForParent(parentPID int) ([]ListeningPort, error) {
+// GetPortsForParent returns all listening ports owned by the process trees
+// rooted at the given pids.
+func GetPortsForParent(rootPIDs ...int) ([]ListeningPort, error) {
 	// 1. Get all descendant PIDs
-	pids, err := getDescendants(parentPID)
+	pids, err := getDescendants(rootPIDs...)
 	if err != nil {
 		return nil, err
 	}

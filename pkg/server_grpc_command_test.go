@@ -24,19 +24,28 @@ func startCommandOnDaemon(
 ) (graftv1.GraftService_RunCommandClient, string, context.CancelFunc) {
 	t.Helper()
 
+	return startCommandRequestOnDaemon(t, client, &graftv1.StartCommand{
+		Command:     "sh",
+		Arguments:   []string{"-c", script},
+		Persistence: persistence,
+	})
+}
+
+// startCommandRequestOnDaemon is startCommandOnDaemon for any start request.
+func startCommandRequestOnDaemon(
+	t *testing.T,
+	client graftv1.GraftServiceClient,
+	start *graftv1.StartCommand,
+) (graftv1.GraftService_RunCommandClient, string, context.CancelFunc) {
+	t.Helper()
+
 	streamCtx, cancel := context.WithCancel(t.Context())
 
 	runClient, err := client.RunCommand(streamCtx)
 	test.That(t, err, test.ShouldBeNil)
 
 	err = runClient.Send(&graftv1.RunCommandRequest{
-		Data: &graftv1.RunCommandRequest_Start{
-			Start: &graftv1.StartCommand{
-				Command:     "sh",
-				Arguments:   []string{"-c", script},
-				Persistence: persistence,
-			},
-		},
+		Data: &graftv1.RunCommandRequest_Start{Start: start},
 	})
 	test.That(t, err, test.ShouldBeNil)
 

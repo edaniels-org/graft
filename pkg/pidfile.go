@@ -50,6 +50,15 @@ func killDaemonByPIDFile(pidPath string) error {
 		return nil //nolint:nilerr // unparsable content means no live daemon to kill
 	}
 
+	// After a pid namespace starts over, as when a container restarts, the recorded pid can
+	// belong to this daemon or to the process starting it. Neither is a previous daemon, and
+	// signalling either would kill the start in progress.
+	if pid == os.Getpid() || pid == os.Getppid() {
+		os.Remove(pidPath)
+
+		return nil
+	}
+
 	// Check if the process is alive.
 	if err := processSignal(pid, 0); err != nil {
 		// Process is dead; clean up stale PID file.

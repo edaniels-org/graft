@@ -116,12 +116,7 @@ func (srv *Server) runManagedLocalCommand(
 	server graftv1.GraftService_RunCommandServer,
 	startReqStart *graftv1.StartCommand,
 ) error {
-	runningCmd, err := srv.runLocalCommand(server.Context(), startReqStart)
-	if err != nil {
-		return err
-	}
-
-	managed, err := srv.cmdRegistry.Register(runningCmd, ManagedCommandSpec{
+	spec := ManagedCommandSpec{
 		Display: commandDisplay(startReqStart),
 		CWD:     startReqStart.GetCwd(),
 		Pty:     startReqStart.GetAllocatePty(),
@@ -130,16 +125,23 @@ func (srv *Server) runManagedLocalCommand(
 			startReqStart.GetAllocatePty(),
 			startReqStart.GetShell(),
 		),
-	})
+	}
+
+	var (
+		managed *ManagedCommand
+		err     error
+	)
+
+	// Kept commands run under a command holder so they survive this daemon.
+	// Kill-policy commands die with their client anyway and skip the extra
+	// process.
+	if spec.Persistence == persistenceKeep && srv.cmdRegistry.holderDir != "" {
+		managed, err = srv.startHeldCommand(startReqStart, spec)
+	} else {
+		managed, err = srv.startOwnedCommand(server.Context(), startReqStart, spec)
+	}
+
 	if err != nil {
-		// The registry only refuses when shutting down; don't leak the process.
-		if sigErr := runningCmd.Signal(SignalKill); sigErr != nil {
-			slog.DebugContext(server.Context(), "error killing unregistered command", "error", sigErr)
-		}
-
-		_, _ = runningCmd.Wait() //nolint:errcheck // best-effort cleanup of an unregistered command
-		runningCmd.Release()
-
 		return err
 	}
 
@@ -159,6 +161,54 @@ func (srv *Server) runManagedLocalCommand(
 	}
 
 	return srv.serveManagedCommand(server, managed, handle, 0, 0)
+}
+
+// startOwnedCommand spawns the requested command as a child of this daemon
+// and registers it.
+func (srv *Server) startOwnedCommand(
+	ctx context.Context,
+	startReqStart *graftv1.StartCommand,
+	spec ManagedCommandSpec,
+) (*ManagedCommand, error) {
+	runningCmd, err := srv.runLocalCommand(ctx, startReqStart)
+	if err != nil {
+		return nil, err
+	}
+
+	managed, err := srv.cmdRegistry.Register(runningCmd, spec)
+	if err != nil {
+		// The registry only refuses when shutting down; don't leak the process.
+		if sigErr := runningCmd.Signal(SignalKill); sigErr != nil {
+			slog.DebugContext(ctx, "error killing unregistered command", "error", sigErr)
+		}
+
+		_, _ = runningCmd.Wait() //nolint:errcheck // best-effort cleanup of an unregistered command
+		runningCmd.Release()
+
+		return nil, err
+	}
+
+	return managed, nil
+}
+
+// startHeldCommand starts the requested command under a new command holder
+// and registers it.
+func (srv *Server) startHeldCommand(
+	startReqStart *graftv1.StartCommand,
+	spec ManagedCommandSpec,
+) (*ManagedCommand, error) {
+	argv, extraEnv, err := srv.localCommandLine(startReqStart)
+	if err != nil {
+		return nil, err
+	}
+
+	return srv.cmdRegistry.StartHeld(holderLaunch{
+		Argv:           argv,
+		ExtraEnv:       extraEnv,
+		Pty:            startReqStart.GetAllocatePty(),
+		RedirectStdout: startReqStart.GetRedirectStdout(),
+		RedirectStderr: startReqStart.GetRedirectStderr(),
+	}, spec)
 }
 
 // commandDisplay renders a start request as a human-readable command line.
@@ -613,9 +663,27 @@ func (srv *Server) handleRunningCommand(runningCmd RunningCommand, runServer gra
 // it will return a running command / shell. By the time this is run, it should be as if the command/shell is being run
 // from a local tty.
 func (srv *Server) runLocalCommand(ctx context.Context, cmdReq *graftv1.StartCommand) (*LocalRunningCommand, error) {
-	shellPath, err := findShellPath()
+	cmd, extraEnv, err := srv.localCommandLine(cmdReq)
 	if err != nil {
 		return nil, err
+	}
+
+	return ExecuteLocalCommand(
+		ctx,
+		cmd,
+		cmdReq.GetAllocatePty(),
+		cmdReq.GetRedirectStdout(),
+		cmdReq.GetRedirectStderr(),
+		extraEnv...,
+	)
+}
+
+// localCommandLine returns the argv and extra environment that run the
+// requested command or shell on this host.
+func (srv *Server) localCommandLine(cmdReq *graftv1.StartCommand) ([]string, []string, error) {
+	shellPath, err := findShellPath()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// For non-shell commands, prepend a DEBUG trap that re-evaluates env
@@ -662,12 +730,5 @@ func (srv *Server) runLocalCommand(ctx context.Context, cmdReq *graftv1.StartCom
 
 	extraEnv = append(extraEnv, cmdReq.GetExtraEnv()...)
 
-	return ExecuteLocalCommand(
-		ctx,
-		cmd,
-		cmdReq.GetAllocatePty(),
-		cmdReq.GetRedirectStdout(),
-		cmdReq.GetRedirectStderr(),
-		extraEnv...,
-	)
+	return cmd, extraEnv, nil
 }

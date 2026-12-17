@@ -33,11 +33,47 @@ type outputRing struct {
 }
 
 func newOutputRing(capacity int) *outputRing {
+	return newOutputRingAt(capacity, 0)
+}
+
+// newOutputRingAt returns an empty ring whose first byte will be at the
+// absolute offset start.
+func newOutputRingAt(capacity int, start uint64) *outputRing {
 	return &outputRing{
 		capacity: capacity,
+		start:    start,
+		released: start,
 		notify:   make(chan struct{}),
 		space:    make(chan struct{}),
 	}
+}
+
+// writeAt appends p, whose first byte is at the absolute offset, to an
+// evicting ring. Bytes below the ring's end are already held and skipped. An
+// offset past the end means the bytes in between were lost, so the ring drops
+// what it holds and restarts at offset. Only one goroutine may call writeAt.
+func (r *outputRing) writeAt(offset uint64, p []byte) {
+	r.mu.Lock()
+	end := r.start + uint64(len(r.buf))
+
+	switch {
+	case offset > end:
+		r.buf = r.buf[:0]
+		r.start = offset
+	case offset < end:
+		held := end - offset
+		if held >= uint64(len(p)) {
+			r.mu.Unlock()
+
+			return
+		}
+
+		p = p[held:]
+	}
+
+	r.mu.Unlock()
+
+	_, _ = r.writeEvicting(p) //nolint:errcheck // a closed ring drops late output
 }
 
 // setLossless enables backpressure mode. Must be called before any writes.

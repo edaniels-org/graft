@@ -41,6 +41,12 @@ func main() {
 		return
 	}
 
+	// A command holder (spawned by a remote daemon for a kept command) runs
+	// before CLI parsing so it installs no signal handlers and reads no config.
+	if len(os.Args) >= 2 && os.Args[1] == graft.CommandHolderSubcommand {
+		os.Exit(graft.CommandHolderMain(os.Args[2:]))
+	}
+
 	code := runCLI()
 	if code != 0 {
 		os.Exit(code)
