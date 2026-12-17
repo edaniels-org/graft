@@ -33,6 +33,7 @@ func TestDetachKeyReader(t *testing.T) {
 		{name: "ctrl-] byte", chunks: []string{"ab", "c\x1dzz", "more"}, wantPassed: "abc", wantDetached: true},
 		{name: "kitty encoding", chunks: []string{"x", "\x1b[93;5u"}, wantPassed: "x", wantDetached: true},
 		{name: "xterm modifyOtherKeys encoding", chunks: []string{"\x1b[27;5;93~"}, wantDetached: true},
+		{name: "first of two encodings", chunks: []string{"x\x1dy\x1b[93;5u"}, wantPassed: "x", wantDetached: true},
 		{name: "other ctrl keys pass", chunks: []string{"\x1b[91;5u\x1c"}, wantPassed: "\x1b[91;5u\x1c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -14,7 +14,9 @@ import (
 
 	"go.viam.com/test"
 	"google.golang.org/grpc"
+	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	grpcstatus "google.golang.org/grpc/status"
 
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
@@ -293,6 +295,53 @@ func TestForwardSignalsHangupDetachesWithoutForwarding(t *testing.T) {
 	}
 
 	close(sigs)
+}
+
+// endlessCommand is a running command that never exits and whose stdout never ends.
+type endlessCommand struct {
+	fakeSignalCommand
+
+	stdout *io.PipeReader
+	exit   chan struct{}
+}
+
+func (c *endlessCommand) Stdout() io.Reader { return c.stdout }
+func (c *endlessCommand) Wait() (int, error) {
+	<-c.exit
+
+	return 0, nil
+}
+
+func TestRunCommandGRPCClientHandlerDetachKey(t *testing.T) {
+	stdoutReader, stdoutWriter := io.Pipe()
+	defer stdoutWriter.Close()
+
+	handler := &RunCommandGRPCClientHandler{
+		stdin:  strings.NewReader("ab\x1d"),
+		stdout: io.Discard,
+		stderr: io.Discard,
+		runningCmd: &endlessCommand{
+			fakeSignalCommand: fakeSignalCommand{signals: make(chan string, 8)},
+			stdout:            stdoutReader,
+			exit:              make(chan struct{}),
+		},
+		detachKey: true,
+	}
+
+	handleErr := make(chan error, 1)
+
+	go func() {
+		_, err := handler.Handle(t.Context())
+		handleErr <- err
+	}()
+
+	// The detach key ends the attachment while the command runs and its output stays open.
+	select {
+	case err := <-handleErr:
+		test.That(t, grpcstatus.Code(err), test.ShouldEqual, grpccodes.Aborted)
+	case <-time.After(5 * time.Second):
+		test.That(t, "Handle still waiting after the detach key", test.ShouldBeEmpty)
+	}
 }
 
 func TestResolveEnvForwardNames(t *testing.T) {

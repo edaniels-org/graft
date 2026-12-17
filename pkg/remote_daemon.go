@@ -550,7 +550,7 @@ func (d *remoteDaemon) ensureDaemon(ctx context.Context) error {
 		return err
 	}
 
-	remoteConn, daemonIsOnline := d.tryConnectExistingDaemon(ctx, daemonPath, info.RemoteSocketPath)
+	remoteConn, daemonIsOnline, binaryIsOurs := d.tryConnectExistingDaemon(ctx, daemonPath, info.RemoteSocketPath)
 
 	var success bool
 
@@ -565,6 +565,13 @@ func (d *remoteDaemon) ensureDaemon(ctx context.Context) error {
 	reinstall := !daemonIsOnline || remoteConn == nil
 	if reinstall {
 		d.resetInstallState()
+	}
+
+	// A binary with no daemon answering is a daemon that exited or does not answer. Starting
+	// that binary again avoids copying it, and the version check below replaces it if it is stale.
+	if reinstall && binaryIsOurs {
+		remoteConn, daemonIsOnline = d.startExistingDaemon(ctx, daemonPath, info.RemoteSocketPath)
+		reinstall = !daemonIsOnline || remoteConn == nil
 	}
 
 	if !reinstall {
@@ -585,7 +592,6 @@ func (d *remoteDaemon) ensureDaemon(ctx context.Context) error {
 			daemonPath,
 			graftBinPath,
 			remoteConn,
-			true,
 		); reinstallErr != nil {
 			return reinstallErr
 		}
@@ -628,23 +634,35 @@ func (d *remoteDaemon) remoteDaemonBinPath(
 		return filepath.Join(homeDir, binBase), nil
 	}
 
+	// The daemon directory and graft's two state directories above it are made private to the
+	// connecting user, since anyone who can write one of them can swap the daemon binary. A
+	// daemon directory owned by another user is removed and made again. A state directory
+	// owned by another user fails the chmod, which fails the connection.
 	daemonDir := filepath.Dir(remoteSocketPath)
-	if _, mkErr := d.connector.RunOneShotCommand(ctx, "mkdir -p "+daemonDir); mkErr != nil {
+	remoteDir := filepath.Dir(daemonDir)
+
+	privateDirCmd := fmt.Sprintf(
+		"sh -c 'umask 077 && mkdir -p %[1]s && (test -O %[1]s || rm -rf %[1]s) && mkdir -p %[1]s && chmod 700 %[3]s %[2]s %[1]s'",
+		daemonDir, remoteDir, filepath.Dir(remoteDir))
+	if _, mkErr := d.connector.RunOneShotCommand(ctx, privateDirCmd); mkErr != nil {
 		return "", errors.WrapPrefix(mkErr, "error creating daemon directory")
 	}
 
 	return filepath.Join(daemonDir, binBase), nil
 }
 
-// tryConnectExistingDaemon checks if a daemon binary exists and tries to connect.
+// tryConnectExistingDaemon checks that the daemon binary is a regular file and its directory
+// a directory, both owned by the connecting user and writable by no other user, and if so
+// tries to connect. It returns the connection, whether a daemon answered, and whether the
+// binary passed the check. Any other binary is replaced by a fresh copy before it runs.
 func (d *remoteDaemon) tryConnectExistingDaemon(
 	ctx context.Context, daemonPath, remoteSocketPath string,
-) (RemoteDaemonConnection, bool) {
-	_, statErr := d.connector.RunOneShotCommand(ctx, "stat "+daemonPath)
-	if statErr != nil {
-		slog.DebugContext(ctx, "error running stat", "error", statErr)
+) (RemoteDaemonConnection, bool, bool) {
+	checkCmd := privatePathCheck(filepath.Dir(daemonPath), "d") + " && " + privatePathCheck(daemonPath, "f")
+	if _, checkErr := d.connector.RunOneShotCommand(ctx, checkCmd); checkErr != nil {
+		slog.DebugContext(ctx, "no daemon binary of ours in place", "error", checkErr)
 
-		return nil, false
+		return nil, false, false
 	}
 
 	slog.DebugContext(ctx, "checking if daemon is already running")
@@ -652,6 +670,32 @@ func (d *remoteDaemon) tryConnectExistingDaemon(
 	remoteConn, daemonIsOnline, connectErr := d.connector.ConnectToRemoteDaemon(ctx, daemonPath, remoteSocketPath)
 	if connectErr != nil {
 		slog.ErrorContext(ctx, "error connecting to remote daemon", "error", connectErr)
+	}
+
+	return remoteConn, daemonIsOnline, true
+}
+
+// privatePathCheck returns a shell test that path has the given find type, is owned by the
+// connecting user, and is writable by neither its group nor other users.
+func privatePathCheck(path, findType string) string {
+	return fmt.Sprintf("test -O %[1]s && find %[1]s -maxdepth 0 -type %[2]s ! -perm -020 ! -perm -002 | grep -q .",
+		path, findType)
+}
+
+// startExistingDaemon starts the daemon binary already at daemonPath and connects to it. It
+// returns the connection and whether the daemon answered.
+func (d *remoteDaemon) startExistingDaemon(
+	ctx context.Context, daemonPath, remoteSocketPath string,
+) (RemoteDaemonConnection, bool) {
+	fmt.Fprintln(OOBWriterFromContext(ctx), "starting daemon")
+
+	if startErr := d.startDaemon(ctx, daemonPath); startErr != nil {
+		return nil, false
+	}
+
+	remoteConn, daemonIsOnline, connectErr := d.connector.ConnectToRemoteDaemon(ctx, daemonPath, remoteSocketPath)
+	if connectErr != nil {
+		slog.ErrorContext(ctx, "error connecting to started remote daemon", "error", connectErr)
 	}
 
 	return remoteConn, daemonIsOnline
@@ -701,7 +745,6 @@ func (d *remoteDaemon) reinstallDaemon(
 	daemonPath string,
 	graftBinPath string,
 	remoteConn RemoteDaemonConnection,
-	replace bool,
 ) error {
 	if d.alreadyInstalled() {
 		return nil
@@ -743,21 +786,31 @@ func (d *remoteDaemon) reinstallDaemon(
 		ctx,
 		graftBinPath,
 		daemonPath,
-		"770",
+		"700",
 	); copyErr != nil {
 		slog.ErrorContext(ctx, "error copying daemon", "error", copyErr)
 
 		return errors.Wrap(copyErr)
 	}
 
+	if startErr := d.startDaemon(ctx, daemonPath); startErr != nil {
+		return startErr
+	}
+
+	slog.DebugContext(ctx, "done (re)installing")
+
+	return nil
+}
+
+// startDaemon starts the daemon binary at daemonPath on the remote, replacing any daemon
+// that holds its socket.
+func (d *remoteDaemon) startDaemon(ctx context.Context, daemonPath string) error {
 	daemonArgs := daemonPath + " daemon --as-remote"
 	if identity := d.connector.Identity(); identity != "" {
 		daemonArgs += " --identity " + identity
 	}
 
-	if replace {
-		daemonArgs += " --replace"
-	}
+	daemonArgs += " --replace"
 
 	cmd := fmt.Sprintf("GRAFT_LOG_LEVEL=%s bash -ic '%s'", d.logLevel.String(), daemonArgs)
 	slog.DebugContext(ctx, "starting daemon on remote", "cmd", cmd)
@@ -767,8 +820,6 @@ func (d *remoteDaemon) reinstallDaemon(
 
 		return errors.WrapPrefix(runErr, "error starting daemon")
 	}
-
-	slog.DebugContext(ctx, "done (re)installing", "cmd", cmd)
 
 	return nil
 }

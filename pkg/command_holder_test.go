@@ -108,12 +108,13 @@ func killCommandOnDaemon(t *testing.T, client graftv1.GraftServiceClient, comman
 	})
 }
 
-func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
-	defaultArgv := []string{"sh", "-c", "echo ready; head -n 1; exit 7"}
+// detachTestCommandHolders starts command holders outside the test process.
+// Test daemons share the test process, but a restarted daemon is a new
+// process that its holders do not descend from. setsid -f detaches each
+// holder from the test process the same way.
+func detachTestCommandHolders(t *testing.T) {
+	t.Helper()
 
-	// The daemons here share the test process, but a restarted daemon is a
-	// new process that its holders do not descend from. setsid -f detaches
-	// each holder from the test process the same way.
 	if setsidPath, err := exec.LookPath("setsid"); err == nil {
 		testBinary, err := os.Executable()
 		test.That(t, err, test.ShouldBeNil)
@@ -125,6 +126,12 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 
 		t.Cleanup(func() { commandHolderArgv = defaultHolderArgv })
 	}
+}
+
+func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
+	defaultArgv := []string{"sh", "-c", "echo ready; head -n 1; exit 7"}
+
+	detachTestCommandHolders(t)
 
 	// A port no one listens on, for the command that listens after adoption.
 	var listenConfig net.ListenConfig
