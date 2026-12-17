@@ -908,6 +908,9 @@ type RunCommandGRPCClientHandler struct {
 	stderr        io.Writer
 	runningCmd    RunningCommand
 	outputWriters sync.WaitGroup
+	// detachKey makes the detach key (see [DetachKeyHelp]) in stdin end the attachment, as
+	// closing the terminal does. Set only when stdin is a terminal in raw mode.
+	detachKey bool
 }
 
 func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
@@ -952,15 +955,22 @@ func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
 
 	go forwardSignalsToCommand(ctx, h.runningCmd, sigForwardChan, terminated)
 
+	stdin := h.stdin
+
+	var detached <-chan struct{}
+
+	if h.detachKey {
+		detachReader := newDetachKeyReader(h.stdin)
+		stdin, detached = detachReader, detachReader.detached
+	}
+
 	go func() {
 		defer h.runningCmd.Stdin().Close()
 
-		if _, err := io.Copy(h.runningCmd.Stdin(), h.stdin); err != nil {
+		if _, err := io.Copy(h.runningCmd.Stdin(), stdin); err != nil {
 			slog.ErrorContext(ctx, "error copying stdin", "error", err)
 		}
 	}()
-
-	defer h.outputWriters.Wait()
 
 	h.outputWriters.Go(func() {
 		if _, err := io.Copy(h.stdout, h.runningCmd.Stdout()); err != nil {
@@ -990,8 +1000,13 @@ func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
 	select {
 	case res = <-waitCh:
 	case code := <-terminated:
-		// SIGTERM/SIGHUP: the client is going away; don't wait for the command.
+		// SIGTERM/SIGHUP: the client is going away; wait for neither the command nor its
+		// output, which keeps streaming while the command runs.
 		return code, nil
+	case <-detached:
+		// Leaving like a closed terminal does: the command's persistence decides what happens
+		// to it. Callers report Aborted as a detach.
+		return 0, errors.Wrap(grpcstatus.Error(grpccodes.Aborted, "detached"))
 	}
 
 	// unblock anything waiting on stdin
@@ -1195,6 +1210,7 @@ func (client *LocalClient) runCommand(
 		stdout:     os.Stdout,
 		stderr:     os.Stderr,
 		runningCmd: runningCmd,
+		detachKey:  allocatePty,
 	}
 
 	code, handleErr := handler.Handle(ctx)

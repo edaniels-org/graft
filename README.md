@@ -76,7 +76,7 @@ graft kill <id>                # terminate a command's process group
 
 If the network drops mid-command (laptop sleep, SSH blip), attached commands resume automatically once the connection reconnects, and disconnected commands are held for up to an hour awaiting re-attach. Interactive (pty) sessions replay the most recent 1MiB per stream on resume, dropping older history tmux-style; piped commands get TCP-like semantics instead, no output is ever dropped, and the command blocks in write once the buffer fills until its consumer returns.
 
-Signals sent to graft during a run or attach (Ctrl-C, SIGTERM, SIGQUIT, SIGUSR1/2) are forwarded to the remote command, like a local foreground process. Closing the terminal (SIGHUP) detaches instead of forwarding, so kept commands survive it; use `graft detach <id>` from another terminal to detach deliberately.
+Signals sent to graft during a run or attach (Ctrl-C, SIGTERM, SIGQUIT, SIGUSR1/2) are forwarded to the remote command, like a local foreground process. Closing the terminal (SIGHUP) detaches instead of forwarding, so kept commands survive it. Ctrl-] in an interactive run or attach leaves the same way, and `graft detach <id>` from another terminal detaches a command and keeps it alive.
 
 ## Use with Claude Code
 

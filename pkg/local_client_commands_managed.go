@@ -173,6 +173,7 @@ func (client *LocalClient) AttachManagedCommand(
 		stdout:     os.Stdout,
 		stderr:     os.Stderr,
 		runningCmd: runningCmd,
+		detachKey:  interactive,
 	}
 
 	code, handleErr := handler.Handle(ctx)
