@@ -47,7 +47,9 @@ func (s *sshConnectorFactory) CreateConnector(
 type sshConnector struct {
 	identity string
 	scheme   *sshConnectorFactory
-	destURL  *url.URL
+	// requestedURL is the destination as it was given, before the ssh config resolved it into destURL.
+	requestedURL url.URL
+	destURL      *url.URL
 
 	sshClientMu sync.Mutex
 	sshClient   *ssh.Client
@@ -56,9 +58,10 @@ type sshConnector struct {
 // newSSHConnector returns an uninitialized ssh based [RemoteConnector].
 func (s *sshConnectorFactory) newSSHConnector(destURL *url.URL, identity string) RemoteConnector {
 	return &sshConnector{
-		identity: identity,
-		destURL:  destURL,
-		scheme:   s,
+		identity:     identity,
+		requestedURL: *destURL,
+		destURL:      destURL,
+		scheme:       s,
 	}
 }
 
@@ -119,20 +122,23 @@ func (conn *sshConnector) ProbeUDS(ctx context.Context) error {
 //
 // TODO(erd): utilize already init?
 func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error) {
-	hostAlias := conn.destURL.Hostname()
-	explicitPort := conn.destURL.Port()
+	hostAlias := conn.requestedURL.Hostname()
+	explicitPort := conn.requestedURL.Port()
 
 	var explicitUser string
-	if conn.destURL.User != nil {
-		explicitUser = conn.destURL.User.Username()
+	if conn.requestedURL.User != nil {
+		explicitUser = conn.requestedURL.User.Username()
 	}
 
-	resolved := resolveSSHConfig(conn.scheme.sshConfigLookup, hostAlias, explicitPort, explicitUser)
+	resolved, err := resolveSSHConfig(conn.scheme.sshConfigLookup, hostAlias, explicitPort, explicitUser)
+	if err != nil {
+		return false, err
+	}
 
 	if resolved.User == "" {
-		currentUser, err := user.Current()
-		if err != nil {
-			return false, errors.WrapPrefix(err, "error determining current user")
+		currentUser, userErr := user.Current()
+		if userErr != nil {
+			return false, errors.WrapPrefix(userErr, "error determining current user")
 		}
 
 		resolved.User = currentUser.Username
@@ -161,10 +167,7 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 	}
 	clientConfig.SetDefaults()
 
-	var (
-		sshConn net.Conn
-		err     error
-	)
+	var sshConn net.Conn
 
 	if resolved.ProxyCommand != "" {
 		logger.DebugContext(initCtx, "using ProxyCommand for SSH connection", "command", resolved.ProxyCommand)

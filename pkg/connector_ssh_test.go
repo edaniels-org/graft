@@ -73,7 +73,8 @@ func TestSSHConnectorUsesResolvedConfig(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved := resolveSSHConfig(resolver, "myalias", "", "")
+	resolved, err := resolveSSHConfig(resolver, "myalias", "", "")
+	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.Hostname, test.ShouldEqual, "real.host.example.com")
 	test.That(t, resolved.Port, test.ShouldEqual, "2222")
@@ -92,7 +93,8 @@ func TestSSHConnectorNoProxyCommandUsesTCPPath(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved := resolveSSHConfig(resolver, "myhost", "", "")
+	resolved, err := resolveSSHConfig(resolver, "myhost", "", "")
+	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.ProxyCommand, test.ShouldBeEmpty)
 	test.That(t, resolved.Hostname, test.ShouldEqual, "resolved.host.com")

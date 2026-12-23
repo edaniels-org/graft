@@ -139,7 +139,7 @@ func CheckUpdates(ctx context.Context, client ReleaseClient, currentVersion stri
 
 // ResolveSSHDetails resolves SSH configuration and returns detail lines for display.
 func ResolveSSHDetails(hostAlias, fallbackPort, fallbackUser string, resolver sshConfigResolver) []string {
-	resolved := resolveSSHConfig(resolver, hostAlias, fallbackPort, fallbackUser)
+	resolved, err := resolveSSHConfig(resolver, hostAlias, fallbackPort, fallbackUser)
 
 	details := []string{
 		"Hostname: " + resolved.Hostname,
@@ -151,14 +151,16 @@ func ResolveSSHDetails(hostAlias, fallbackPort, fallbackUser string, resolver ss
 	}
 
 	for _, f := range resolved.IdentityFiles {
-		if _, err := os.Stat(f); err != nil {
+		if _, statErr := os.Stat(f); statErr != nil {
 			continue
 		}
 
 		details = append(details, "Identity: "+f)
 	}
 
-	if resolved.ProxyCommand != "" {
+	if err != nil {
+		details = append(details, "Proxy:    "+err.Error())
+	} else if resolved.ProxyCommand != "" {
 		details = append(details, "Proxy:    "+resolved.ProxyCommand)
 	}
 
