@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"sync"
 	"syscall"
@@ -657,6 +658,9 @@ func (mgr *SessionManager) selectConnectionForCommand(
 	return fwdCmd, nil
 }
 
+// plainShellPath matches the paths that no shell changes, without quotes.
+var plainShellPath = regexp.MustCompile(`^[A-Za-z0-9_./][A-Za-z0-9_./+@:,-]*$`)
+
 var errConnectionNotConnected = errors.NewBare("connection not connected")
 
 // RunCommand figures out where to send a command issued by a session.
@@ -737,6 +741,17 @@ func (mgr *SessionManager) RunCommand(
 		cwd = cwdMatch
 	}
 
+	if rootErr := checkRemoteRoot(cwd); rootErr != nil {
+		return nil, rootErr
+	}
+
+	// The remote daemon runs the command as shell code. What the user typed may be just that, but a path
+	// found on the remote is only a path. graft ps shows the result, so a plain path stays as it is.
+	shellCommand := resolvedFwdCmd.path
+	if shellCommand != command && !plainShellPath.MatchString(shellCommand) {
+		shellCommand = QuotePathForShell(shellCommand)
+	}
+
 	slog.DebugContext(runCtx, "run command",
 		"shell", shell,
 		"sudo", sudo,
@@ -752,7 +767,7 @@ func (mgr *SessionManager) RunCommand(
 		runCtx,
 		cwd,
 		shell,
-		resolvedFwdCmd.path,
+		shellCommand,
 		arguments,
 		extraEnv,
 		sudo,

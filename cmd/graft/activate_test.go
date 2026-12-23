@@ -265,3 +265,30 @@ func TestActivateScriptConnectionPromptPrefix(t *testing.T) {
 		test.That(t, script, test.ShouldContainSubstring, "[$GRAFT_CONNECTION]")
 	})
 }
+
+func TestActivateScriptWithInstallDirectoryNames(t *testing.T) {
+	for _, shell := range []string{shellBash, shellZsh, shellFish} {
+		for _, name := range []string{"plain", "with space", "it's", "$(touch pwned)", "; touch pwned"} {
+			t.Run(shell+" "+name, func(t *testing.T) {
+				shellPath, err := exec.LookPath(shell)
+				if err != nil {
+					t.Skipf("%s not available on this system", shell)
+				}
+
+				dir := t.TempDir()
+				installDir := filepath.Join(dir, name)
+				script, err := generateActivateScript(shell, filepath.Join(installDir, "graft"))
+				test.That(t, err, test.ShouldBeNil)
+
+				cmd := exec.CommandContext(t.Context(), shellPath, "-c", script+"\nprintenv _GC_LOCAL_PATH")
+				cmd.Dir = dir
+				output, err := cmd.Output()
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, string(output), test.ShouldStartWith, installDir+":")
+
+				_, err = os.Stat(filepath.Join(dir, "pwned"))
+				test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
+			})
+		}
+	}
+}

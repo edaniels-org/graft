@@ -343,7 +343,7 @@ func (conn *sshConnector) connectViaStdioTunnel(
 		return nil, false, errors.WrapPrefix(err, "error getting stdout pipe for stdio tunnel")
 	}
 
-	rawCmd := remoteBinPath + " raw"
+	rawCmd := QuotePathForShell(remoteBinPath) + " raw"
 	if conn.identity != "" {
 		rawCmd += " " + conn.identity
 	}

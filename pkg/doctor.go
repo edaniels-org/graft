@@ -264,7 +264,7 @@ func CheckRemoteDaemon(
 	}
 
 	// Check if binary exists.
-	_, statErr := connector.RunOneShotCommand(ctx, "stat "+binPath)
+	_, statErr := connector.RunOneShotCommand(ctx, "stat "+QuotePathForShell(binPath))
 	if statErr != nil {
 		return CheckResult{
 			Name:    "Remote daemon",

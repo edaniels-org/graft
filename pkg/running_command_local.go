@@ -554,7 +554,7 @@ func makeShellCommand(shellPath string, cwd string) []string {
 		return cmd
 	}
 
-	return append(cmd, "-c", fmt.Sprintf("cd %s && %s", cwd, shellPath))
+	return append(cmd, "-c", fmt.Sprintf("cd %s && %s", QuotePathForShell(cwd), QuotePathForShell(shellPath)))
 }
 
 // makeCommandWrappedInShell sets up a command to for running a command in a chosen shell starting in a CWD.
@@ -572,7 +572,7 @@ func makeCommandWrappedInShell(
 	}
 
 	if len(cwd) != 0 {
-		wrappedCmd = append(wrappedCmd, fmt.Sprintf("cd %s && ", cwd))
+		wrappedCmd = append(wrappedCmd, fmt.Sprintf("cd %s && ", QuotePathForShell(cwd)))
 	}
 
 	if withSudo {

@@ -2,9 +2,12 @@ package graft
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/edaniels/graft/errors"
 )
 
 var (
@@ -102,4 +105,40 @@ func quoteArgumentForRemoteShell(argument string) []string {
 	shellWord.WriteByte('\'')
 
 	return strings.Split(shellWord.String(), " ")
+}
+
+// expandingTilde matches the leading ~/ or ~user/ of a path that a shell expands to a home directory.
+var expandingTilde = regexp.MustCompile(`^~([A-Za-z_][A-Za-z0-9_.-]*)?(/|$)`)
+
+// QuotePathForShell returns path as one shell word in which only a leading ~/ or ~user/ still expands. A
+// relative path that a command could take for an option starts with ./ in the result.
+func QuotePathForShell(path string) string {
+	tilde := expandingTilde.FindString(path)
+	path = path[len(tilde):]
+
+	if tilde != "" && path == "" {
+		return tilde
+	}
+
+	if tilde == "" && (strings.HasPrefix(path, "-") || strings.HasPrefix(path, "+")) {
+		path = "./" + path
+	}
+
+	return tilde + quoteForShell(path)
+}
+
+// checkRemoteRoot returns an error if a remote directory starts with a shell variable such as $HOME.
+// Graft quotes remote directories, so it would mean a directory with that literal name.
+func checkRemoteRoot(root string) error {
+	if strings.HasPrefix(root, "$") {
+		return errors.Errorf(
+			"remote directory %q starts with a shell variable, which graft does not expand: use ~/ for the home directory", root)
+	}
+
+	return nil
+}
+
+// quoteForShell returns text as one shell word in which nothing expands.
+func quoteForShell(text string) string {
+	return strings.Join(quoteArgumentForRemoteShell(text), " ")
 }

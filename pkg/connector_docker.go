@@ -304,7 +304,7 @@ func (conn *dockerConnector) ConnectToRemoteDaemon(
 	_ string,
 ) (RemoteDaemonConnection, bool, error) {
 	// raw gives us a UDS connection to the daemon
-	cmd := []string{remoteBinPath, "raw"}
+	cmd := []string{QuotePathForShell(remoteBinPath), "raw"}
 	if conn.identity != "" {
 		cmd = append(cmd, conn.identity)
 	}
@@ -453,7 +453,7 @@ func (conn *dockerConnector) CopyFile(
 	}
 
 	// The copied file keeps the local owner from the tar header, so hand it to the exec user.
-	cmd := fmt.Sprintf("chown $(id -u) %[2]s && chmod %[1]s %[2]s", permissions, remotePath)
+	cmd := fmt.Sprintf("chown $(id -u) %[2]s && chmod %[1]s %[2]s", permissions, QuotePathForShell(remotePath))
 	slog.DebugContext(ctx, "running", "cmd", cmd)
 
 	if _, runErr := conn.RunOneShotCommand(ctx, cmd); runErr != nil {
@@ -486,7 +486,7 @@ func (conn *dockerConnector) runOneShotCommand(
 ) (string, error) {
 	runningCmd, err := conn.runContainerExec(
 		ctx,
-		[]string{defaultShellPath, "-c", fmt.Sprintf(`"%s"`, command)}, // quoted becauase it gets wrapped below
+		dockerOneShotArgv(command),
 		true,
 	)
 	if err != nil {
@@ -551,6 +551,11 @@ func (conn *dockerConnector) runOneShotCommand(
 	}
 
 	return finalOutput, finalErr
+}
+
+// dockerOneShotArgv returns the words that run command in a shell once dockerWrapper joins them.
+func dockerOneShotArgv(command string) []string {
+	return []string{defaultShellPath, "-c", quoteForShell(command)}
 }
 
 // dockerWrapper is used to run a command while grabing the docker native PID (so it can be later killed).

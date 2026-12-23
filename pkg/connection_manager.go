@@ -489,11 +489,16 @@ func (mgr *ConnectionManager) Initialize(
 	localRoot, remoteRoot, identity string,
 	background, willSync bool,
 ) (*Connection, error) {
+	if err := checkRemoteRoot(remoteRoot); err != nil {
+		return nil, err
+	}
+
 	return mgr.initialize(ctx, name, destURL, localRoot, remoteRoot, identity, true, background, willSync)
 }
 
 // Restore ensures a connection is re-established. It's similar to Initialize but will only ensure the connection's
-// daemon is running.
+// daemon is running. A saved remote root that Initialize would refuse is kept, and commands that need it
+// return the error, so that the connection can still be given another root.
 func (mgr *ConnectionManager) Restore(
 	ctx context.Context,
 	name string,

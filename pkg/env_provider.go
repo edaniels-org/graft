@@ -257,7 +257,7 @@ func (eps *EnvProviderSet) ShellHookPrefix() string {
 
 		var prefix string
 		if trustEnv := mp.trustedConfigPathsEnv(); trustEnv != "" {
-			prefix = "export " + trustEnv + "; "
+			prefix = "export " + quoteForShell(trustEnv) + "; "
 		}
 
 		return prefix + `trap 'eval "$(mise hook-env -s bash 2>/dev/null)"' DEBUG; `
