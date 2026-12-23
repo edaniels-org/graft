@@ -701,13 +701,13 @@ func (srv *Server) localCommandLine(cmdReq *graftv1.StartCommand) ([]string, []s
 		return nil, nil, err
 	}
 
-	// For non-shell commands, prepend a DEBUG trap that re-evaluates env
-	// managers (e.g. mise) before every simple command. This makes env
-	// activation directory-aware even in compound commands like
-	// "cd / && which go" without fragile command string parsing.
+	// For non-shell commands, prepend a hook that re-evaluates env managers
+	// (e.g. mise) as the command changes directory. This makes env activation
+	// directory-aware even in compound commands like "cd / && which go"
+	// without fragile command string parsing.
 	var shellHookPrefix string
 	if !cmdReq.GetShell() && srv.envProviders != nil {
-		shellHookPrefix = srv.envProviders.ShellHookPrefix()
+		shellHookPrefix = srv.envProviders.ShellHookPrefix(shellPath)
 	}
 
 	var cmd []string

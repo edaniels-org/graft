@@ -245,10 +245,26 @@ func (eps *EnvProviderSet) discoverAndCacheSearchPaths(ctx context.Context, dir 
 	return pathDirs
 }
 
-// ShellHookPrefix returns a bash DEBUG trap that re-evaluates mise
-// before every simple command. This makes env activation directory-aware
-// in non-interactive bash -c invocations without any command string parsing.
-func (eps *EnvProviderSet) ShellHookPrefix() string {
+// zshMiseHook evaluates mise now, after each change of directory and after each mise command. It keeps
+// the user's own chpwd and mise functions.
+//
+// A command run by mise itself, such as "mise run build", loses its exit status when a SIGINT arrives. The
+// mise function keeps zsh running as its parent, and zsh dies from that SIGINT.
+const zshMiseHook = `_graft_mise_hook() { eval "$(command mise hook-env -s bash 2>/dev/null)"; }; ` +
+	`chpwd_functions+=(_graft_mise_hook); ` +
+	`(( $+functions[mise] )) || functions[mise]='command mise "$@"; local mise_status=$?; _graft_mise_hook; return $mise_status'; ` +
+	`_graft_mise_hook; `
+
+// ShellHookPrefix returns shell code that re-evaluates mise while a non-interactive -c command runs,
+// without any command string parsing.
+//
+// Shells other than zsh get a bash DEBUG trap, which runs before every simple command. In zsh that trap
+// runs only once for a whole "cd / && which go" list, and any trap keeps zsh running as the parent of
+// the command, where it dies from a SIGINT the command handles and hides the command's exit status. So
+// zsh re-evaluates mise after each change of directory and after each mise command, such as mise use. It
+// does not notice a mise config file that something else edits, or a mise command run through a mise
+// function the user's own zsh startup files define.
+func (eps *EnvProviderSet) ShellHookPrefix(shellPath string) string {
 	for _, p := range eps.providers {
 		mp, ok := p.(*miseEnvProvider)
 		if !ok {
@@ -258,6 +274,10 @@ func (eps *EnvProviderSet) ShellHookPrefix() string {
 		var prefix string
 		if trustEnv := mp.trustedConfigPathsEnv(); trustEnv != "" {
 			prefix = "export " + quoteForShell(trustEnv) + "; "
+		}
+
+		if filepath.Base(shellPath) == "zsh" {
+			return prefix + zshMiseHook
 		}
 
 		return prefix + `trap 'eval "$(mise hook-env -s bash 2>/dev/null)"' DEBUG; `
