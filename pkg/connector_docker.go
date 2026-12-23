@@ -2,10 +2,14 @@ package graft
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -51,14 +55,98 @@ func (s *dockerConnectorFactory) ensureDockerRunning(ctx context.Context) error 
 	return s.initErr
 }
 
+// newDockerClient returns a client for the engine DOCKER_HOST names, or else for the unix socket of the
+// docker CLI's current context. A context that is not on a unix socket, such as a tcp:// or ssh:// one, is
+// skipped with a warning and the default socket is used.
+func newDockerClient() (*client.Client, error) {
+	opts := []client.Opt{client.FromEnv}
+
+	if os.Getenv(client.EnvOverrideHost) == "" {
+		host, err := dockerContextHost()
+		if err != nil {
+			slog.Warn("error reading docker context; using the default docker socket", "error", err)
+		}
+
+		switch {
+		case strings.HasPrefix(host, "unix://"):
+			opts = append(opts, client.WithHost(host))
+		case host != "":
+			slog.Warn("only docker contexts on a unix socket are supported; using the default docker socket", "context_host", host)
+		}
+	}
+
+	dockerClient, err := client.New(opts...)
+
+	return dockerClient, errors.Wrap(err)
+}
+
+// dockerContextHost returns the engine address of the docker CLI's current context, or an empty string
+// for the default context. Docker Desktop serves only its own context unless it is allowed to link the
+// default socket.
+func dockerContextHost() (string, error) {
+	configDir := os.Getenv("DOCKER_CONFIG")
+	if configDir == "" {
+		homeDir, err := os.UserHomeDir()
+		if err != nil {
+			return "", errors.Wrap(err)
+		}
+
+		configDir = filepath.Join(homeDir, ".docker")
+	}
+
+	contextName := os.Getenv("DOCKER_CONTEXT")
+	if contextName == "" {
+		var config struct {
+			CurrentContext string `json:"currentContext"`
+		}
+
+		err := readJSONFile(filepath.Join(configDir, "config.json"), &config)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+
+		contextName = config.CurrentContext
+	}
+
+	if contextName == "" || contextName == "default" {
+		return "", nil
+	}
+
+	var meta struct {
+		Endpoints struct {
+			Docker struct {
+				Host string
+			} `json:"docker"`
+		}
+	}
+
+	// The docker CLI names a context's directory after the hash of the context's name.
+	contextID := sha256.Sum256([]byte(contextName))
+	if err := readJSONFile(
+		filepath.Join(configDir, "contexts", "meta", hex.EncodeToString(contextID[:]), "meta.json"), &meta); err != nil {
+		return "", err
+	}
+
+	return meta.Endpoints.Docker.Host, nil
+}
+
+func readJSONFile(path string, value any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	return errors.Wrap(json.Unmarshal(data, value))
+}
+
 // initDockerClient creates a docker client and ensures the engine is reachable,
 // starting it if necessary on supported platforms.
 func initDockerClient(ctx context.Context) (*client.Client, error) {
-	dockerClient, err := client.New(client.FromEnv)
+	dockerClient, err := newDockerClient()
 	if err != nil {
 		slog.ErrorContext(ctx, "error creating new client", "error", err)
 
-		return nil, errors.Wrap(err)
+		return nil, err
 	}
 
 	_, infoErr := dockerClient.Info(ctx, client.InfoOptions{})
@@ -304,7 +392,7 @@ func (conn *dockerConnector) ConnectToRemoteDaemon(
 	_ string,
 ) (RemoteDaemonConnection, bool, error) {
 	// raw gives us a UDS connection to the daemon
-	cmd := []string{remoteBinPath, "raw"}
+	cmd := []string{QuotePathForShell(remoteBinPath), "raw"}
 	if conn.identity != "" {
 		cmd = append(cmd, conn.identity)
 	}
@@ -453,7 +541,7 @@ func (conn *dockerConnector) CopyFile(
 	}
 
 	// The copied file keeps the local owner from the tar header, so hand it to the exec user.
-	cmd := fmt.Sprintf("chown $(id -u) %[2]s && chmod %[1]s %[2]s", permissions, remotePath)
+	cmd := fmt.Sprintf("chown $(id -u) %[2]s && chmod %[1]s %[2]s", permissions, QuotePathForShell(remotePath))
 	slog.DebugContext(ctx, "running", "cmd", cmd)
 
 	if _, runErr := conn.RunOneShotCommand(ctx, cmd); runErr != nil {
@@ -486,7 +574,7 @@ func (conn *dockerConnector) runOneShotCommand(
 ) (string, error) {
 	runningCmd, err := conn.runContainerExec(
 		ctx,
-		[]string{defaultShellPath, "-c", fmt.Sprintf(`"%s"`, command)}, // quoted becauase it gets wrapped below
+		dockerOneShotArgv(command),
 		true,
 	)
 	if err != nil {
@@ -551,6 +639,11 @@ func (conn *dockerConnector) runOneShotCommand(
 	}
 
 	return finalOutput, finalErr
+}
+
+// dockerOneShotArgv returns the words that run command in a shell once dockerWrapper joins them.
+func dockerOneShotArgv(command string) []string {
+	return []string{defaultShellPath, "-c", quoteForShell(command)}
 }
 
 // dockerWrapper is used to run a command while grabing the docker native PID (so it can be later killed).

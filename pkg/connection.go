@@ -194,7 +194,7 @@ func (conn *Connection) RunCommand(
 	commandID := started.Started.GetCommandId()
 
 	return newResumableRemoteRunningCommand(
-		ctx, runClient, commandID, conn.Name(), conn.reattachFunc(commandID), 0, 0,
+		ctx, runClient, started.Started.GetAcceptsStdinEof(), commandID, conn.Name(), conn.reattachFunc(commandID), 0, 0,
 		conn.deliberateDetachFunc(commandID, started.Started.GetPersistence()),
 	), nil
 }
@@ -296,7 +296,7 @@ func (conn *Connection) AttachCommand(
 	}
 
 	runningCmd := newResumableRemoteRunningCommand(
-		ctx, runClient, commandID, conn.Name(), conn.reattachFunc(commandID),
+		ctx, runClient, attached.GetAcceptsStdinEof(), commandID, conn.Name(), conn.reattachFunc(commandID),
 		attached.GetStdoutReplayOffset(), attached.GetStderrReplayOffset(),
 		conn.deliberateDetachFunc(commandID, attached.GetPersistence()),
 	)
@@ -486,6 +486,10 @@ func (conn *Connection) Roots() (string, string) {
 }
 
 func (conn *Connection) SetRoots(localRoot, remoteRoot string) error {
+	if err := checkRemoteRoot(remoteRoot); err != nil {
+		return err
+	}
+
 	conn.syncMu.Lock()
 	defer conn.syncMu.Unlock()
 
@@ -578,6 +582,10 @@ func (conn *Connection) EstablishSynchronization(
 	syncIntent SynchronizationIntent,
 	syncManager *synchronization.Manager,
 ) ([]string, error) {
+	if err := checkRemoteRoot(syncIntent.ToRemote); err != nil {
+		return nil, err
+	}
+
 	// syncMu, not mu, is held across the I/O below; syncMu makes this the only
 	// writer of synchronizations (Close aside), so the snapshot stays current.
 	conn.syncMu.Lock()
@@ -623,12 +631,12 @@ func (conn *Connection) EstablishSynchronization(
 		return nil, nil
 	}
 
-	resolvedPath, resolveErr := conn.lockedDaemon().Connector().RunOneShotCommand(ctx, "echo "+syncIntent.ToRemote)
+	resolvedPath, resolveErr := conn.lockedDaemon().Connector().RunOneShotCommand(ctx, resolveRemotePathCommand(syncIntent.ToRemote))
 	if resolveErr != nil {
 		return nil, errors.WrapPrefix(resolveErr, "error resolving sync to remote path")
 	}
 
-	syncIntent.ToRemote = strings.TrimSpace(strings.TrimSuffix(resolvedPath, "\n"))
+	syncIntent.ToRemote = trimResolvedPath(resolvedPath)
 
 	// Re-check after resolution: an unresolved intent (e.g., "~/foo") may now match
 	// an already-active resolved entry.

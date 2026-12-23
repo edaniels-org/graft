@@ -29,6 +29,10 @@ const (
 	// before escalation to SIGKILL.
 	defaultKillGrace = 5 * time.Second
 
+	// groupExitPollInterval is how often a terminated command group is checked for members that are
+	// still running after its leader exited.
+	groupExitPollInterval = 20 * time.Millisecond
+
 	// defaultDetachKillDelay is how long a kill-policy command survives after
 	// its client stream breaks without an explicit goodbye. Deliberate exits
 	// (Ctrl-C, LSP shutdown) are killed immediately via an explicit
@@ -327,7 +331,7 @@ func (mc *ManagedCommand) KillWithEscalation() {
 }
 
 // killGroupWithGrace terminates the command's process group, escalating to
-// SIGKILL if it has not exited after the grace period.
+// SIGKILL if any of it is still running after the grace period.
 func (mc *ManagedCommand) killGroupWithGrace(grace time.Duration) {
 	if _, exited, _ := mc.ExitStatus(); exited { //nolint:errcheck // liveness peek only
 		// Already gone; signaling the recorded (possibly reused) pid would be
@@ -339,14 +343,43 @@ func (mc *ManagedCommand) killGroupWithGrace(grace time.Duration) {
 		slog.Debug("error terminating command group", "id", mc.id, "error", err)
 	}
 
+	graceOver := time.After(grace)
+
 	select {
 	case <-mc.done:
+		mc.killRestOfGroup(graceOver)
+
 		return
-	case <-time.After(grace):
+	case <-graceOver:
 	}
 
 	if err := mc.Signal(SignalKill); err != nil {
 		slog.Debug("error killing command group", "id", mc.id, "error", err)
+	}
+}
+
+// killRestOfGroup waits for the rest of the command's process group to exit after its leader did, and
+// sends SIGKILL to what is left once graceOver fires. The group outlives its leader when a shell dies
+// from the SIGTERM and the command it ran does not. Its id cannot be reused while it has members, so it
+// is left alone as soon as it is seen empty.
+func (mc *ManagedCommand) killRestOfGroup(graceOver <-chan time.Time) {
+	ticker := time.NewTicker(groupExitPollInterval)
+	defer ticker.Stop()
+
+	for killNow := false; syscall.Kill(-mc.PID(), syscall.Signal(0)) == nil; {
+		if killNow {
+			if err := syscall.Kill(-mc.PID(), syscall.SIGKILL); err != nil {
+				slog.Debug("error killing what is left of the command group", "id", mc.id, "error", err)
+			}
+
+			return
+		}
+
+		select {
+		case <-ticker.C:
+		case <-graceOver:
+			killNow = true
+		}
 	}
 }
 

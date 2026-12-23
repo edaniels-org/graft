@@ -641,9 +641,9 @@ func (d *remoteDaemon) remoteDaemonBinPath(
 	daemonDir := filepath.Dir(remoteSocketPath)
 	remoteDir := filepath.Dir(daemonDir)
 
-	privateDirCmd := fmt.Sprintf(
-		"sh -c 'umask 077 && mkdir -p %[1]s && (test -O %[1]s || rm -rf %[1]s) && mkdir -p %[1]s && chmod 700 %[3]s %[2]s %[1]s'",
-		daemonDir, remoteDir, filepath.Dir(remoteDir))
+	privateDirCmd := "sh -c " + quoteForShell(fmt.Sprintf(
+		"umask 077 && mkdir -p %[1]s && (test -O %[1]s || rm -rf %[1]s) && mkdir -p %[1]s && chmod 700 %[3]s %[2]s %[1]s",
+		QuotePathForShell(daemonDir), QuotePathForShell(remoteDir), QuotePathForShell(filepath.Dir(remoteDir))))
 	if _, mkErr := d.connector.RunOneShotCommand(ctx, privateDirCmd); mkErr != nil {
 		return "", errors.WrapPrefix(mkErr, "error creating daemon directory")
 	}
@@ -679,7 +679,7 @@ func (d *remoteDaemon) tryConnectExistingDaemon(
 // connecting user, and is writable by neither its group nor other users.
 func privatePathCheck(path, findType string) string {
 	return fmt.Sprintf("test -O %[1]s && find %[1]s -maxdepth 0 -type %[2]s ! -perm -020 ! -perm -002 | grep -q .",
-		path, findType)
+		QuotePathForShell(path), findType)
 }
 
 // startExistingDaemon starts the daemon binary already at daemonPath and connects to it. It
@@ -777,7 +777,7 @@ func (d *remoteDaemon) reinstallDaemon(
 	// Remove the old binary first to avoid ETXTBSY ("Text file busy") on Linux.
 	// If the previous daemon process is still running, unlinking the directory
 	// entry lets it keep its inode while we write a fresh file at the same path.
-	rmCmd := "rm -f " + daemonPath
+	rmCmd := "rm -f " + QuotePathForShell(daemonPath)
 	if _, rmErr := d.connector.RunOneShotCommand(ctx, rmCmd); rmErr != nil {
 		slog.DebugContext(ctx, "error removing old daemon binary; will try to continue", "error", rmErr)
 	}
@@ -805,14 +805,14 @@ func (d *remoteDaemon) reinstallDaemon(
 // startDaemon starts the daemon binary at daemonPath on the remote, replacing any daemon
 // that holds its socket.
 func (d *remoteDaemon) startDaemon(ctx context.Context, daemonPath string) error {
-	daemonArgs := daemonPath + " daemon --as-remote"
+	daemonArgs := QuotePathForShell(daemonPath) + " daemon --as-remote"
 	if identity := d.connector.Identity(); identity != "" {
 		daemonArgs += " --identity " + identity
 	}
 
 	daemonArgs += " --replace"
 
-	cmd := fmt.Sprintf("GRAFT_LOG_LEVEL=%s bash -ic '%s'", d.logLevel.String(), daemonArgs)
+	cmd := fmt.Sprintf("GRAFT_LOG_LEVEL=%s bash -ic %s", d.logLevel.String(), quoteForShell(daemonArgs))
 	slog.DebugContext(ctx, "starting daemon on remote", "cmd", cmd)
 
 	if _, runErr := d.connector.RunOneShotCommand(ctx, cmd); runErr != nil {
@@ -1926,7 +1926,7 @@ func (d *remoteDaemon) DumpLogs(ctx context.Context) (string, string, error) {
 	const separator = "---GRAFT_LOG_SEPARATOR---"
 
 	combined, err := d.connector.RunOneShotCommand(ctx,
-		"cat "+outLogPath+" 2>/dev/null; echo '"+separator+"'; cat "+errLogPath+" 2>/dev/null")
+		"cat "+QuotePathForShell(outLogPath)+" 2>/dev/null; echo '"+separator+"'; cat "+QuotePathForShell(errLogPath)+" 2>/dev/null")
 	if err != nil {
 		return "", "", errors.WrapPrefix(err, "error getting daemon logs")
 	}

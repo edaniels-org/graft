@@ -775,11 +775,12 @@ func (client *LocalClient) runCommandOnTarget(
 		return 0, errors.Wrap(err)
 	}
 
-	if _, ok := resp.GetData().(*graftv1.RunCommandResponse_Started); !ok {
+	started, ok := resp.GetData().(*graftv1.RunCommandResponse_Started)
+	if !ok {
 		return 0, errors.New("expected CommandStarted response from server")
 	}
 
-	runningCmd := NewRemoteRunningCommand(runClient)
+	runningCmd := NewRemoteRunningCommand(runClient, started.Started.GetAcceptsStdinEof())
 
 	prefix := []byte("[" + connectionName + "] ")
 	outW := &prefixWriter{prefix: prefix, w: client.outWriter, mu: writeMu}
@@ -1186,7 +1187,7 @@ func (client *LocalClient) runCommand(
 		return 0, nil
 	}
 
-	runningCmd := NewRemoteRunningCommand(runClient)
+	runningCmd := NewRemoteRunningCommand(runClient, started.Started.GetAcceptsStdinEof())
 
 	// TODO(erd): Implement signal forwarding to remote commands.
 	// term shit here

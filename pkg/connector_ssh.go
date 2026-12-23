@@ -22,18 +22,26 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
-const sshSchemeName = "ssh"
+const (
+	sshSchemeName = "ssh"
+
+	// defaultAgentTimeout is generous for an agent that lists its keys from memory.
+	defaultAgentTimeout = 5 * time.Second
+)
 
 type sshConnectorFactory struct {
 	dialer          net.Dialer
 	sshConfigLookup sshConfigResolver
 	// staticSigners, if set, replaces the normal signer resolution (agent + home keys).
 	staticSigners []ssh.Signer
+	// agentTimeout is how long the ssh-agent gets to list its keys before it is skipped.
+	agentTimeout time.Duration
 }
 
 func newSSHConnectorFactory() ConnectorFactory {
 	return &sshConnectorFactory{
 		sshConfigLookup: defaultSSHConfigResolver{},
+		agentTimeout:    defaultAgentTimeout,
 	}
 }
 
@@ -47,7 +55,9 @@ func (s *sshConnectorFactory) CreateConnector(
 type sshConnector struct {
 	identity string
 	scheme   *sshConnectorFactory
-	destURL  *url.URL
+	// requestedURL is the destination as it was given, before the ssh config resolved it into destURL.
+	requestedURL url.URL
+	destURL      *url.URL
 
 	sshClientMu sync.Mutex
 	sshClient   *ssh.Client
@@ -56,9 +66,10 @@ type sshConnector struct {
 // newSSHConnector returns an uninitialized ssh based [RemoteConnector].
 func (s *sshConnectorFactory) newSSHConnector(destURL *url.URL, identity string) RemoteConnector {
 	return &sshConnector{
-		identity: identity,
-		destURL:  destURL,
-		scheme:   s,
+		identity:     identity,
+		requestedURL: *destURL,
+		destURL:      destURL,
+		scheme:       s,
 	}
 }
 
@@ -115,24 +126,28 @@ func (conn *sshConnector) ProbeUDS(ctx context.Context) error {
 	return nil
 }
 
-// InitializeRemote connects to the remote destination over SSH.
+// InitializeRemote connects to the remote destination over SSH. It returns the context's error if
+// initCtx ends first, even while the server or the ssh-agent is not answering.
 //
 // TODO(erd): utilize already init?
 func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error) {
-	hostAlias := conn.destURL.Hostname()
-	explicitPort := conn.destURL.Port()
+	hostAlias := conn.requestedURL.Hostname()
+	explicitPort := conn.requestedURL.Port()
 
 	var explicitUser string
-	if conn.destURL.User != nil {
-		explicitUser = conn.destURL.User.Username()
+	if conn.requestedURL.User != nil {
+		explicitUser = conn.requestedURL.User.Username()
 	}
 
-	resolved := resolveSSHConfig(conn.scheme.sshConfigLookup, hostAlias, explicitPort, explicitUser)
+	resolved, err := resolveSSHConfig(conn.scheme.sshConfigLookup, hostAlias, explicitPort, explicitUser)
+	if err != nil {
+		return false, err
+	}
 
 	if resolved.User == "" {
-		currentUser, err := user.Current()
-		if err != nil {
-			return false, errors.WrapPrefix(err, "error determining current user")
+		currentUser, userErr := user.Current()
+		if userErr != nil {
+			return false, errors.WrapPrefix(userErr, "error determining current user")
 		}
 
 		resolved.User = currentUser.Username
@@ -147,7 +162,9 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 
 	logger := slog.With("destination", conn.destURL.String())
 
-	signers := conn.scheme.getAllSSHSigners(initCtx)
+	signers, closeAgent := conn.scheme.getAllSSHSigners(initCtx)
+	defer closeAgent()
+
 	signers = append(signers, conn.scheme.getIdentityFileSigners(logger, resolved.IdentityFiles)...)
 
 	clientConfig := &ssh.ClientConfig{
@@ -161,10 +178,7 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 	}
 	clientConfig.SetDefaults()
 
-	var (
-		sshConn net.Conn
-		err     error
-	)
+	var sshConn net.Conn
 
 	if resolved.ProxyCommand != "" {
 		logger.DebugContext(initCtx, "using ProxyCommand for SSH connection", "command", resolved.ProxyCommand)
@@ -182,7 +196,17 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 		return false, errors.Wrap(err)
 	}
 
+	// The handshake takes no context. Closing both connections it can block on ends it.
+	stopCloseOnDone := context.AfterFunc(initCtx, func() {
+		closeAgent()
+		sshConn.Close()
+	})
+
 	sshClientConn, chans, reqs, err := ssh.NewClientConn(sshConn, resolvedDestination, clientConfig)
+	if !stopCloseOnDone() {
+		err = context.Cause(initCtx)
+	}
+
 	if err != nil {
 		sshConn.Close()
 		slog.ErrorContext(initCtx, "error making new ssh client connection", "error", err)
@@ -343,7 +367,7 @@ func (conn *sshConnector) connectViaStdioTunnel(
 		return nil, false, errors.WrapPrefix(err, "error getting stdout pipe for stdio tunnel")
 	}
 
-	rawCmd := remoteBinPath + " raw"
+	rawCmd := QuotePathForShell(remoteBinPath) + " raw"
 	if conn.identity != "" {
 		rawCmd += " " + conn.identity
 	}
@@ -495,26 +519,38 @@ func (conn *sshConnector) RunOneShotCommand(
 	return string(ret), nil
 }
 
-// getAgentSSHSigners returns signers that an ssh-agent can provide.
-func (s *sshConnectorFactory) getAgentSSHSigners(ctx context.Context) []ssh.Signer {
-	// TODO(erd): Verify if sock connection requires explicit close.
-	sock, err := s.dialer.DialContext(ctx, "unix", os.Getenv("SSH_AUTH_SOCK"))
+// getAgentSSHSigners returns signers that an ssh-agent can provide, or none if the agent does not
+// list its keys within agentTimeout. The signers use the agent connection to sign, so the returned
+// func, which closes it, must only be called once they are no longer needed.
+func (s *sshConnectorFactory) getAgentSSHSigners(ctx context.Context) ([]ssh.Signer, func()) {
+	listCtx, cancel := context.WithTimeout(ctx, s.agentTimeout)
+	defer cancel()
+
+	sock, err := s.dialer.DialContext(listCtx, "unix", os.Getenv("SSH_AUTH_SOCK"))
 	if err != nil {
 		slog.ErrorContext(ctx, "error dialing ssh auth sock", "error", err)
 
-		return nil
+		return nil, func() {}
 	}
 
-	agent := agent.NewClient(sock)
+	closeSock := func() { sock.Close() }
 
-	agentSigners, err := agent.Signers()
+	// The agent client takes no context. Closing its connection ends the listing.
+	stopCloseOnDone := context.AfterFunc(listCtx, closeSock)
+
+	agentSigners, err := agent.NewClient(sock).Signers()
+	if !stopCloseOnDone() {
+		err = context.Cause(listCtx)
+	}
+
 	if err != nil {
 		slog.ErrorContext(ctx, "error getting ssh agent signers", "error", err)
+		closeSock()
 
-		return nil
+		return nil, func() {}
 	}
 
-	return agentSigners
+	return agentSigners, closeSock
 }
 
 // getHomeSSHSigners returns signers that are in the .ssh path.
@@ -545,16 +581,16 @@ func (s *sshConnectorFactory) getHomeSSHSigners() []ssh.Signer {
 }
 
 // getAllSSHSigners returns the SSH signers that can be used for the current user. This includes
-// what's in the home directory and provided by the ssh-agent.
-func (s *sshConnectorFactory) getAllSSHSigners(ctx context.Context) []ssh.Signer {
+// what's in the home directory and provided by the ssh-agent. The returned func closes the ssh-agent
+// connection and must only be called once the signers are no longer needed.
+func (s *sshConnectorFactory) getAllSSHSigners(ctx context.Context) ([]ssh.Signer, func()) {
 	if len(s.staticSigners) > 0 {
-		return s.staticSigners
+		return s.staticSigners, func() {}
 	}
 
-	allSigners := s.getHomeSSHSigners()
-	allSigners = append(allSigners, s.getAgentSSHSigners(ctx)...)
+	agentSigners, closeAgent := s.getAgentSSHSigners(ctx)
 
-	return allSigners
+	return append(s.getHomeSSHSigners(), agentSigners...), closeAgent
 }
 
 // getIdentityFileSigners returns signers from the given identity file paths.

@@ -4,10 +4,15 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"go.viam.com/test"
+
+	"github.com/edaniels/graft/errors"
 )
 
 func TestCollectCommandsFromPATH(t *testing.T) {
@@ -15,6 +20,7 @@ func TestCollectCommandsFromPATH(t *testing.T) {
 	// so this test can exercise collectCommandsFromPATH with a deliberately
 	// constructed PATH without interference from bash -ic capturing a different
 	// one from the test runner's shell profile.
+	t.Cleanup(resetFreshPATHCacheForTest)
 	disablePATHRefresh(t)
 
 	tempDirGlobal := t.TempDir()
@@ -45,6 +51,13 @@ func TestCollectCommandsFromPATH(t *testing.T) {
 	}
 
 	t.Setenv("PATH", newPath)
+
+	// A daemon that an earlier test stopped may still have captured the previous $PATH.
+	freshPATHMu.Lock()
+
+	shellPATHNext = time.Time{}
+
+	freshPATHMu.Unlock()
 
 	collected, byDir := collectCommandsFromPATH(nil)
 	test.That(t, collected, test.ShouldNotContain, exec1.Name())
@@ -180,6 +193,126 @@ func TestRefreshPATHFromShellInit(t *testing.T) {
 	})
 }
 
+// TestCollectCommandsFromPATHWithBackgroundProcess checks that a process that the shell's
+// startup file leaves running does not block discovery, and makes the shell run less often.
+func TestCollectCommandsFromPATHWithBackgroundProcess(t *testing.T) {
+	for _, shellPath := range findShellPaths(t, "bash", "zsh") {
+		t.Run(filepath.Base(shellPath), func(t *testing.T) {
+			t.Cleanup(resetFreshPATHCacheForTest)
+
+			home := t.TempDir()
+			tool := filepath.Join(home, "tool")
+			test.That(t, os.WriteFile(tool, nil, 0o700), test.ShouldBeNil) //nolint:gosec // tool must be executable
+
+			// Both the interactive and the non-interactive shell read one of these.
+			startup := []byte(leaveProcessScript + "\nexport PATH=" + home + ":/usr/bin:/bin\n")
+			for _, name := range []string{".bashrc", ".zshenv"} {
+				test.That(t, os.WriteFile(filepath.Join(home, name), startup, 0o600), test.ShouldBeNil)
+			}
+
+			t.Setenv("HOME", home)
+			t.Setenv("ZDOTDIR", home)
+			t.Setenv("BASH_ENV", filepath.Join(home, ".bashrc"))
+			t.Setenv("SHELL", shellPath)
+			t.Setenv("PATH", "/usr/bin:/bin")
+
+			countLeft := trackLeftProcesses(t)
+
+			resetFreshPATHCacheForTest()
+
+			commands, _ := collectCommandsFromPATH(nil)
+
+			test.That(t, countLeft(), test.ShouldEqual, 2)
+			test.That(t, commands, test.ShouldContain, tool)
+			test.That(t, time.Until(freshPATHNext), test.ShouldBeGreaterThan, leftProcessInterval/2)
+			test.That(t, time.Until(shellPATHNext), test.ShouldBeGreaterThan, leftProcessInterval/2)
+		})
+	}
+}
+
+// TestCollectCommandsFromPATHAfterFailure checks that a failed capture keeps the last list,
+// or uses the daemon's $PATH if there is none, while a successful one that finds nothing
+// clears it.
+func TestCollectCommandsFromPATHAfterFailure(t *testing.T) {
+	resetFreshPATHCacheForTest()
+	t.Cleanup(resetFreshPATHCacheForTest)
+	disablePATHRefresh(t)
+
+	daemonTool := filepath.Join(t.TempDir(), "daemon-tool")
+	tool := filepath.Join(t.TempDir(), "tool")
+
+	for _, path := range []string{daemonTool, tool} {
+		test.That(t, os.WriteFile(path, nil, 0o700), test.ShouldBeNil) //nolint:gosec // tool must be executable
+	}
+
+	t.Setenv("PATH", filepath.Dir(daemonTool))
+
+	prevRunner := refreshPATHShellRunner
+
+	t.Cleanup(func() { refreshPATHShellRunner = prevRunner })
+
+	for _, step := range []struct {
+		path     string
+		err      error
+		expected []string
+	}{
+		{"", context.DeadlineExceeded, []string{daemonTool}},
+		{filepath.Dir(tool), nil, []string{tool}},
+		{"", context.DeadlineExceeded, []string{tool}},
+		{t.TempDir(), nil, nil},
+	} {
+		refreshPATHShellRunner = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(step.path), step.err
+		}
+		shellPATHNext = time.Time{}
+		commands, _ := collectCommandsFromPATH(nil)
+		test.That(t, commands, test.ShouldResemble, step.expected)
+		test.That(t, time.Until(shellPATHNext), test.ShouldBeBetween, 0, time.Minute)
+	}
+}
+
+// leaveProcessScript starts a process that outlives the shell and holds its output open.
+const leaveProcessScript = `(/bin/sleep 30 & echo $! >>"$LEFT_PIDS")`
+
+// trackLeftProcesses returns a function that kills the processes started by
+// leaveProcessScript and returns their number. It fails the test if they were waited for.
+func trackLeftProcesses(t *testing.T) func() int {
+	t.Helper()
+
+	pidsPath := filepath.Join(t.TempDir(), "pids")
+	t.Setenv("LEFT_PIDS", pidsPath)
+
+	setDelay := func(delay time.Duration) {
+		freshPATHMu.Lock()
+		defer freshPATHMu.Unlock()
+
+		backgroundOutputDelay = delay
+	}
+	prevDelay := backgroundOutputDelay
+
+	setDelay(500 * time.Millisecond)
+	t.Cleanup(func() { setDelay(prevDelay) })
+
+	start := time.Now()
+
+	return func() int {
+		elapsed := time.Since(start)
+		data, err := os.ReadFile(pidsPath)
+		test.That(t, err, test.ShouldBeNil)
+
+		pids := strings.Fields(string(data))
+		for _, field := range pids {
+			pid, err := strconv.Atoi(field)
+			test.That(t, err, test.ShouldBeNil)
+			errors.Unchecked(syscall.Kill(pid, syscall.SIGKILL))
+		}
+
+		test.That(t, elapsed, test.ShouldBeLessThan, 20*time.Second)
+
+		return len(pids)
+	}
+}
+
 // disablePATHRefresh forces refreshPATHFromShellInit to be a cache hit
 // for the duration of the test so it doesn't perturb $PATH while the test is
 // exercising an unrelated PATH-scanning code path.
@@ -188,15 +321,15 @@ func disablePATHRefresh(t *testing.T) {
 
 	freshPATHMu.Lock()
 
-	prev := freshPATHAt
-	freshPATHAt = time.Now().Add(24 * time.Hour)
+	prev := freshPATHNext
+	freshPATHNext = time.Now().Add(24 * time.Hour)
 
 	freshPATHMu.Unlock()
 
 	t.Cleanup(func() {
 		freshPATHMu.Lock()
 
-		freshPATHAt = prev
+		freshPATHNext = prev
 
 		freshPATHMu.Unlock()
 	})
@@ -207,5 +340,7 @@ func resetFreshPATHCacheForTest() {
 	defer freshPATHMu.Unlock()
 
 	freshPATHValue = ""
-	freshPATHAt = time.Time{}
+	freshPATHNext = time.Time{}
+	shellPATHValue = ""
+	shellPATHNext = time.Time{}
 }

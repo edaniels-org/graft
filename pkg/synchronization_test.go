@@ -134,9 +134,9 @@ func TestGitReplicaBetaConfiguration(t *testing.T) {
 func TestMakeSyncRootCommand(t *testing.T) {
 	t.Run("pins roots graft creates to the directory mode in octal", func(t *testing.T) {
 		test.That(t, makeSyncRootCommand("/home/u/proj", 0o755),
-			test.ShouldEqual, "test -d /home/u/proj || (mkdir -p /home/u/proj && chmod 755 /home/u/proj)")
+			test.ShouldEqual, "test -d '/home/u/proj' || (mkdir -p '/home/u/proj' && chmod 755 '/home/u/proj')")
 		test.That(t, makeSyncRootCommand("/home/u/proj/.git", 0o700),
-			test.ShouldEqual, "test -d /home/u/proj/.git || (mkdir -p /home/u/proj/.git && chmod 700 /home/u/proj/.git)")
+			test.ShouldEqual, "test -d '/home/u/proj/.git' || (mkdir -p '/home/u/proj/.git' && chmod 700 '/home/u/proj/.git')")
 	})
 }
 

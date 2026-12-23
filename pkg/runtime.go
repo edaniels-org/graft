@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -68,7 +69,11 @@ func DumpGoroutines() {
 var (
 	freshPATHMu    sync.Mutex
 	freshPATHValue string
-	freshPATHAt    time.Time
+	freshPATHNext  time.Time
+
+	// Last PATH that a non-interactive shell reported, and when to ask again.
+	shellPATHValue string
+	shellPATHNext  time.Time
 )
 
 const (
@@ -78,17 +83,43 @@ const (
 	freshPATHEndMarker      = "__GRAFT_PATH_END__"
 )
 
-// refreshPATHShellRunner is the function used by refreshPATHFromShellInit
-// to invoke the user's shell with -ic. Tests may replace this to stub the subshell.
+// backgroundOutputDelay is how long output is still read after a command exits while a
+// process it left running holds that output open. The command then returns its output
+// with exec.ErrWaitDelay. Tests may shorten it.
+var backgroundOutputDelay = 3 * time.Second
+
+const (
+	leftProcessInterval   = time.Hour
+	failedCaptureInterval = 30 * time.Second
+)
+
+// nextCapture returns when to run a capture again, given how it just ended. A capture that
+// left a process running waits longer, since each run may leave another one.
+func nextCapture(command string, interval time.Duration, err error) time.Time {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		slog.Warn("command left a process running that holds its output open; changes to its environment will be noticed later",
+			"command", command, "next_run_in", leftProcessInterval)
+
+		interval = leftProcessInterval
+	} else if err != nil {
+		interval = failedCaptureInterval
+	}
+
+	return time.Now().Add(interval)
+}
+
+// refreshPATHShellRunner is the function used to invoke the user's shell.
+// Tests may replace this to stub the subshell.
 var refreshPATHShellRunner = defaultRefreshPATHShellRunner
 
 func defaultRefreshPATHShellRunner(ctx context.Context, shell string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.Stderr = io.Discard
+	cmd.WaitDelay = backgroundOutputDelay
 
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, errors.Wrap(err)
+		return out, errors.Wrap(err)
 	}
 
 	return out, nil
@@ -118,12 +149,12 @@ func refreshPATHFromShellInit() {
 	freshPATHMu.Lock()
 	defer freshPATHMu.Unlock()
 
-	if !freshPATHAt.IsZero() && time.Since(freshPATHAt) < freshPATHTTL {
+	if time.Now().Before(freshPATHNext) {
 		return
 	}
-	// Set the timestamp early so failures also respect the TTL and we don't
+	// Set the next time early so early returns also respect the TTL and we don't
 	// hammer the subshell on every tick.
-	freshPATHAt = time.Now()
+	freshPATHNext = time.Now().Add(freshPATHTTL)
 
 	// Prefer $SHELL, but fall back to the user's login shell from /etc/passwd
 	// if it's unset which is common in container environments where the daemon
@@ -171,7 +202,9 @@ func refreshPATHFromShellInit() {
 	defer cancel()
 
 	out, err := refreshPATHShellRunner(ctx, shellVar, "-ic", script)
-	if err != nil {
+	freshPATHNext = nextCapture(shellVar, freshPATHTTL, err)
+
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		slog.Debug("refreshPATHFromShellInit: shell exec failed", "error", err)
 
 		return
@@ -247,6 +280,36 @@ func dedupePATH(path string) string {
 	return strings.Join(kept, ":")
 }
 
+// captureShellPATH returns the PATH that a non-interactive run of the user's shell last
+// reported, or the daemon's own $PATH if no run has succeeded yet.
+func captureShellPATH() string {
+	freshPATHMu.Lock()
+	defer freshPATHMu.Unlock()
+
+	if time.Now().Before(shellPATHNext) {
+		return cmp.Or(shellPATHValue, os.Getenv("PATH"))
+	}
+
+	shellVar, shellPathVar := os.LookupEnv("SHELL")
+	if !shellPathVar {
+		shellVar = defaultShellPath
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), freshPATHCaptureTimeout)
+	defer cancel()
+
+	out, err := refreshPATHShellRunner(ctx, shellVar, "-c", "printenv PATH")
+	shellPATHNext = nextCapture(shellVar, freshPATHTTL, err)
+
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		slog.Debug("error getting PATH", "error", err)
+	} else {
+		shellPATHValue = strings.TrimSpace(string(out))
+	}
+
+	return cmp.Or(shellPATHValue, os.Getenv("PATH"))
+}
+
 // collectCommandsFromPATH searches each component of the current user's PATH and returns
 // all executables. extraPathDirs are additional directories (e.g. from env managers like
 // mise) to scan beyond the shell's PATH.
@@ -256,17 +319,8 @@ func collectCommandsFromPATH(additionalSearchPaths map[string][]string) ([]strin
 	// shell init files become visible without daemon restart.
 	refreshPATHFromShellInit()
 
-	shellVar, shellPathVar := os.LookupEnv("SHELL")
-	if !shellPathVar {
-		shellVar = defaultShellPath
-	}
-
-	printCmd := exec.Command(shellVar, "-c", "printenv PATH") //nolint:noctx
-
-	pathVarBytes, err := printCmd.CombinedOutput()
-	if err != nil {
-		slog.Debug("error getting PATH", "error", err)
-
+	pathVar := captureShellPATH()
+	if pathVar == "" {
 		return nil, nil
 	}
 
@@ -274,8 +328,6 @@ func collectCommandsFromPATH(additionalSearchPaths map[string][]string) ([]strin
 	for srcDir, paths := range additionalSearchPaths {
 		commandsByDirectory[srcDir] = collectExecutablesFromDirs(paths)
 	}
-
-	pathVar := strings.TrimSpace(string(pathVarBytes))
 
 	return collectExecutablesFromDirs(strings.Split(pathVar, ":")), commandsByDirectory
 }

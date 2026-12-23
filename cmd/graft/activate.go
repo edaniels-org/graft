@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/edaniels/graft/errors"
+	graft "github.com/edaniels/graft/pkg"
 )
 
 const grAlias = "gr"
@@ -96,7 +97,7 @@ if [[ -z "$GRAFT_PROMPT_DISABLE" ]]; then
   PS1='${GRAFT_CONNECTION:+[$GRAFT_CONNECTION] }'$PS1
 fi
 fi
-`, filepath.Dir(exePath), exePath, grAlias)
+`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias)
 		buf.WriteString(completionScript)
 		fmt.Fprintf(&buf, "compdef _graft graft %s\n", grAlias)
 	case "bash":
@@ -172,7 +173,7 @@ if [[ -z "$GRAFT_PROMPT_DISABLE" ]]; then
   PS1='${GRAFT_CONNECTION:+[$GRAFT_CONNECTION] }'"$PS1"
 fi
 fi
-`, filepath.Dir(exePath), exePath, grAlias)
+`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias)
 		buf.WriteString(completionScript)
 		fmt.Fprintf(&buf, "complete -o default -o nospace -F __start_graft %s\n", grAlias)
 	case "fish":
@@ -244,7 +245,7 @@ end
 
 set -gx PATH $_GC_SHIMS_PATH (string match -v -- $_GC_SHIMS_PATH $PATH)
 end
-`, filepath.Dir(exePath), exePath, grAlias)
+`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias)
 		buf.WriteString(completionScript)
 		fmt.Fprintf(&buf, "complete -c %s -w graft\n", grAlias)
 	default:

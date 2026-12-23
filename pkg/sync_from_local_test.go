@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,15 +25,17 @@ import (
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
-// echoConnector answers the "echo <path>" one-shot EstablishSynchronization
-// uses to resolve the remote sync root; everything else is a noop.
+// echoConnector runs the one-shot EstablishSynchronization uses to resolve the
+// remote sync root; everything else is a noop.
 type echoConnector struct {
 	noopConnector
 }
 
-func (e *echoConnector) RunOneShotCommand(_ context.Context, cmd string) (string, error) {
-	if after, ok := strings.CutPrefix(cmd, "echo "); ok {
-		return after + "\n", nil
+func (e *echoConnector) RunOneShotCommand(ctx context.Context, cmd string) (string, error) {
+	if strings.HasPrefix(cmd, "printf ") {
+		output, err := exec.CommandContext(ctx, "sh", "-c", cmd).Output()
+
+		return string(output), errors.Wrap(err)
 	}
 
 	return "", nil

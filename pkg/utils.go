@@ -362,20 +362,19 @@ func SessionPathFromRoot(sessionsRoot, sessionPID string) string {
 	return filepath.Join(sessionsRoot, sessionPID)
 }
 
-// ParseDestination parses a string as a URI and if that fails, as a SSH URI.
+// ParseDestination parses a URI, or an SSH URI without its scheme such as user@host:22.
 func ParseDestination(destination string) (*url.URL, error) {
+	if !strings.Contains(destination, "://") {
+		destination = "ssh://" + destination
+	}
+
 	destURL, err := url.Parse(destination)
 	if err != nil {
 		return nil, errors.Wrap(err)
 	}
 
-	if destURL.Scheme != "" && destURL.Host != "" {
-		return destURL, nil
-	}
-
-	destURL, err = url.Parse("ssh://" + destination)
-	if err != nil {
-		return nil, errors.Wrap(err)
+	if destURL.Host == "" {
+		return nil, errors.Errorf("destination %q has no host", destination)
 	}
 
 	return destURL, nil

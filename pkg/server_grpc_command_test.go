@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -339,4 +340,102 @@ func TestGroupConnectionsByDaemonFiltersByName(t *testing.T) {
 	groups := groupConnectionsByDaemon(conns, "dev-b")
 	test.That(t, len(groups), test.ShouldEqual, 1)
 	test.That(t, groups[0].names, test.ShouldResemble, []string{"dev-b"})
+}
+
+// openRunningCommand sends the first request of a RunCommand stream and returns the daemon's answer
+// with the running command wrapped around the stream. The stream cannot resume if it breaks.
+func openRunningCommand(
+	t *testing.T,
+	client graftv1.GraftServiceClient,
+	open *graftv1.RunCommandRequest,
+) (*graftv1.RunCommandResponse, *RemoteRunningCommand) {
+	t.Helper()
+
+	stream, err := client.RunCommand(t.Context())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, stream.Send(open), test.ShouldBeNil)
+
+	resp, err := stream.Recv()
+	test.That(t, err, test.ShouldBeNil)
+
+	acceptsStdinEOF := resp.GetStarted().GetAcceptsStdinEof() || resp.GetAttached().GetAcceptsStdinEof()
+
+	return resp, newResumableRemoteRunningCommand(t.Context(), stream, acceptsStdinEOF, "cmd1", "conn1",
+		func(context.Context, uint64, uint64) (runCommandStreamClient, *graftv1.CommandAttached, error) {
+			return nil, nil, status.Error(codes.NotFound, "the stream must not need to resume")
+		}, 0, 0, nil)
+}
+
+// startShellRequest starts the shell script on connection "conn1" of a local daemon, or on the daemon
+// itself if it is a remote one.
+func startShellRequest(script, connName string) *graftv1.RunCommandRequest {
+	return &graftv1.RunCommandRequest{Data: &graftv1.RunCommandRequest_Start{Start: &graftv1.StartCommand{
+		ConnectionName: connName,
+		Command:        "/bin/sh",
+		Arguments:      []string{"-c", script},
+		ExactCommand:   true,
+		Persistence:    graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL,
+	}}}
+}
+
+// connectToTestLocalDaemon returns a client of a local daemon whose connection "conn1" leads to the
+// remote daemon at remoteSockPath.
+func connectToTestLocalDaemon(t *testing.T, remoteSockPath string) graftv1.GraftServiceClient {
+	t.Helper()
+
+	conn := newTestConnection("conn1", t.TempDir())
+	conn.lockedDaemon().remoteConn = connectToTestDaemon(t, remoteSockPath)
+
+	sessMgr, _ := newTestSessionManager(t, map[string]*Connection{"conn1": conn})
+	client, _ := newTestLocalClient(t, &Server{role: ServerRoleLocal, sessMgr: sessMgr, connMgr: sessMgr.connMgr})
+
+	return client.GraftServiceClient
+}
+
+func TestRunCommandSignalAfterStdinEOF(t *testing.T) {
+	// cat returning proves the EOF arrived before the signal is sent.
+	const script = "trap 'exit 42' INT; cat; sleep 10 >/dev/null 2>&1 & echo eof; wait"
+
+	// The login shell runs the command, and some hide its exit status after a SIGINT.
+	t.Setenv("SHELL", "/bin/bash")
+
+	signalAfterEOF := func(t *testing.T, rc *RemoteRunningCommand) {
+		t.Helper()
+
+		test.That(t, rc.Stdin().Close(), test.ShouldBeNil)
+
+		buf := make([]byte, 4)
+		_, err := io.ReadFull(rc.Stdout(), buf)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, string(buf), test.ShouldEqual, "eof\n")
+
+		test.That(t, rc.Signal(SignalInterrupt), test.ShouldBeNil)
+
+		exitStatus, err := rc.Wait()
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, exitStatus, test.ShouldEqual, 42)
+	}
+
+	t.Run("started without a local daemon", func(t *testing.T) {
+		client := graftv1.NewGraftServiceClient(connectToTestDaemon(t, startTestRemoteDaemon(t)).ClientConn())
+		_, rc := openRunningCommand(t, client, startShellRequest(script, ""))
+		signalAfterEOF(t, rc)
+	})
+
+	t.Run("started", func(t *testing.T) {
+		_, rc := openRunningCommand(t, connectToTestLocalDaemon(t, startTestRemoteDaemon(t)), startShellRequest(script, "conn1"))
+		signalAfterEOF(t, rc)
+	})
+
+	t.Run("attached", func(t *testing.T) {
+		client := connectToTestLocalDaemon(t, startTestRemoteDaemon(t))
+		started, _ := openRunningCommand(t, client, startShellRequest(script, "conn1"))
+		_, rc := openRunningCommand(t, client, &graftv1.RunCommandRequest{
+			Data: &graftv1.RunCommandRequest_Attach{Attach: &graftv1.AttachCommand{
+				CommandId:      started.GetStarted().GetCommandId(),
+				ConnectionName: "conn1",
+			}},
+		})
+		signalAfterEOF(t, rc)
+	})
 }

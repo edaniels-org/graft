@@ -3,7 +3,9 @@ package graft
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -90,6 +92,21 @@ func TestMiseEnvProvider_Detect(t *testing.T) {
 	test.That(t, installed.Detect(), test.ShouldBeTrue)
 }
 
+func TestMiseEnvProviderWithBackgroundProcess(t *testing.T) {
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" + leaveProcessScript + "\necho export PATH=/mise/bin\n"
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"), []byte(script), 0o700), test.ShouldBeNil) //nolint:gosec // executable
+	t.Setenv("PATH", binDir)
+
+	countLeft := trackLeftProcesses(t)
+	eps := NewEnvProviderSetWithProviders(&miseEnvProvider{})
+	discovered := eps.DiscoverExtraSearchPaths(t.Context(), []string{binDir})
+
+	test.That(t, countLeft(), test.ShouldEqual, 1)
+	test.That(t, discovered[binDir], test.ShouldResemble, []string{"/mise/bin"})
+	test.That(t, time.Until(eps.cache[binDir].next), test.ShouldBeGreaterThan, leftProcessInterval/2)
+}
+
 func TestExtractPATHDirs(t *testing.T) {
 	dirs := extractPATHDirs([]string{"FOO=bar", "PATH=/a:/b:/c", "BAZ=qux"})
 	test.That(t, len(dirs), test.ShouldEqual, 3)
@@ -106,7 +123,7 @@ func TestEnvProviderSet_NoProviders(t *testing.T) {
 
 	discovered := eps.DiscoverExtraSearchPaths(context.Background(), []string{"/some/dir"})
 	test.That(t, discovered, test.ShouldBeEmpty)
-	test.That(t, eps.ShellHookPrefix(), test.ShouldEqual, "")
+	test.That(t, eps.ShellHookPrefix("/bin/bash"), test.ShouldEqual, "")
 	test.That(t, eps.TrustEnv(), test.ShouldBeNil)
 }
 
@@ -126,6 +143,10 @@ func TestEnvProviderSet_RefreshRecapturesOnMtimeChange(t *testing.T) {
 		cfgFiles: []string{".mockrc"},
 		captureEnv: func(_ context.Context, _ string) ([]string, error) {
 			callCount++
+
+			if callCount == 3 {
+				return nil, context.DeadlineExceeded
+			}
 
 			return []string{"PATH=" + fmt.Sprintf("FOO_%d:BAR", callCount)}, nil
 		},
@@ -153,6 +174,15 @@ func TestEnvProviderSet_RefreshRecapturesOnMtimeChange(t *testing.T) {
 	test.That(t, discovered, test.ShouldResemble, map[string][]string{
 		tmpDir: {"FOO_2", "BAR"},
 	})
+
+	// A failed capture keeps the last result and is retried without another change.
+	test.That(t, os.Chtimes(cfgPath, time.Now().Add(time.Minute), time.Now().Add(time.Minute)), test.ShouldBeNil)
+	test.That(t, eps.DiscoverExtraSearchPaths(ctx, []string{tmpDir}), test.ShouldResemble, discovered)
+	test.That(t, time.Until(eps.cache[tmpDir].next), test.ShouldBeBetween, 0, time.Minute)
+
+	eps.cache[tmpDir].next = time.Now()
+
+	test.That(t, eps.DiscoverExtraSearchPaths(ctx, []string{tmpDir})[tmpDir], test.ShouldResemble, []string{"FOO_4", "BAR"})
 }
 
 func TestEnvProviderSet_RefreshRemovesDeletedConfig(t *testing.T) {
@@ -189,13 +219,103 @@ func TestShellHookPrefix(t *testing.T) {
 	}
 
 	eps := NewEnvProviderSetWithProviders(provider)
-	prefix := eps.ShellHookPrefix()
+	prefix := eps.ShellHookPrefix("/bin/bash")
 	test.That(t, prefix, test.ShouldContainSubstring, "trap")
 	test.That(t, prefix, test.ShouldContainSubstring, "DEBUG")
 	test.That(t, prefix, test.ShouldContainSubstring, `mise hook-env -s bash`)
 
 	// With trusted roots.
 	eps.DiscoverExtraSearchPaths(t.Context(), []string{"/project/root"})
-	prefix = eps.ShellHookPrefix()
+	prefix = eps.ShellHookPrefix("/bin/bash")
 	test.That(t, prefix, test.ShouldContainSubstring, "MISE_TRUSTED_CONFIG_PATHS=/project/root")
+}
+
+func TestShellHookPrefixOnInterrupt(t *testing.T) {
+	binDir := t.TempDir()
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"),
+		[]byte("#!/bin/sh\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms), test.ShouldBeNil)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, shellPath := range findShellPaths(t, "bash", "zsh") {
+		for name, tc := range map[string]struct {
+			script, output string
+			exitStatus     int // not checked if zero, when the SIGINT ends the shell itself
+		}{
+			// The outer shell expands HOOK_DIR, so it shows the hook ran after the cd.
+			"keeps the exit status": {
+				`cd / && sh -c "trap 'exit 42' INT; sleep 10 >/dev/null 2>&1 & echo $HOOK_DIR; wait"`, "/\n", 42,
+			},
+			"stops a list": {"sh -c 'echo up; exec sleep 300'; echo second", "up\n", 0},
+		} {
+			t.Run(filepath.Base(shellPath)+" "+name, func(t *testing.T) {
+				cmd, err := ExecuteLocalCommand(t.Context(),
+					makeCommandWrappedInShell(shellPath, "", tc.script, nil, false, NewEnvProviderSet().ShellHookPrefix(shellPath)),
+					false, false, false)
+				test.That(t, err, test.ShouldBeNil)
+				t.Cleanup(cmd.Release)
+
+				first := make([]byte, len(tc.output))
+				_, err = io.ReadFull(cmd.Stdout(), first)
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, cmd.Signal(SignalInterrupt), test.ShouldBeNil)
+
+				rest, err := io.ReadAll(cmd.Stdout())
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, string(first)+string(rest), test.ShouldEqual, tc.output)
+
+				exitStatus, err := cmd.Wait()
+				test.That(t, err, test.ShouldBeNil)
+
+				if tc.exitStatus != 0 {
+					test.That(t, exitStatus, test.ShouldEqual, tc.exitStatus)
+				}
+			})
+		}
+	}
+}
+
+func TestShellHookPrefixRefreshesInZsh(t *testing.T) {
+	// The fake mise exports the version in ./version, and "mise use" writes it like the real one does.
+	binDir := t.TempDir()
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"), []byte(`#!/bin/sh
+case "$1" in
+use) echo "$2" > version ;;
+hook-env) echo "export VERSION=$(cat version)" ;;
+*) exit 3 ;;
+esac
+`), ExecFilePerms), test.ShouldBeNil)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	prefix := NewEnvProviderSet().ShellHookPrefix("zsh")
+
+	for _, tc := range []struct{ name, startup, script, want string }{
+		{name: "start", script: "echo $VERSION", want: "1\n"},
+		{name: "mise use", script: "mise use 2; echo $VERSION", want: "2\n"},
+		{name: "cd", script: "cd sub && echo $VERSION", want: "sub\n"},
+		{name: "mise exit status", script: "mise fail; echo $?", want: "3\n"},
+		{
+			name: "the user's functions stay", startup: "mine() { echo user chpwd; }; chpwd_functions=(mine); mise() { echo user mise; }",
+			script: "cd sub && echo $VERSION && mise use 2", want: "user chpwd\nsub\nuser mise\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, shellPath := range findShellPaths(t, "zsh") {
+				dir := t.TempDir()
+				test.That(t, os.WriteFile(filepath.Join(dir, "version"), []byte("1"), 0o600), test.ShouldBeNil)
+				test.That(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700), test.ShouldBeNil)
+				test.That(t, os.WriteFile(filepath.Join(dir, "sub", "version"), []byte("sub"), 0o600), test.ShouldBeNil)
+
+				startupDir := t.TempDir()
+				test.That(t, os.WriteFile(filepath.Join(startupDir, ".zshenv"), []byte(tc.startup), 0o600), test.ShouldBeNil)
+
+				cmd := exec.CommandContext(t.Context(), shellPath, "-c", prefix+tc.script)
+				cmd.Dir = dir
+
+				cmd.Env = append(os.Environ(), "ZDOTDIR="+startupDir)
+				output, err := cmd.CombinedOutput()
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, string(output), test.ShouldEqual, tc.want)
+			}
+		})
+	}
 }

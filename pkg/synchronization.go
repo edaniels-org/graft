@@ -340,7 +340,7 @@ func syncModesConfiguration(
 // fail the whole establishment. The chmod applies only to the root itself;
 // intermediate directories mkdir -p creates keep the remote umask.
 func makeSyncRootCommand(remotePath string, dirMode uint32) string {
-	return fmt.Sprintf("test -d %[1]s || (mkdir -p %[1]s && chmod %[2]o %[1]s)", remotePath, dirMode)
+	return fmt.Sprintf("test -d %[1]s || (mkdir -p %[1]s && chmod %[2]o %[1]s)", QuotePathForShell(remotePath), dirMode)
 }
 
 // syncBetaConfiguration returns the beta (remote) endpoint configuration for
@@ -604,4 +604,14 @@ func newMutagenSyncStreamServerWrapper(
 			return nil
 		},
 	}
+}
+
+// resolveRemotePathCommand returns the shell command that prints path with a leading ~/ expanded.
+func resolveRemotePathCommand(path string) string {
+	return `printf '%s\n' ` + QuotePathForShell(path)
+}
+
+// trimResolvedPath returns the path in the output of resolveRemotePathCommand.
+func trimResolvedPath(output string) string {
+	return strings.TrimRight(output, "\r\n")
 }
