@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -528,6 +529,53 @@ func TestCommandRegistryLosslessForcedClosedOnKill(t *testing.T) {
 
 	waitDone(t, managed)
 	waitForProcessGone(t, managed.PID())
+}
+
+func TestCommandRegistryKillReachesGroupThatOutlivesItsLeader(t *testing.T) {
+	// The shell leading the group dies from SIGTERM at once while the command it runs does not.
+	cleanedPath := filepath.Join(t.TempDir(), "cleaned")
+
+	for _, tc := range []struct {
+		name, script string
+		killGrace    time.Duration
+		wantCleaned  bool
+	}{
+		{"ignores SIGTERM", `trap "" TERM; echo $$; exec sleep 300`, 500 * time.Millisecond, false},
+		{
+			"cleans up within the grace period",
+			`trap "sleep 0.5; touch ` + cleanedPath + `; exit" TERM; echo $$; while :; do sleep 0.05; done`,
+			30 * time.Second, true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := NewCommandRegistry("")
+			reg.drainGrace = 50 * time.Millisecond
+			reg.killGrace = tc.killGrace
+
+			managed := startManagedCommand(t, reg, []string{"sh", "-c", "sh -c '" + tc.script + "' & wait"},
+				ManagedCommandSpec{Display: "stubborn", Persistence: persistenceKill})
+
+			data, _, err := managed.outRing().ReadAt(0, nil)
+			test.That(t, err, test.ShouldBeNil)
+
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			test.That(t, err, test.ShouldBeNil)
+			t.Cleanup(func() {
+				_ = syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // best-effort test cleanup
+			})
+
+			start := time.Now()
+
+			reg.CloseAll()
+			waitForProcessGone(t, pid)
+
+			// Shutdown must not sit out a grace period that nothing needs.
+			test.That(t, time.Since(start), test.ShouldBeLessThan, 10*time.Second)
+
+			_, statErr := os.Stat(cleanedPath)
+			test.That(t, statErr == nil, test.ShouldEqual, tc.wantCleaned)
+		})
+	}
 }
 
 func TestCommandRegistryDetachAndKeep(t *testing.T) {
