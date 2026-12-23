@@ -19,6 +19,8 @@ import (
 // EnvProvider captures directory-specific environment from tools like mise.
 type EnvProvider interface {
 	Detect() bool
+	// CaptureEnv returns the environment for dir. An error that is exec.ErrWaitDelay comes
+	// with a valid environment, and means that the capture left a process running.
 	CaptureEnv(ctx context.Context, dir string) ([]string, error)
 	ConfigFiles() []string
 }
@@ -67,19 +69,20 @@ func (m *miseEnvProvider) CaptureEnv(ctx context.Context, dir string) ([]string,
 
 	cmd := exec.CommandContext(ctx, "mise", "env", "-C", normalizedDir)
 	cmd.Dir = normalizedDir
+	cmd.WaitDelay = backgroundOutputDelay
 
 	if trustEnv := m.trustedConfigPathsEnv(); trustEnv != "" {
 		cmd.Env = append(os.Environ(), trustEnv)
 	}
 
 	out, err := cmd.CombinedOutput()
-	if err != nil {
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		slog.DebugContext(ctx, "mise env failed", "dir", normalizedDir, "error", err)
 
-		return nil, nil
+		return nil, errors.Wrap(err)
 	}
 
-	return parseMiseOutput(string(out)), nil
+	return parseMiseOutput(string(out)), errors.Wrap(err)
 }
 
 func parseMiseOutput(output string) []string {
@@ -107,11 +110,9 @@ type cachedEnv struct {
 	pathDirs    []string
 	configMtime time.Time
 	configPath  string
-	negative    bool
-	negativeAt  time.Time
-	// capturedAt tracks when a configPath-less entry was captured,
-	// so Refresh can skip re-capturing if it was recent.
-	capturedAt time.Time
+	// next is when to capture again. It is zero for an entry that is captured again only
+	// when its config file changes.
+	next time.Time
 }
 
 // refreshInterval controls how often entries without a trackable config file
@@ -181,12 +182,9 @@ func (eps *EnvProviderSet) discoverExtraSearchPaths(ctx context.Context, dir str
 	eps.mu.RUnlock()
 
 	if hasCached {
-		switch {
-		case existing.negative:
-			if time.Since(existing.negativeAt) < negativeCacheTTL {
-				return existing.pathDirs
-			}
-		case existing.configPath != "":
+		changed := false
+
+		if existing.configPath != "" {
 			info, err := os.Stat(existing.configPath)
 			if err != nil {
 				eps.mu.Lock()
@@ -196,23 +194,19 @@ func (eps *EnvProviderSet) discoverExtraSearchPaths(ctx context.Context, dir str
 				return nil
 			}
 
-			if !info.ModTime().After(existing.configMtime) {
-				return existing.pathDirs
-			}
-		default:
-			// No trackable config file (e.g. mise walking up parent dirs).
-			// Re-capture periodically instead of every tick.
-			if time.Since(existing.capturedAt) < refreshInterval {
-				return existing.pathDirs
-			}
+			changed = info.ModTime().After(existing.configMtime)
+		}
+
+		if !changed && (existing.next.IsZero() || time.Now().Before(existing.next)) {
+			return existing.pathDirs
 		}
 	}
 
 	return eps.discoverAndCacheSearchPaths(ctx, dir)
 }
 
-// discoverAndCacheSearchPaths captures env for a directory and stores it in the cache.
-// Returns the captured env (nil if negative).
+// discoverAndCacheSearchPaths captures env for a directory and stores its search paths in
+// the cache. A failed capture keeps the search paths that are already there.
 func (eps *EnvProviderSet) discoverAndCacheSearchPaths(ctx context.Context, dir string) []string {
 	normalizedDir, err := filesystem.Normalize(dir)
 	if err != nil {
@@ -221,28 +215,33 @@ func (eps *EnvProviderSet) discoverAndCacheSearchPaths(ctx context.Context, dir 
 	}
 
 	configPath, configMtime := eps.findConfigFile(normalizedDir)
-	env := eps.captureFromProviders(ctx, normalizedDir)
-
-	if env == nil && configPath == "" {
-		eps.mu.Lock()
-		eps.cache[dir] = &cachedEnv{negative: true, negativeAt: time.Now()}
-		eps.mu.Unlock()
-
-		return nil
-	}
-
-	pathDirs := extractPATHDirs(env)
-
-	eps.mu.Lock()
-	eps.cache[dir] = &cachedEnv{
-		pathDirs:    pathDirs,
+	env, err := eps.captureFromProviders(ctx, normalizedDir)
+	failed := err != nil && !errors.Is(err, exec.ErrWaitDelay)
+	entry := &cachedEnv{
+		pathDirs:    extractPATHDirs(env),
 		configMtime: configMtime,
 		configPath:  configPath,
-		capturedAt:  time.Now(),
 	}
-	eps.mu.Unlock()
 
-	return pathDirs
+	if failed || configPath == "" {
+		interval := refreshInterval
+		if env == nil {
+			interval = negativeCacheTTL
+		}
+
+		entry.next = nextCapture("env provider in "+dir, interval, err)
+	}
+
+	eps.mu.Lock()
+	defer eps.mu.Unlock()
+
+	if existing, ok := eps.cache[dir]; ok && failed {
+		entry.pathDirs = existing.pathDirs
+	}
+
+	eps.cache[dir] = entry
+
+	return entry.pathDirs
 }
 
 // zshMiseHook evaluates mise now, after each change of directory and after each mise command. It keeps
@@ -339,19 +338,19 @@ func (eps *EnvProviderSet) findConfigFile(dir string) (string, time.Time) {
 	return "", time.Time{}
 }
 
-func (eps *EnvProviderSet) captureFromProviders(ctx context.Context, dir string) []string {
+func (eps *EnvProviderSet) captureFromProviders(ctx context.Context, dir string) ([]string, error) {
+	var errs error
+
 	for _, p := range eps.providers {
 		env, err := p.CaptureEnv(ctx, dir)
-		if err != nil {
-			continue
+		if env != nil {
+			return env, errors.Wrap(err)
 		}
 
-		if env != nil {
-			return env
-		}
+		errs = errors.Join(errs, err)
 	}
 
-	return nil
+	return nil, errs
 }
 
 func stripMatchedQuotes(s string) string {

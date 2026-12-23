@@ -92,6 +92,21 @@ func TestMiseEnvProvider_Detect(t *testing.T) {
 	test.That(t, installed.Detect(), test.ShouldBeTrue)
 }
 
+func TestMiseEnvProviderWithBackgroundProcess(t *testing.T) {
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" + leaveProcessScript + "\necho export PATH=/mise/bin\n"
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"), []byte(script), 0o700), test.ShouldBeNil) //nolint:gosec // executable
+	t.Setenv("PATH", binDir)
+
+	countLeft := trackLeftProcesses(t)
+	eps := NewEnvProviderSetWithProviders(&miseEnvProvider{})
+	discovered := eps.DiscoverExtraSearchPaths(t.Context(), []string{binDir})
+
+	test.That(t, countLeft(), test.ShouldEqual, 1)
+	test.That(t, discovered[binDir], test.ShouldResemble, []string{"/mise/bin"})
+	test.That(t, time.Until(eps.cache[binDir].next), test.ShouldBeGreaterThan, leftProcessInterval/2)
+}
+
 func TestExtractPATHDirs(t *testing.T) {
 	dirs := extractPATHDirs([]string{"FOO=bar", "PATH=/a:/b:/c", "BAZ=qux"})
 	test.That(t, len(dirs), test.ShouldEqual, 3)
@@ -129,6 +144,10 @@ func TestEnvProviderSet_RefreshRecapturesOnMtimeChange(t *testing.T) {
 		captureEnv: func(_ context.Context, _ string) ([]string, error) {
 			callCount++
 
+			if callCount == 3 {
+				return nil, context.DeadlineExceeded
+			}
+
 			return []string{"PATH=" + fmt.Sprintf("FOO_%d:BAR", callCount)}, nil
 		},
 	}
@@ -155,6 +174,15 @@ func TestEnvProviderSet_RefreshRecapturesOnMtimeChange(t *testing.T) {
 	test.That(t, discovered, test.ShouldResemble, map[string][]string{
 		tmpDir: {"FOO_2", "BAR"},
 	})
+
+	// A failed capture keeps the last result and is retried without another change.
+	test.That(t, os.Chtimes(cfgPath, time.Now().Add(time.Minute), time.Now().Add(time.Minute)), test.ShouldBeNil)
+	test.That(t, eps.DiscoverExtraSearchPaths(ctx, []string{tmpDir}), test.ShouldResemble, discovered)
+	test.That(t, time.Until(eps.cache[tmpDir].next), test.ShouldBeBetween, 0, time.Minute)
+
+	eps.cache[tmpDir].next = time.Now()
+
+	test.That(t, eps.DiscoverExtraSearchPaths(ctx, []string{tmpDir})[tmpDir], test.ShouldResemble, []string{"FOO_4", "BAR"})
 }
 
 func TestEnvProviderSet_RefreshRemovesDeletedConfig(t *testing.T) {
