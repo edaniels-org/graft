@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,7 +65,13 @@ func NewDockerRunningCommand(
 	// consumer - reads from read side
 	// demuxer - receives from exec process and writes to write side
 	// process - sends to demuxers read side
-	stderrPipeR, stderrPipeW := io.Pipe()
+	//
+	// This is an OS pipe for its buffer. Docker can deliver stderr ahead of the PID that is read from
+	// stdout below, and nobody reads stderr until then.
+	stderrPipeR, stderrPipeW, err := os.Pipe()
+	if err != nil {
+		return nil, errors.WrapPrefix(err, "error creating stderr pipe")
+	}
 
 	cmd := &DockerRunningCommand{
 		hijackedConn:  hijackedConn,
