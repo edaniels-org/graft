@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"go.viam.com/test"
+
+	graft "github.com/edaniels/graft/pkg"
 )
 
 func TestParseDestinationRemoteDir(t *testing.T) {
@@ -229,6 +231,38 @@ func TestParseSSHURLRemoteDir(t *testing.T) {
 			dest, remoteDir := parseSSHURLRemoteDir(tt.input)
 			test.That(t, dest, test.ShouldEqual, tt.wantDest)
 			test.That(t, remoteDir, test.ShouldEqual, tt.wantRemote)
+		})
+	}
+}
+
+func TestConnectDestinationForms(t *testing.T) {
+	// The CLI splits the argument and the daemon parses the destination it is sent.
+	for _, tc := range []struct{ arg, wantURL, wantRemoteDir string }{
+		{"user@host:~/proj", "ssh://user@host", "~/proj"},
+		{"ssh://user@host:~/proj", "ssh://user@host", "~/proj"},
+		{"ssh://user@host:2222", "ssh://user@host:2222", ""},
+		{"ssh://user@127.0.0.1:2222:/srv/proj", "ssh://user@127.0.0.1:2222", "/srv/proj"},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			destination, remoteDir := parseDestination(tc.arg)
+			test.That(t, remoteDir, test.ShouldEqual, tc.wantRemoteDir)
+
+			destURL, err := graft.ParseDestination(destination)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, destURL.String(), test.ShouldEqual, tc.wantURL)
+		})
+	}
+}
+
+func TestParseDestinationErrors(t *testing.T) {
+	for _, destination := range []string{
+		"ssh://user@host:22a",
+		"ssh:///proj",
+		"",
+	} {
+		t.Run(destination, func(t *testing.T) {
+			_, err := graft.ParseDestination(destination)
+			test.That(t, err, test.ShouldNotBeNil)
 		})
 	}
 }
