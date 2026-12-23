@@ -86,7 +86,7 @@ func (srv *Server) runCommandFromStart(
 		return err
 	}
 
-	started := &graftv1.CommandStarted{}
+	started := &graftv1.CommandStarted{AcceptsStdinEof: true}
 	if remoteCmd, ok := runningCmd.(*RemoteRunningCommand); ok {
 		started.CommandId = remoteCmd.CommandID()
 		started.ConnectionName = remoteCmd.ConnectionName()
@@ -150,8 +150,9 @@ func (srv *Server) runManagedLocalCommand(
 	if sendErr := server.Send(&graftv1.RunCommandResponse{
 		Data: &graftv1.RunCommandResponse_Started{
 			Started: &graftv1.CommandStarted{
-				CommandId:   managed.ID(),
-				Persistence: managed.currentPersistence().proto(),
+				CommandId:       managed.ID(),
+				Persistence:     managed.currentPersistence().proto(),
+				AcceptsStdinEof: true,
 			},
 		},
 	}); sendErr != nil {
@@ -265,6 +266,7 @@ func (srv *Server) attachManagedCommand(
 				StderrReplayOffset: stderrOffset,
 				Running:            !exited,
 				Persistence:        managed.currentPersistence().proto(),
+				AcceptsStdinEof:    true,
 			},
 		},
 	}); sendErr != nil {
@@ -296,6 +298,9 @@ func (srv *Server) forwardAttachCommand(
 	if err != nil {
 		return err
 	}
+
+	// The client's stream ends at this daemon, whatever the remote daemon accepts.
+	attached.AcceptsStdinEof = true
 
 	if sendErr := server.Send(&graftv1.RunCommandResponse{
 		Data: &graftv1.RunCommandResponse_Attached{Attached: attached},
@@ -398,24 +403,28 @@ func (srv *Server) serveManagedCommand(
 
 // forwardManagedCommandInput forwards a client's stdin and out-of-band
 // messages into a managed command until the stream half-closes (graceful "no
-// more input"), breaks (client gone; stops the serve), or the attachment is
-// stolen.
+// more input or messages"), breaks (client gone; stops the serve), or the
+// attachment is stolen.
 func forwardManagedCommandInput(
 	server graftv1.GraftService_RunCommandServer,
 	managed *ManagedCommand,
 	handle *commandAttachment,
 	closeStop func(),
 ) {
+	// Whether the command's stdin actually closes is a policy question (keep
+	// commands stay attachable with usable stdin).
+	closeStdin := func() {
+		if err := managed.CloseStdinFromClient(); err != nil {
+			slog.DebugContext(server.Context(), "error closing stdin", "error", err)
+		}
+	}
+
 	for {
 		req, err := server.Recv()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				// Graceful half-close: no more input but keep serving output.
-				// Whether the command's stdin actually closes is a policy
-				// question (keep commands stay attachable with usable stdin).
-				if closeErr := managed.CloseStdinFromClient(); closeErr != nil {
-					slog.DebugContext(server.Context(), "error closing stdin", "error", closeErr)
-				}
+				// Graceful half-close: keep serving output.
+				closeStdin()
 
 				return
 			}
@@ -436,6 +445,8 @@ func forwardManagedCommandInput(
 			if _, err := managed.Stdin().Write(data.Stdin); err != nil {
 				slog.DebugContext(server.Context(), "error doing stdin write", "error", err)
 			}
+		case *graftv1.RunCommandRequest_StdinEof:
+			closeStdin()
 		case *graftv1.RunCommandRequest_Signal:
 			if err := managed.Signal(data.Signal); err != nil {
 				slog.DebugContext(server.Context(), "error doing signal", "error", err)
@@ -581,6 +592,10 @@ func (h *RunCommandGRPCServerHandler) handleOutputStream(ctx context.Context) {
 					slog.ErrorContext(ctx, "error doing stdin write", "error", err)
 					// TODO(erd): Determine if this error should be reported to the client via the gRPC stream.
 					return
+				}
+			case *graftv1.RunCommandRequest_StdinEof:
+				if err := h.runningCmd.Stdin().Close(); err != nil {
+					slog.DebugContext(ctx, "error closing stdin", "error", err)
 				}
 			case *graftv1.RunCommandRequest_Signal:
 				err := h.runningCmd.Signal(data.Signal)

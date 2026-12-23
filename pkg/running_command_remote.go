@@ -66,15 +66,17 @@ type RemoteRunningCommand struct {
 	stderrPipeR *io.PipeReader
 	stderrPipeW *io.PipeWriter
 
-	// stateMu guards the current client, swap notification, queued OOB
+	// stateMu guards the current client and what it accepts, swap notification, queued OOB
 	// messages, stdin completion, and last known window size.
 	stateMu   sync.Mutex
 	runClient runCommandStreamClient
-	swapped   chan struct{} // closed and replaced when runClient is swapped
-	pending   []*graftv1.RunCommandRequest
-	stdinDone bool // the consumer half-closed stdin; must be replayed on reattach
-	lastWinH  int
-	lastWinW  int
+	// acceptsStdinEOF is whether the daemon behind runClient accepts StdinEOF.
+	acceptsStdinEOF bool
+	swapped         chan struct{} // closed and replaced when runClient is swapped
+	pending         []*graftv1.RunCommandRequest
+	stdinDone       bool // the consumer closed stdin; must be replayed on reattach
+	lastWinH        int
+	lastWinW        int
 
 	// sendMu serializes all Sends on the current stream (gRPC forbids
 	// concurrent SendMsg on one stream).
@@ -101,10 +103,13 @@ type commandDoneStatus struct {
 
 // NewRemoteRunningCommand returns and starts processing a non-resumable
 // running command originating from a gRPC client request stream.
+//
+// acceptsStdinEOF is what the daemon reported when the stream started or attached.
 func NewRemoteRunningCommand(
 	runClient runCommandStreamClient,
+	acceptsStdinEOF bool,
 ) *RemoteRunningCommand {
-	return newRemoteRunningCommand(context.Background(), runClient, "", "", nil, 0, 0, nil)
+	return newRemoteRunningCommand(context.Background(), runClient, acceptsStdinEOF, "", "", nil, 0, 0, nil)
 }
 
 // newResumableRemoteRunningCommand returns and starts processing a running
@@ -114,18 +119,21 @@ func NewRemoteRunningCommand(
 func newResumableRemoteRunningCommand(
 	ctx context.Context,
 	runClient runCommandStreamClient,
+	acceptsStdinEOF bool,
 	commandID string,
 	connName string,
 	reattach reattachFunc,
 	stdoutOffset, stderrOffset uint64,
 	onDeliberateDetach func(),
 ) *RemoteRunningCommand {
-	return newRemoteRunningCommand(ctx, runClient, commandID, connName, reattach, stdoutOffset, stderrOffset, onDeliberateDetach)
+	return newRemoteRunningCommand(
+		ctx, runClient, acceptsStdinEOF, commandID, connName, reattach, stdoutOffset, stderrOffset, onDeliberateDetach)
 }
 
 func newRemoteRunningCommand(
 	ctx context.Context,
 	runClient runCommandStreamClient,
+	acceptsStdinEOF bool,
 	commandID string,
 	connName string,
 	reattach reattachFunc,
@@ -158,6 +166,7 @@ func newRemoteRunningCommand(
 		onDeliberateDetach: onDeliberateDetach,
 		streamCtx:          ctx,
 		runClient:          runClient,
+		acceptsStdinEOF:    acceptsStdinEOF,
 		swapped:            make(chan struct{}),
 		stdinPipeR:         stdinPipeR,
 		stdinPipeW:         stdinPipeW,
@@ -349,11 +358,12 @@ func (rc *RemoteRunningCommand) NotifyWindowChange(h, w int) error {
 
 // setClient installs a freshly attached stream: waiters (like the stdin pump)
 // are woken, the last known window size is re-synced, out-of-band messages
-// queued during the gap are flushed, and a consumer stdin half-close from
-// before the break is replayed.
-func (rc *RemoteRunningCommand) setClient(client runCommandStreamClient) {
+// queued during the gap are flushed, and a consumer stdin close from before
+// the break is replayed.
+func (rc *RemoteRunningCommand) setClient(client runCommandStreamClient, acceptsStdinEOF bool) {
 	rc.stateMu.Lock()
 	rc.runClient = client
+	rc.acceptsStdinEOF = acceptsStdinEOF
 	close(rc.swapped)
 	rc.swapped = make(chan struct{})
 	pending := rc.pending
@@ -394,14 +404,26 @@ func (rc *RemoteRunningCommand) setClient(client runCommandStreamClient) {
 	if stdinDone {
 		// The consumer finished its input before the break; the daemon side
 		// (e.g. a piped command waiting on EOF) still needs to hear it.
-		rc.sendMu.Lock()
-
-		if err := client.CloseSend(); err != nil {
-			slog.Debug("error replaying stdin close after reattach", "error", err)
+		if err := rc.sendStdinEOF(client, acceptsStdinEOF); err != nil {
+			slog.Debug("error replaying stdin EOF after reattach", "error", err)
 		}
-
-		rc.sendMu.Unlock()
 	}
+}
+
+// sendStdinEOF tells the daemon behind client that stdin has ended. A daemon that does not accept
+// StdinEOF ignores it and would wait for more input forever, so it gets a CloseSend, even though gRPC
+// then fails the whole stream on any later send, such as a signal or an ack.
+func (rc *RemoteRunningCommand) sendStdinEOF(client runCommandStreamClient, acceptsStdinEOF bool) error {
+	if acceptsStdinEOF {
+		return rc.send(client, &graftv1.RunCommandRequest{
+			Data: &graftv1.RunCommandRequest_StdinEof{StdinEof: &graftv1.StdinEOF{}},
+		})
+	}
+
+	rc.sendMu.Lock()
+	defer rc.sendMu.Unlock()
+
+	return errors.Wrap(client.CloseSend())
 }
 
 // pumpStdin forwards consumer stdin to the daemon. For resumable commands, a
@@ -409,23 +431,19 @@ func (rc *RemoteRunningCommand) setClient(client runCommandStreamClient) {
 // fresh stream; the pipe's backpressure naturally pauses the upstream writer
 // in the meantime.
 func (rc *RemoteRunningCommand) pumpStdin() {
-	closeSend := func() {
-		// Record the half-close first so a reattach racing this replays it on
-		// the fresh stream.
+	sendEOF := func() {
+		// Record the EOF first so a reattach racing this replays it on the
+		// fresh stream.
 		rc.stateMu.Lock()
 		rc.stdinDone = true
+		client, acceptsStdinEOF := rc.runClient, rc.acceptsStdinEOF
 		rc.stateMu.Unlock()
 
-		client, _ := rc.currentClient()
-
-		rc.sendMu.Lock()
-		defer rc.sendMu.Unlock()
-
-		if err := client.CloseSend(); err != nil {
-			slog.Debug("error closing send side", "error", err)
+		if err := rc.sendStdinEOF(client, acceptsStdinEOF); err != nil {
+			slog.Debug("error sending stdin EOF", "error", err)
 		}
 	}
-	defer closeSend()
+	defer sendEOF()
 
 	// Note(erd): does this matter?
 	var buf [1024]byte
@@ -610,7 +628,7 @@ func (rc *RemoteRunningCommand) tryResume(cause error) bool {
 
 			rc.cancelAttachStream()
 			rc.attachCancel = attemptCancel
-			rc.setClient(client)
+			rc.setClient(client, attached.GetAcceptsStdinEof())
 
 			slog.InfoContext(rc.streamCtx, "re-attached to command",
 				"command_id", rc.commandID, "connection", rc.connName)

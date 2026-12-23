@@ -616,8 +616,13 @@ message RunCommandRequest {
     WindowChange window_change = 5;
     AttachCommand attach = 6;
     CommandAck ack = 7;
+    StdinEOF stdin_eof = 8;
   }
 }
+
+// StdinEOF says the client has no more stdin to send. The stream stays open in both directions,
+// since signals, window changes and acks still follow.
+message StdinEOF {}
 
 message CommandStarted {
   string command_id = 1; // identifier for later attach/list/kill
@@ -626,6 +631,9 @@ message CommandStarted {
   // daemon clean up kill-policy commands immediately when their client exits
   // deliberately (transport breaks instead get a generous re-attach window).
   CommandPersistence persistence = 3;
+  // whether the daemon sending this accepts StdinEOF; clients of one that does
+  // not end stdin by half-closing the stream.
+  bool accepts_stdin_eof = 4;
 }
 
 // CommandAttached confirms an attach and reports where output replay begins.
@@ -638,6 +646,7 @@ message CommandAttached {
   uint64 stderr_replay_offset = 4;
   bool running = 5; // false when the command already exited (replay and exit status follow)
   CommandPersistence persistence = 6; // see CommandStarted.persistence
+  bool accepts_stdin_eof = 7; // see CommandStarted.accepts_stdin_eof
 }
 
 message RunCommandResponse {

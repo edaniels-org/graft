@@ -150,7 +150,7 @@ func (client *LocalClient) AttachManagedCommand(
 		return 0, errors.New("expected CommandAttached response from server")
 	}
 
-	runningCmd := NewRemoteRunningCommand(runClient)
+	runningCmd := NewRemoteRunningCommand(runClient, attached.Attached.GetAcceptsStdinEof())
 
 	interactive := attached.Attached.GetPty() && term.IsTerminal(int(os.Stdin.Fd()))
 	if interactive {
