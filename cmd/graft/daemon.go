@@ -138,6 +138,8 @@ func runDaemon() error {
 
 	logStartup(runtimeCtx.Ctx, daemonLogger)
 
+	go capDaemonLogs(runtimeCtx.Ctx, serverRole)
+
 	go checkForUpdateInBackground(runtimeCtx.Ctx, daemonLogger)
 
 	var success bool
@@ -325,7 +327,6 @@ func serveDaemonize(role graft.ServerRole) error {
 	newArgs = append(newArgs, "--is-daemonized=true")
 	cmd := exec.CommandContext(context.Background(), os.Args[0], newArgs...) //nolint:gosec // our args
 
-	// TODO(erd): they will need to be truncated/rotated over time
 	logsPath, err := graft.DaemonLogsPathForCurrentHost(role)
 	if err != nil {
 		panic(err)
@@ -335,14 +336,26 @@ func serveDaemonize(role graft.ServerRole) error {
 		panic(mkErr)
 	}
 
-	outFile, err := os.Create(filepath.Join(logsPath, "out.log"))
+	outFile, err := openDaemonLog(filepath.Join(logsPath, daemonOutLogName), daemonLogMaxBytes)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
-	errorFile, err := os.Create(filepath.Join(logsPath, "error.log"))
+	errorLogPath := filepath.Join(logsPath, daemonErrorLogName)
+
+	errorFile, err := openDaemonLog(errorLogPath, daemonLogMaxBytes)
 	if err != nil {
-		panic(err)
+		return err
+	}
+
+	// Startup errors are echoed from here on, past what earlier daemons logged.
+	errorTail, err := os.Open(errorLogPath)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	if _, seekErr := errorTail.Seek(0, io.SeekEnd); seekErr != nil {
+		return errors.Wrap(seekErr)
 	}
 
 	signalPipeR, signalPipeW, err := os.Pipe()
@@ -364,24 +377,12 @@ func serveDaemonize(role graft.ServerRole) error {
 	errors.Unchecked(signalPipeW.Close())
 
 	go func() {
-		var buf [64]byte
-		// ignoring truncation possibly happening
-		seekPos := int64(0)
-
 		for {
-			rd, readErr := errorFile.Read(buf[:])
-			if readErr != nil {
-				if errors.Is(readErr, io.EOF) {
-					errorFile.Seek(seekPos, 0) //nolint:errcheck
-
-					time.Sleep(time.Millisecond)
-
-					continue
-				}
+			if _, copyErr := io.Copy(os.Stderr, errorTail); copyErr != nil {
+				return
 			}
 
-			seekPos += int64(rd) + 1
-			os.Stderr.Write(buf[:rd])
+			time.Sleep(time.Millisecond)
 		}
 	}()
 

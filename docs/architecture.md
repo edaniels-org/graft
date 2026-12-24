@@ -329,7 +329,7 @@ Graft does no authentication of its own. It relies on operating-system permissio
 | `~/.local/state/graft/local/graftd.pid` | Local daemon PID file |
 | `~/.local/state/graft/local/sessions/` | Per-session shim directories and `current_connection` files |
 | `~/.local/state/graft/local/connection_roots` | CWD-to-connection mapping (used internally by the daemon) |
-| `~/.local/state/graft/local/logs/` | Local daemon logs |
+| `~/.local/state/graft/local/logs/` | Local daemon logs. Each is moved to a `.1` file, replacing the last one, once it passes 2 MiB |
 | `~/.cache/graft/binaries/` | Cached cross-compiled remote daemon binaries |
 
 All paths respect `GRAFT_STATE_HOME`, `GRAFT_CONFIG_HOME`, `GRAFT_CACHE_HOME`, and `XDG_*` equivalents.

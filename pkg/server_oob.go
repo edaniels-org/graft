@@ -3,6 +3,7 @@ package graft
 import (
 	"context"
 	"io"
+	"log/slog"
 	"slices"
 
 	"google.golang.org/grpc"
@@ -44,23 +45,25 @@ func (srv *Server) ClientOOBWriter(coID string) io.Writer {
 	return &clientWriter{srv: srv, coID: coID}
 }
 
-// WriteOOB is used to explicitly send a message to an intended target (coID).
+// WriteOOB sends a message to every listener, tagged with its intended target (coID). It never blocks. A
+// listener whose buffer is full misses the message, so a stalled client holds up neither the caller nor
+// the other clients.
 func (srv *Server) WriteOOB(coID string, b []byte) (int, error) {
-	// TODO(erd): O(n) listener scan; expensive at high message volume.
-	srv.oobListenersMu.Lock()
-
-	listeners := make([]*oobListener, 0, len(srv.oobListeners))
-	for listener := range srv.oobListeners {
-		listeners = append(listeners, listener)
-	}
-
-	srv.oobListenersMu.Unlock()
-
 	msg := oobMessage{coID: coID, data: b}
-	for _, listener := range listeners {
-		// TODO(erd): maybe timeout
-		// TODO(erd): what about stalls
-		listener.messages <- msg
+
+	srv.oobListenersMu.Lock()
+	defer srv.oobListenersMu.Unlock()
+
+	for listener := range srv.oobListeners {
+		select {
+		case listener.messages <- msg:
+		default:
+			if !listener.dropped {
+				listener.dropped = true
+
+				slog.Warn("dropping out-of-band messages for a client that is not reading them")
+			}
+		}
 	}
 
 	return len(b), nil
@@ -71,22 +74,26 @@ type oobMessage struct {
 	data []byte
 }
 
+// oobListenerBuffer is how many messages a listener can fall behind by before it misses some.
+const oobListenerBuffer = 1024
+
 type oobListener struct {
 	messages chan oobMessage
+	// dropped is whether this listener has missed a message. Guarded by oobListenersMu.
+	dropped bool
 }
 
 // listenToOOB returns a new listener that can be used to write out-of-band messages to (see: [Server.WriteOOB]).
 func (srv *Server) listenToOOB() (*oobListener, func()) {
-	// TODO(erd): buffer?
-	listener := &oobListener{messages: make(chan oobMessage)}
+	listener := &oobListener{messages: make(chan oobMessage, oobListenerBuffer)}
 
-	srv.serverMu.Lock()
+	srv.oobListenersMu.Lock()
 	srv.oobListeners[listener] = struct{}{}
-	srv.serverMu.Unlock()
+	srv.oobListenersMu.Unlock()
 
 	return listener, func() {
-		srv.serverMu.Lock()
+		srv.oobListenersMu.Lock()
 		delete(srv.oobListeners, listener)
-		srv.serverMu.Unlock()
+		srv.oobListenersMu.Unlock()
 	}
 }
