@@ -54,6 +54,8 @@ const (
 	GraftService_ListCommands_FullMethodName                    = "/graft.v1.GraftService/ListCommands"
 	GraftService_KillCommand_FullMethodName                     = "/graft.v1.GraftService/KillCommand"
 	GraftService_DetachCommand_FullMethodName                   = "/graft.v1.GraftService/DetachCommand"
+	GraftService_WaitCommand_FullMethodName                     = "/graft.v1.GraftService/WaitCommand"
+	GraftService_RemoveCommand_FullMethodName                   = "/graft.v1.GraftService/RemoveCommand"
 )
 
 // GraftServiceClient is the client API for GraftService service.
@@ -180,6 +182,12 @@ type GraftServiceClient interface {
 	// leaving the command running and re-attachable. The command is flipped to
 	// keep persistence: an explicit detach means "let it run".
 	DetachCommand(ctx context.Context, in *DetachCommandRequest, opts ...grpc.CallOption) (*DetachCommandResponse, error)
+	// WaitCommand watches a managed command until it exits, and then sends its exit status and the end of its
+	// output. It never becomes the command's attached client. A local daemon keeps waiting while the connection
+	// to the remote daemon is down. Any number of clients can wait for one command.
+	WaitCommand(ctx context.Context, in *WaitCommandRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WaitCommandResponse], error)
+	// RemoveCommand forgets a managed command that has exited, with its output. It fails for a running one.
+	RemoveCommand(ctx context.Context, in *RemoveCommandRequest, opts ...grpc.CallOption) (*RemoveCommandResponse, error)
 }
 
 type graftServiceClient struct {
@@ -579,6 +587,35 @@ func (c *graftServiceClient) DetachCommand(ctx context.Context, in *DetachComman
 	return out, nil
 }
 
+func (c *graftServiceClient) WaitCommand(ctx context.Context, in *WaitCommandRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WaitCommandResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &GraftService_ServiceDesc.Streams[7], GraftService_WaitCommand_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[WaitCommandRequest, WaitCommandResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type GraftService_WaitCommandClient = grpc.ServerStreamingClient[WaitCommandResponse]
+
+func (c *graftServiceClient) RemoveCommand(ctx context.Context, in *RemoveCommandRequest, opts ...grpc.CallOption) (*RemoveCommandResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RemoveCommandResponse)
+	err := c.cc.Invoke(ctx, GraftService_RemoveCommand_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GraftServiceServer is the server API for GraftService service.
 // All implementations must embed UnimplementedGraftServiceServer
 // for forward compatibility.
@@ -703,6 +740,12 @@ type GraftServiceServer interface {
 	// leaving the command running and re-attachable. The command is flipped to
 	// keep persistence: an explicit detach means "let it run".
 	DetachCommand(context.Context, *DetachCommandRequest) (*DetachCommandResponse, error)
+	// WaitCommand watches a managed command until it exits, and then sends its exit status and the end of its
+	// output. It never becomes the command's attached client. A local daemon keeps waiting while the connection
+	// to the remote daemon is down. Any number of clients can wait for one command.
+	WaitCommand(*WaitCommandRequest, grpc.ServerStreamingServer[WaitCommandResponse]) error
+	// RemoveCommand forgets a managed command that has exited, with its output. It fails for a running one.
+	RemoveCommand(context.Context, *RemoveCommandRequest) (*RemoveCommandResponse, error)
 	mustEmbedUnimplementedGraftServiceServer()
 }
 
@@ -817,6 +860,12 @@ func (UnimplementedGraftServiceServer) KillCommand(context.Context, *KillCommand
 }
 func (UnimplementedGraftServiceServer) DetachCommand(context.Context, *DetachCommandRequest) (*DetachCommandResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DetachCommand not implemented")
+}
+func (UnimplementedGraftServiceServer) WaitCommand(*WaitCommandRequest, grpc.ServerStreamingServer[WaitCommandResponse]) error {
+	return status.Error(codes.Unimplemented, "method WaitCommand not implemented")
+}
+func (UnimplementedGraftServiceServer) RemoveCommand(context.Context, *RemoveCommandRequest) (*RemoveCommandResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RemoveCommand not implemented")
 }
 func (UnimplementedGraftServiceServer) mustEmbedUnimplementedGraftServiceServer() {}
 func (UnimplementedGraftServiceServer) testEmbeddedByValue()                      {}
@@ -1404,6 +1453,35 @@ func _GraftService_DetachCommand_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _GraftService_WaitCommand_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(WaitCommandRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(GraftServiceServer).WaitCommand(m, &grpc.GenericServerStream[WaitCommandRequest, WaitCommandResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type GraftService_WaitCommandServer = grpc.ServerStreamingServer[WaitCommandResponse]
+
+func _GraftService_RemoveCommand_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveCommandRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GraftServiceServer).RemoveCommand(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GraftService_RemoveCommand_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GraftServiceServer).RemoveCommand(ctx, req.(*RemoveCommandRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // GraftService_ServiceDesc is the grpc.ServiceDesc for GraftService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1523,6 +1601,10 @@ var GraftService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "DetachCommand",
 			Handler:    _GraftService_DetachCommand_Handler,
 		},
+		{
+			MethodName: "RemoveCommand",
+			Handler:    _GraftService_RemoveCommand_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -1563,6 +1645,11 @@ var GraftService_ServiceDesc = grpc.ServiceDesc{
 			Handler:       _GraftService_RunCommand_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
+		},
+		{
+			StreamName:    "WaitCommand",
+			Handler:       _GraftService_WaitCommand_Handler,
+			ServerStreams: true,
 		},
 	},
 	Metadata: "graft/v1/graft.proto",

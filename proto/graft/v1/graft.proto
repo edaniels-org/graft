@@ -198,6 +198,14 @@ service GraftService {
   // leaving the command running and re-attachable. The command is flipped to
   // keep persistence: an explicit detach means "let it run".
   rpc DetachCommand(DetachCommandRequest) returns (DetachCommandResponse) {}
+
+  // WaitCommand watches a managed command until it exits, and then sends its exit status and the end of its
+  // output. It never becomes the command's attached client. A local daemon keeps waiting while the connection
+  // to the remote daemon is down. Any number of clients can wait for one command.
+  rpc WaitCommand(WaitCommandRequest) returns (stream WaitCommandResponse) {}
+
+  // RemoveCommand forgets a managed command that has exited, with its output. It fails for a running one.
+  rpc RemoveCommand(RemoveCommandRequest) returns (RemoveCommandResponse) {}
 }
 
 message VersionInfo {
@@ -581,12 +589,16 @@ message StartCommand {
   // Distinct from connection_name (field 2), which the LOCAL daemon instead
   // uses to select which Connection should handle an incoming request.
   string origin_connection_name = 14;
+
+  // name that identifies the command like its id does; optional. The daemon refuses a name that a running
+  // command has. Of several commands with one name, the name means the running one, or else the newest.
+  string name = 15;
 }
 
 // AttachCommand re-attaches a client to a managed command, replaying buffered
 // output from the given absolute offsets.
 message AttachCommand {
-  string command_id = 1;
+  string command_id = 1; // id or name
   // connection to route to; optional; searched across connections if unset.
   // Only meaningful on a local daemon.
   string connection_name = 2;
@@ -643,6 +655,7 @@ message CommandStarted {
   // whether the daemon sending this accepts StdinEOF; clients of one that does
   // not end stdin by half-closing the stream.
   bool accepts_stdin_eof = 4;
+  string name = 5; // the requested name; empty from a daemon that does not support names
 }
 
 // CommandAttached confirms an attach and reports where output replay begins.
@@ -656,6 +669,7 @@ message CommandAttached {
   bool running = 5; // false when the command already exited (replay and exit status follow)
   CommandPersistence persistence = 6; // see CommandStarted.persistence
   bool accepts_stdin_eof = 7; // see CommandStarted.accepts_stdin_eof
+  string connection_name = 8; // filled in by the local daemon with the resolved connection
 }
 
 message RunCommandResponse {
@@ -680,6 +694,7 @@ message CommandInfo {
   int64 started_at_unix = 8;
   bool attached = 9;
   CommandPersistence persistence = 10;
+  string name = 11; // see StartCommand.name
 }
 
 message ListCommandsRequest {
@@ -693,7 +708,7 @@ message ListCommandsResponse {
 }
 
 message KillCommandRequest {
-  string command_id = 1;
+  string command_id = 1; // id or name
   // connection to route to; optional; searched across connections if unset.
   // Only meaningful on a local daemon.
   string connection_name = 2;
@@ -704,14 +719,13 @@ message KillCommandRequest {
 }
 
 message KillCommandResponse {
-  // The command had already exited: nothing was signaled and the (now
-  // delivered) record was removed.
+  // The command had already exited, so nothing was signaled.
   bool was_exited = 1;
   int64 exit_status = 2; // meaningful only when was_exited is true
 }
 
 message DetachCommandRequest {
-  string command_id = 1;
+  string command_id = 1; // id or name
   // connection to route to; optional; searched across connections if unset.
   // Only meaningful on a local daemon.
   string connection_name = 2;
@@ -720,6 +734,53 @@ message DetachCommandRequest {
 message DetachCommandResponse {
   bool was_attached = 1; // false when nobody was attached to begin with
 }
+
+message WaitCommandRequest {
+  string command_id = 1; // id or name
+  // connection to route to; optional; searched across connections if unset.
+  // Only meaningful on a local daemon.
+  string connection_name = 2;
+  int64 tail_lines = 3; // how many of the last lines of stdout and of stderr to return
+}
+
+message WaitCommandResponse {
+  oneof data {
+    CommandWaiting waiting = 1;
+    CommandUnreachable unreachable = 2;
+    CommandExited exited = 3; // the last message
+  }
+}
+
+// CommandWaiting says the command was found, and is sent again when it was found after CommandUnreachable.
+message CommandWaiting {
+  string command_id = 1; // the id, also when the request had a name
+  string connection_name = 2; // filled in by the local daemon
+}
+
+// CommandUnreachable says that a local daemon cannot reach the remote daemon now and keeps trying.
+message CommandUnreachable {
+  string connection_name = 1;
+  string reason = 2;
+}
+
+message CommandExited {
+  int64 exit_status = 1; // meaningful only when error is empty
+  string error = 2; // why the exit status is not known
+  bytes stdout_tail = 3;
+  bytes stderr_tail = 4;
+  // bytes missing from the start of the output, because the daemon keeps only the end of it
+  uint64 stdout_dropped = 5;
+  uint64 stderr_dropped = 6;
+}
+
+message RemoveCommandRequest {
+  string command_id = 1; // id or name
+  // connection to route to; optional; searched across connections if unset.
+  // Only meaningful on a local daemon.
+  string connection_name = 2;
+}
+
+message RemoveCommandResponse {}
 
 // PortInfo describes a single listening port detected on the remote.
 message PortInfo {

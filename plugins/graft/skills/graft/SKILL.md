@@ -155,6 +155,9 @@ state file.
 | `graft connect` | establish a connection (see paths above) |
 | `graft disconnect <conn>` | tear down a connection (destructive - confirm with user first) |
 | `graft run <cmd>` | run a command on the current connection. add `--to <conn>` to override CWD-based selection |
+| `graft run -d --name <name> <cmd>` | start a long command that keeps running without you. prints its id |
+| `graft wait --timeout 9m --to <connection> <id or name>` | wait for it. prints its last lines and exits with its status, or with 124 if it is still running |
+| `graft ps` / `graft attach` / `graft kill` / `graft rm` | list detached commands, replay the output of one, end one, remove a finished one |
 | `graft shell` | open an interactive remote shell |
 | `graft sync` | trigger a sync (usually unnecessary - sync runs continuously when enabled) |
 | `graft use <conn>` | pin the current shell to a connection. `graft use --clear` resumes CWD-based selection |
@@ -189,6 +192,15 @@ Port spec grammar: `[local_port:]remote_port[/protocol]`
 ## Reflexes
 
 - Prefer `graft run --to <conn> <cmd>` over `ssh <host> <cmd>`.
+- For a job that takes minutes, start it with `graft run -d --name <name>` and
+  wait with `graft wait --timeout <duration> --to <connection> <name>`, a little under your own
+  tool's time limit. Exit status 124 with "is still running" or "has no known
+  exit status" on stderr means to run the same `graft wait` again. Do not write a polling loop.
+- Never put `timeout` around `graft attach`. attach forwards the SIGTERM to
+  the job and ends it. Killing `graft wait` is harmless.
+- graft keeps only the last 1 MiB of a job's output per stream, and says on
+  stderr when the start is missing. Redirect to a file on the remote if all of
+  it matters.
 - Prefer `graft sync` (or just letting sync run) over `scp` / `rsync` for
   graft-managed directories.
 - Prefer `graft forward 8080` over `ssh -L 8080:localhost:8080 <host>`. Often

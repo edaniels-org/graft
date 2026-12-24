@@ -886,6 +886,7 @@ func TestConnectionReconnectE2E(t *testing.T) {
 							context.Background(),
 							"", false, "echo", []string{"health"}, nil, false, false, true, true,
 							graftv1.CommandPersistence_COMMAND_PERSISTENCE_UNKNOWN,
+							"", // name
 						)
 						if cmdErr == nil {
 							close(reconnected)
@@ -944,6 +945,7 @@ func runCommandViaConnectionInDir(t *testing.T, conn *Connection, cwd, command s
 		true,  // redirectStdout
 		true,  // redirectStderr
 		graftv1.CommandPersistence_COMMAND_PERSISTENCE_UNKNOWN,
+		"", // name
 	)
 	test.That(t, err, test.ShouldBeNil)
 
@@ -1159,6 +1161,7 @@ func TestCommandResumeAcrossTransportDropE2E(t *testing.T) {
 		true,  // redirectStdout
 		true,  // redirectStderr
 		graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP,
+		"", // name
 	)
 	test.That(t, err, test.ShouldBeNil)
 

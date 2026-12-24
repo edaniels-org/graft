@@ -715,10 +715,11 @@ type RunCommandOptions struct {
 
 	MakeShell bool // spawn a shell; ignore command
 
-	ExactCommand bool // Is this exact command to send to the inferred connection without prefix/forward matching?
-	WithSudo     bool // Run as sudo (root)
-	Detach       bool // Start the command kept-alive and return once started, printing its command ID
-	ForcePty     bool // Allocate a pty for a detached command (for later interactive attach)
+	ExactCommand bool   // Is this exact command to send to the inferred connection without prefix/forward matching?
+	WithSudo     bool   // Run as sudo (root)
+	Detach       bool   // Start the command kept-alive and return once started, printing its command ID
+	ForcePty     bool   // Allocate a pty for a detached command (for later interactive attach)
+	Name         string // Identifies a detached command like its ID does
 }
 
 // RunCommand runs an explicitly provided command (e.g. graft cmd blah).
@@ -934,6 +935,7 @@ func (client *LocalClient) RunCommandDetached(
 	arguments []string,
 	connectionName string,
 	forcePty bool,
+	name string,
 ) error {
 	_, err := client.runCommand(ctx, RunCommandOptions{
 		ConnectionName: connectionName,
@@ -944,6 +946,7 @@ func (client *LocalClient) RunCommandDetached(
 		ExactCommand:   true,
 		Detach:         true,
 		ForcePty:       forcePty,
+		Name:           name,
 	})
 
 	return err
@@ -1266,6 +1269,7 @@ func (client *LocalClient) runCommand(
 			RedirectStdout: true,
 			RedirectStderr: true,
 			Persistence:    persistence,
+			Name:           opts.Name,
 		},
 	}
 	runCmdReq := &graftv1.RunCommandRequest{
@@ -1298,13 +1302,7 @@ func (client *LocalClient) runCommand(
 	}
 
 	if opts.Detach {
-		if started.Started.GetCommandId() == "" {
-			return 0, errors.New("daemon did not report a command id for the detached command")
-		}
-
-		fmt.Fprintln(client.outWriter, started.Started.GetCommandId())
-
-		return 0, nil
+		return 0, client.reportDetached(started.Started, opts.Name)
 	}
 
 	runningCmd := NewRemoteRunningCommand(runClient, started.Started.GetAcceptsStdinEof())
@@ -1344,6 +1342,22 @@ func (client *LocalClient) runCommand(
 	}
 
 	return code, handleErr
+}
+
+// reportDetached prints the id of a command that was started detached, and says so if it did not get its name.
+func (client *LocalClient) reportDetached(started *graftv1.CommandStarted, name string) error {
+	if started.GetCommandId() == "" {
+		return errors.New("daemon did not report a command id for the detached command")
+	}
+
+	if started.GetName() != name {
+		fmt.Fprintf(client.errWriter, "graft: the command runs without the name %s, because a graft daemon "+
+			"needs an update for names; use its id\n", name)
+	}
+
+	fmt.Fprintln(client.outWriter, PrintableLine(started.GetCommandId()))
+
+	return nil
 }
 
 // ForwardCommands updates the commands to forward for the connection associated with the connection name. With

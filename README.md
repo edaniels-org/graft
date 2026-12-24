@@ -68,13 +68,22 @@ Interactive commands and shells persist on the remote if your terminal or connec
 
 ```bash
 graft run -d npm run dev       # start a command detached; prints its id
+graft run -d --name build make # the same, with a name to use instead of the id
 graft ps                       # list commands the remote daemons manage
+graft wait <id>                # wait for it to end, print its last lines, exit with its status
 graft attach <id>              # re-attach, replaying recent output
 graft detach <id>              # disconnect its client; the command keeps running
 graft kill <id>                # terminate a command's process group
+graft rm <id>                  # remove a finished command and its output
 ```
 
-If the network drops mid-command (laptop sleep, SSH blip), attached commands resume automatically once the connection reconnects, and disconnected commands are held for up to an hour awaiting re-attach. Commands started kept (`-d`, interactive runs and shells) also survive the remote daemon restarting, crashing or being upgraded: each runs under a small holder process, and the next daemon picks them up under the same id. Interactive (pty) sessions replay the most recent 1MiB per stream on resume, dropping older history tmux-style; piped commands get TCP-like semantics instead, no output is ever dropped, and the command blocks in write once the buffer fills until its consumer returns.
+`graft wait` only watches. Nothing that ends it, such as Ctrl-C, reaches the command or its attached client, and any number of waits can watch one command. It keeps waiting while the connection is down or a graft daemon restarts. To start waiting while the connection is down, name it with `--to`, since graft cannot ask it for the id then. A name also needs `--to` while any other connection is down, since that one could have it too. With `--timeout 10m` it gives up after that long and exits with 124. If it fails itself, for example because there is no such command, it exits with 125. A command can exit with those too, so the last line on stderr always says which it was: `exited with status 124`, or `is still running`, or `has no known exit status` if the connection was down at the timeout. Stdout gets only the last lines of the command's stdout (20, or `--lines`).
+
+To wait with a limit, use `graft wait --timeout`, and never `timeout 60 graft attach`: attach forwards the SIGTERM, which ends the command.
+
+A command started with `-d`, or one that ran for a while without its client, stays after it ends. `graft ps`, `graft wait` and `graft attach` show its status and output as often as you like, also after the remote daemon restarted. It goes away with `graft rm`, 7 days after it ended, or once 100 newer ones have ended on that remote. Running commands are never removed. One that was cut off by a restart of its host or container is listed as `exited(unknown)`, and `graft wait` exits with 125 for it.
+
+If the network drops mid-command (laptop sleep, SSH blip), attached commands resume automatically once the connection reconnects, and disconnected commands are held for up to an hour awaiting re-attach. Commands started kept (`-d`, interactive runs and shells) also survive the remote daemon restarting, crashing or being upgraded: each runs under a small holder process, and the next daemon picks them up under the same id. Kept commands replay the most recent 1MiB per stream, dropping older history tmux-style, and graft says on stderr how much is missing. Redirect the output of a long job to a file on the remote if you need all of it. Piped commands that are not kept get TCP-like semantics instead: no output is ever dropped, and the command blocks in write once the buffer fills until its consumer returns.
 
 Signals sent to graft during a run or attach (Ctrl-C, SIGTERM, SIGQUIT, SIGUSR1/2) are forwarded to the remote command, like a local foreground process. Closing the terminal (SIGHUP) detaches instead of forwarding, so kept commands survive it. Ctrl-] in an interactive run or attach leaves the same way, and `graft detach <id>` from another terminal detaches a command and keeps it alive.
 
@@ -96,6 +105,7 @@ The plugin auto-triggers when you're working in a graft-managed directory, so yo
 | `connect`    | Connect to a remote machine (SSH or Docker)                          |
 | `disconnect` | Disconnect from a remote connection                                  |
 | `run`        | Run a command on the remote                                          |
+| `wait`       | Wait for a detached command and exit with its status                 |
 | `shell`      | Open a remote shell                                                  |
 | `sync`       | Sync files to the remote                                             |
 | `forward`    | Forward local commands, ports, or the SSH agent to the remote ([details](#ssh-agent-forwarding)) |

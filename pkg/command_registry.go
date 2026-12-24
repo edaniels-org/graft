@@ -51,6 +51,13 @@ const (
 	// forever, leaving the command permanently "running" and wedging daemon
 	// shutdown.
 	defaultDrainGrace = 2 * time.Second
+
+	// defaultMaxExited is how many commands that exited stay listed. Each has up to
+	// defaultOutputRingCapacity bytes of output per stream, in memory and on disk.
+	defaultMaxExited = 100
+
+	// maxExitedAge is how long a command stays listed after it exited.
+	maxExitedAge = 7 * 24 * time.Hour
 )
 
 // commandPersistence is the resolved lifetime behavior of a managed command
@@ -109,6 +116,8 @@ type ManagedCommandSpec struct {
 	CWD         string
 	Pty         bool
 	Persistence commandPersistence
+	Name        string // identifies the command like its id does, empty for none
+	Retained    bool   // see ManagedCommand.retained
 
 	// StdoutCapacity/StderrCapacity override the ring buffer sizes (defaulted
 	// when zero); primarily for tests.
@@ -146,6 +155,7 @@ type managedProcess interface {
 // reading), and clients attach to and detach from it over time.
 type ManagedCommand struct {
 	id          string
+	name        string
 	display     string
 	cwd         string
 	pty         bool
@@ -164,10 +174,13 @@ type ManagedCommand struct {
 	mu          sync.Mutex
 	current     *commandAttachment
 	pendingKill *time.Timer // delayed kill-policy kill; canceled by a re-attach
-	exited      bool
-	exitedAt    time.Time
-	exitStatus  int
-	exitErr     error
+	// retained is whether the command stays listed after it exits and its client got the exit status. It is
+	// set for a kept command that ran without its client, which someone may still ask about.
+	retained   bool
+	exited     bool
+	exitedAt   time.Time
+	exitStatus int
+	exitErr    error
 }
 
 // ID returns the command's registry identifier.
@@ -202,11 +215,45 @@ func (mc *ManagedCommand) CloseStdinFromClient() error {
 	return errors.Wrap(mc.cmd.Stdin().Close())
 }
 
+// retain makes a kept command stay listed after its exit was delivered. It does nothing for a kill-policy
+// command, which ends with its client.
+func (mc *ManagedCommand) retain() {
+	mc.mu.Lock()
+
+	if mc.retained || mc.persistence != persistenceKeep {
+		mc.mu.Unlock()
+
+		return
+	}
+
+	mc.retained = true
+	exited := mc.exited
+	mc.mu.Unlock()
+
+	// A command that is still running is saved when it exits.
+	if exited {
+		mc.reg.mu.Lock()
+		defer mc.reg.mu.Unlock()
+
+		mc.reg.saveFinishedLocked(mc)
+	}
+}
+
+// isRetained reports whether the command stays listed after its exit was delivered.
+func (mc *ManagedCommand) isRetained() bool {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+
+	return mc.retained
+}
+
 // DetachAndKeep disconnects the current attachment (if any) and flips the
 // command to keep persistence: an explicit detach means "let it run". Any
 // pending disconnect-kill is called off. Reports whether a client was
 // actually attached.
 func (mc *ManagedCommand) DetachAndKeep() bool {
+	defer mc.retain()
+
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 
@@ -249,8 +296,15 @@ func (mc *ManagedCommand) outRing() *outputRing { return mc.stdoutRing }
 // errRing returns the ring holding drained stderr.
 func (mc *ManagedCommand) errRing() *outputRing { return mc.stderrRing }
 
-// Signal signals the command's process group.
-func (mc *ManagedCommand) Signal(sig string) error { return errors.Wrap(mc.cmd.Signal(sig)) }
+// Signal signals the command's process group. It returns an error once the command has exited, because
+// another process group can have its id by then.
+func (mc *ManagedCommand) Signal(sig string) error {
+	if _, exited, _ := mc.ExitStatus(); exited { //nolint:errcheck // liveness peek only
+		return errors.New("command has exited")
+	}
+
+	return errors.Wrap(mc.cmd.Signal(sig))
+}
 
 // NotifyWindowChange delegates to the underlying command's pty.
 func (mc *ManagedCommand) NotifyWindowChange(h, w int) error {
@@ -297,15 +351,25 @@ func (mc *ManagedCommand) attach() *commandAttachment {
 // client that exited) before their process group is terminated.
 func (mc *ManagedCommand) ClientGone(handle *commandAttachment) {
 	mc.mu.Lock()
-	defer mc.mu.Unlock()
 
 	if mc.current != handle {
+		mc.mu.Unlock()
+
 		return
 	}
 
 	mc.current = nil
 
-	if mc.exited || mc.persistence != persistenceKill {
+	if mc.persistence != persistenceKill {
+		mc.mu.Unlock()
+		mc.retain()
+
+		return
+	}
+
+	defer mc.mu.Unlock()
+
+	if mc.exited {
 		return
 	}
 
@@ -392,6 +456,7 @@ func (mc *ManagedCommand) info() *graftv1.CommandInfo {
 		StartedAtUnix: mc.startedAt.Unix(),
 		Attached:      mc.current != nil,
 		Persistence:   mc.persistence.proto(),
+		Name:          mc.name,
 	}
 }
 
@@ -403,9 +468,11 @@ func (mc *ManagedCommand) info() *graftv1.CommandInfo {
 type CommandRegistry struct {
 	statePath       string
 	holderDir       string // where command holders keep their files, empty to disable holders
+	finishedDir     string // where commands that exited are saved, empty to keep them in memory only
 	killGrace       time.Duration
 	detachKillDelay time.Duration
 	drainGrace      time.Duration
+	maxExited       int // how many commands that exited stay listed
 
 	mu       sync.Mutex
 	commands map[string]*ManagedCommand
@@ -420,6 +487,7 @@ func NewCommandRegistry(statePath string) *CommandRegistry {
 		killGrace:       defaultKillGrace,
 		detachKillDelay: defaultDetachKillDelay,
 		drainGrace:      defaultDrainGrace,
+		maxExited:       defaultMaxExited,
 		commands:        map[string]*ManagedCommand{},
 	}
 }
@@ -496,6 +564,8 @@ func (reg *CommandRegistry) newManagedCommand(
 	}
 
 	return &ManagedCommand{
+		name:        spec.Name,
+		retained:    spec.Retained,
 		display:     spec.Display,
 		cwd:         spec.CWD,
 		pty:         spec.Pty,
@@ -537,6 +607,7 @@ func (reg *CommandRegistry) StartHeld(launch holderLaunch, spec ManagedCommandSp
 	startedAt := time.Now()
 	launch.Display = spec.Display
 	launch.CWD = spec.CWD
+	launch.Name = spec.Name
 	launch.StartedAtUnix = startedAt.Unix()
 
 	hp, err := spawnCommandHolder(reg.holderDir, id, launch)
@@ -616,7 +687,9 @@ func (reg *CommandRegistry) adoptHolder(id string) {
 
 	hp, err := dialCommandHolder(files.socket)
 	if err != nil {
-		if processExists(state.HolderPID) {
+		// Nothing listens on the socket of a holder that is gone, whose process ID another process can have since a
+		// restart of the host or container.
+		if processExists(state.HolderPID) && !errors.Is(err, syscall.ECONNREFUSED) {
 			slog.Warn("command holder is not answering; leaving it",
 				"id", id, "holder_pid", state.HolderPID, "error", err)
 
@@ -626,6 +699,7 @@ func (reg *CommandRegistry) adoptHolder(id string) {
 		// The command may outlive its holder in a process group no one owns now.
 		terminateStaleGroup(state.PID, state.StartedAtUnix, reg.killGrace, id, state.Display)
 		slog.Info("removing files of a command holder that is gone", "id", id, "command", state.Display)
+		reg.addUnseenExit(id, state)
 		removeHolderFiles(files)
 
 		return
@@ -636,6 +710,8 @@ func (reg *CommandRegistry) adoptHolder(id string) {
 		CWD:         state.CWD,
 		Pty:         state.Pty,
 		Persistence: persistenceKeep,
+		Name:        state.Name,
+		Retained:    true,
 	}); err != nil {
 		slog.Warn("error adopting command holder", "id", id, "error", err)
 
@@ -669,8 +745,9 @@ func drainIntoRing(reader io.Reader, ring *outputRing, wg *sync.WaitGroup) {
 }
 
 // waitAndReap waits for the command to exit, finishes draining, records the
-// exit, and updates the state file. The command stays listed (as exited)
-// until removed by exit-status delivery or the reaper.
+// exit, and updates the state file. A retained command stays listed (as exited)
+// until it is removed or the reaper takes it, any other one until its exit status
+// was delivered.
 func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 	status, waitErr := mc.cmd.Wait()
 
@@ -698,7 +775,6 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 		<-drained
 	}
 
-	mc.cmd.Release()
 	mc.stdoutRing.Close()
 	mc.stderrRing.Close()
 
@@ -716,9 +792,8 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 	// A kill-policy command that exits with nobody attached has no one left
 	// to deliver its status to by design; forget it immediately.
 	forget := mc.persistence == persistenceKill && mc.current == nil
+	retained := mc.retained
 	mc.mu.Unlock()
-
-	close(mc.done)
 
 	reg.mu.Lock()
 
@@ -726,18 +801,46 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 		delete(reg.commands, mc.id)
 	}
 
+	if retained {
+		reg.saveFinishedLocked(mc)
+	}
+
+	reg.reapExitedLocked(time.Now())
 	reg.writeStateLocked()
 	reg.mu.Unlock()
+
+	// A command holder exits on this, so the command must be saved by now.
+	mc.cmd.Release()
+	close(mc.done)
 }
 
-// Get returns the managed command with the given id.
-func (reg *CommandRegistry) Get(id string) (*ManagedCommand, bool) {
+// Get returns the managed command with the given id, or else the one with the given name. Of several
+// commands with that name it returns the running one, or else the one that started last.
+func (reg *CommandRegistry) Get(idOrName string) (*ManagedCommand, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
-	mc, ok := reg.commands[id]
+	if mc, ok := reg.commands[idOrName]; ok || idOrName == "" {
+		return mc, ok
+	}
 
-	return mc, ok
+	var found *ManagedCommand
+
+	for _, mc := range reg.commands {
+		if mc.name != idOrName {
+			continue
+		}
+
+		if _, exited, _ := mc.ExitStatus(); !exited { //nolint:errcheck // liveness peek only
+			return mc, true
+		}
+
+		if found == nil || mc.startedAt.After(found.startedAt) {
+			found = mc
+		}
+	}
+
+	return found, found != nil
 }
 
 // List renders all managed commands, oldest first.
@@ -783,75 +886,56 @@ func (reg *CommandRegistry) RunningPIDs() []int {
 	return pids
 }
 
-// Remove forgets a command (typically after its exit status was delivered).
+// Remove forgets a command that has exited, and its saved output.
 func (reg *CommandRegistry) Remove(id string) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
-	delete(reg.commands, id)
+	reg.removeLocked(id)
 	reg.writeStateLocked()
 }
 
-// ReapExited forgets exited, unattached commands, oldest exit first, only
-// while the output retained across all commands exceeds budget bytes. Under
-// budget, exited output is kept indefinitely so a late attach can still
-// replay it.
-func (reg *CommandRegistry) ReapExited(budget int64) {
+// removeLocked forgets a command. Assumes reg.mu held.
+func (reg *CommandRegistry) removeLocked(id string) {
+	delete(reg.commands, id)
+	reg.deleteFinishedLocked(id)
+}
+
+// ReapExited forgets commands that exited too long ago or are too many, oldest exit first. It never forgets
+// one that is running or that a client is attached to.
+func (reg *CommandRegistry) ReapExited() {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
-	type reapCandidate struct {
+	reg.reapExitedLocked(time.Now())
+}
+
+// reapExitedLocked is ReapExited at the time now. Assumes reg.mu held.
+func (reg *CommandRegistry) reapExitedLocked(now time.Time) {
+	type exitedCommand struct {
 		id       string
 		exitedAt time.Time
-		retained int64
 	}
 
-	var (
-		total      int64
-		candidates []reapCandidate
-	)
+	var exited []exitedCommand
 
 	for id, mc := range reg.commands {
-		retained := mc.stdoutRing.RetainedBytes() + mc.stderrRing.RetainedBytes()
-		total += retained
-
 		mc.mu.Lock()
-		reapable := mc.exited && mc.current == nil
-		exitedAt := mc.exitedAt
+
+		// A command whose holder was lost may still be running.
+		if mc.exited && mc.current == nil && !errors.Is(mc.exitErr, errCommandHolderLost) {
+			exited = append(exited, exitedCommand{id: id, exitedAt: mc.exitedAt})
+		}
+
 		mc.mu.Unlock()
-
-		if reapable {
-			candidates = append(candidates, reapCandidate{id: id, exitedAt: exitedAt, retained: retained})
-		}
 	}
 
-	if total <= budget {
-		return
-	}
+	slices.SortFunc(exited, func(a, b exitedCommand) int { return b.exitedAt.Compare(a.exitedAt) })
 
-	slices.SortFunc(candidates, func(a, b reapCandidate) int {
-		if c := a.exitedAt.Compare(b.exitedAt); c != 0 {
-			return c
+	for i, mc := range exited {
+		if i >= reg.maxExited || now.Sub(mc.exitedAt) > maxExitedAge {
+			reg.removeLocked(mc.id)
 		}
-
-		return strings.Compare(a.id, b.id)
-	})
-
-	var removed bool
-
-	for _, candidate := range candidates {
-		if total <= budget {
-			break
-		}
-
-		delete(reg.commands, candidate.id)
-
-		total -= candidate.retained
-		removed = true
-	}
-
-	if removed {
-		reg.writeStateLocked()
 	}
 }
 

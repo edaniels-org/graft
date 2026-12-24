@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -69,6 +70,7 @@ func (srv *Server) runCommandFromStart(
 	if remoteCmd, ok := runningCmd.(*RemoteRunningCommand); ok {
 		started.CommandId = remoteCmd.CommandID()
 		started.ConnectionName = remoteCmd.ConnectionName()
+		started.Name = remoteCmd.name
 	}
 
 	if sendErr := server.Send(&graftv1.RunCommandResponse{
@@ -96,9 +98,13 @@ func (srv *Server) runManagedLocalCommand(
 	startReqStart *graftv1.StartCommand,
 ) error {
 	spec := ManagedCommandSpec{
-		Display: commandDisplay(startReqStart),
-		CWD:     startReqStart.GetCwd(),
-		Pty:     startReqStart.GetAllocatePty(),
+		Name: startReqStart.GetName(),
+		// Only a client that is going to leave asks for this explicitly. A quick command can exit before
+		// that client is gone, and must stay even so.
+		Retained: startReqStart.GetPersistence() == graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP,
+		Display:  commandDisplay(startReqStart),
+		CWD:      startReqStart.GetCwd(),
+		Pty:      startReqStart.GetAllocatePty(),
 		Persistence: resolvePersistence(
 			startReqStart.GetPersistence(),
 			startReqStart.GetAllocatePty(),
@@ -106,20 +112,7 @@ func (srv *Server) runManagedLocalCommand(
 		),
 	}
 
-	var (
-		managed *ManagedCommand
-		err     error
-	)
-
-	// Kept commands run under a command holder so they survive this daemon.
-	// Kill-policy commands die with their client anyway and skip the extra
-	// process.
-	if spec.Persistence == persistenceKeep && srv.cmdRegistry.holderDir != "" {
-		managed, err = srv.startHeldCommand(startReqStart, spec)
-	} else {
-		managed, err = srv.startOwnedCommand(server.Context(), startReqStart, spec)
-	}
-
+	managed, err := srv.startManagedCommand(server.Context(), startReqStart, spec)
 	if err != nil {
 		return err
 	}
@@ -132,6 +125,7 @@ func (srv *Server) runManagedLocalCommand(
 				CommandId:       managed.ID(),
 				Persistence:     managed.currentPersistence().proto(),
 				AcceptsStdinEof: true,
+				Name:            startReqStart.GetName(),
 			},
 		},
 	}); sendErr != nil {
@@ -141,6 +135,52 @@ func (srv *Server) runManagedLocalCommand(
 	}
 
 	return srv.serveManagedCommand(server, managed, handle, 0, 0)
+}
+
+// commandNamePattern is what a command name may look like.
+var commandNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// checkCommandName returns InvalidArgument for a malformed command name and AlreadyExists for one that a
+// running command has.
+func (srv *Server) checkCommandName(name string) error {
+	if !commandNamePattern.MatchString(name) {
+		return errors.Wrap(status.Errorf(codes.InvalidArgument,
+			"invalid command name %q: use up to 64 letters, digits, '.', '_' and '-', and start with a letter or digit", name))
+	}
+
+	if managed, ok := srv.cmdRegistry.Get(name); ok {
+		if _, exited, _ := managed.ExitStatus(); !exited { //nolint:errcheck // liveness peek only
+			return errors.Wrap(status.Errorf(codes.AlreadyExists, "command %s is running with the name %q", managed.ID(), name))
+		}
+	}
+
+	return nil
+}
+
+// startManagedCommand starts the requested command and registers it, unless checkCommandName refuses its name.
+func (srv *Server) startManagedCommand(
+	ctx context.Context,
+	startReqStart *graftv1.StartCommand,
+	spec ManagedCommandSpec,
+) (*ManagedCommand, error) {
+	if spec.Name != "" {
+		// Another command cannot get the name until this one is registered with it.
+		srv.namedStartMu.Lock()
+		defer srv.namedStartMu.Unlock()
+
+		if err := srv.checkCommandName(spec.Name); err != nil {
+			return nil, err
+		}
+	}
+
+	// Kept commands run under a command holder so they survive this daemon.
+	// Kill-policy commands die with their client anyway and skip the extra
+	// process.
+	if spec.Persistence == persistenceKeep && srv.cmdRegistry.holderDir != "" {
+		return srv.startHeldCommand(startReqStart, spec)
+	}
+
+	return srv.startOwnedCommand(ctx, startReqStart, spec)
 }
 
 // startOwnedCommand spawns the requested command as a child of this daemon
@@ -225,6 +265,8 @@ func (srv *Server) attachManagedCommand(
 		return errors.Wrap(status.Error(codes.NotFound, "no such command: "+attachReq.GetCommandId()))
 	}
 
+	managed.retain()
+
 	handle := managed.attach()
 
 	// The requested offsets confirm everything below them was consumed;
@@ -280,6 +322,7 @@ func (srv *Server) forwardAttachCommand(
 
 	// The client's stream ends at this daemon, whatever the remote daemon accepts.
 	attached.AcceptsStdinEof = true
+	attached.ConnectionName = conn.Name()
 
 	if sendErr := server.Send(&graftv1.RunCommandResponse{
 		Data: &graftv1.RunCommandResponse_Attached{Attached: attached},
@@ -362,10 +405,16 @@ func (srv *Server) serveManagedCommand(
 	<-managed.Done()
 
 	exitStatus, _, exitErr := managed.ExitStatus()
-	if exitErr != nil {
-		srv.cmdRegistry.Remove(managed.ID())
-
+	if errors.Is(exitErr, errCommandHolderLost) && srv.cmdRegistry.holderRuns(managed.ID()) {
+		// This daemon is stopping, and the client attaches to the next one.
 		return errors.Wrap(exitErr)
+	}
+
+	if exitErr != nil {
+		srv.removeDelivered(managed)
+
+		// The local daemon attaches again after any other code.
+		return errors.Wrap(status.Errorf(codes.NotFound, "the exit status of %s is not known: %s", managed.ID(), exitErr))
 	}
 
 	if sendErr := sendResp(&graftv1.RunCommandResponse{
@@ -375,9 +424,16 @@ func (srv *Server) serveManagedCommand(
 		return errors.Wrap(sendErr)
 	}
 
-	srv.cmdRegistry.Remove(managed.ID())
+	srv.removeDelivered(managed)
 
 	return nil
+}
+
+// removeDelivered forgets a command whose client got its exit, unless it is retained.
+func (srv *Server) removeDelivered(managed *ManagedCommand) {
+	if !managed.isRetained() {
+		srv.cmdRegistry.Remove(managed.ID())
+	}
 }
 
 // forwardManagedCommandInput forwards a client's stdin and out-of-band

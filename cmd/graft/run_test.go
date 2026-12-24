@@ -12,6 +12,7 @@ func TestParseRunArgs(t *testing.T) {
 		args          []string
 		wantTo        string
 		wantMatch     string
+		wantName      string
 		wantCmdArgs   []string
 		wantHelp      bool
 		wantErrSubstr string
@@ -89,6 +90,23 @@ func TestParseRunArgs(t *testing.T) {
 			wantCmdArgs: []string{"hostname"},
 		},
 		{
+			name:        "name flag",
+			args:        []string{"-d", "--name", "build", "make"},
+			wantName:    "build",
+			wantCmdArgs: []string{"make"},
+		},
+		{
+			name:        "name flag with equals",
+			args:        []string{"--name=build", "make", "--name=x"},
+			wantName:    "build",
+			wantCmdArgs: []string{"make", "--name=x"},
+		},
+		{
+			name:          "missing name value",
+			args:          []string{"--name"},
+			wantErrSubstr: "requires a value",
+		},
+		{
 			name:          "missing match value",
 			args:          []string{"-m"},
 			wantErrSubstr: "requires a value",
@@ -120,6 +138,7 @@ func TestParseRunArgs(t *testing.T) {
 
 			test.That(t, ra.to, test.ShouldEqual, tt.wantTo)
 			test.That(t, ra.match, test.ShouldEqual, tt.wantMatch)
+			test.That(t, ra.name, test.ShouldEqual, tt.wantName)
 			test.That(t, ra.command, test.ShouldResemble, tt.wantCmdArgs)
 		})
 	}

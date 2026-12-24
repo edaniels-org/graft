@@ -560,6 +560,7 @@ func (mgr *SessionManager) RunCommand(runCtx context.Context, start *graftv1.Sta
 		start.GetRedirectStdout(),
 		start.GetRedirectStderr(),
 		start.GetPersistence(),
+		start.GetName(),
 	)
 	if err != nil {
 		return nil, errors.Wrap(err)

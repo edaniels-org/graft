@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"bytes"
 	"io"
 	"sync"
 
@@ -220,12 +221,30 @@ func (r *outputRing) EndOffset() uint64 {
 	return r.start + uint64(len(r.buf))
 }
 
-// RetainedBytes returns how many bytes the ring currently holds.
-func (r *outputRing) RetainedBytes() int64 {
+// retained returns a copy of the bytes the ring holds and the absolute offset of the first one.
+func (r *outputRing) retained() ([]byte, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return int64(len(r.buf))
+	return bytes.Clone(r.buf), r.start
+}
+
+// lastLines returns the last count lines of data. A last line without a newline counts as one.
+func lastLines(data []byte, count int) []byte {
+	if count <= 0 {
+		return nil
+	}
+
+	end := len(bytes.TrimSuffix(data, []byte("\n")))
+
+	for range count {
+		end = bytes.LastIndexByte(data[:end], '\n')
+		if end < 0 {
+			return data
+		}
+	}
+
+	return data[end+1:]
 }
 
 // ReadAt returns a copy of the data available at the given absolute offset. If

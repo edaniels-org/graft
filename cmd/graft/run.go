@@ -14,7 +14,7 @@ var (
 )
 
 var runCmd = &cobra.Command{
-	Use:                "run [-t <connection>] [-m <pattern>] [-d] <command> [args...]",
+	Use:                "run [-t <connection>] [-m <pattern>] [-d [--name <name>]] <command> [args...]",
 	Short:              "Run a command on a remote connection",
 	DisableFlagParsing: true,
 	ValidArgsFunction:  completeRunArgs,
@@ -35,7 +35,7 @@ var runCmd = &cobra.Command{
 				return cliExit(cmd, args, errors.New("--detach cannot be combined with --match"), 1)
 			}
 
-			if detachErr := client.RunCommandDetached(ctx, ra.command[0], ra.command[1:], ra.to, ra.pty); detachErr != nil {
+			if detachErr := client.RunCommandDetached(ctx, ra.command[0], ra.command[1:], ra.to, ra.pty, ra.name); detachErr != nil {
 				return cliExit(cmd, args, detachErr, 1)
 			}
 
@@ -44,6 +44,10 @@ var runCmd = &cobra.Command{
 
 		if ra.pty {
 			return cliExit(cmd, args, errors.New("--pty requires --detach"), 1)
+		}
+
+		if ra.name != "" {
+			return cliExit(cmd, args, errors.New("--name requires --detach"), 1)
 		}
 
 		var exitCode int
@@ -82,11 +86,18 @@ type runArgs struct {
 	match   string
 	detach  bool
 	pty     bool
+	name    string
 	command []string
 }
 
 func parseRunArgs(args []string) (runArgs, bool, error) {
 	var ra runArgs
+
+	valueFlags := map[string]*string{
+		"--to": &ra.to, "-t": &ra.to,
+		"--match": &ra.match, "-m": &ra.match,
+		"--name": &ra.name,
+	}
 
 	i := 0
 	for i < len(args) {
@@ -107,37 +118,19 @@ func parseRunArgs(args []string) (runArgs, bool, error) {
 			return runArgs{}, true, nil
 		}
 
-		if arg == "--to" || arg == "-t" {
+		if value, ok := valueFlags[arg]; ok {
 			if i+1 >= len(args) {
 				return runArgs{}, false, errors.Errorf("flag %q %w", arg, errFlagRequiresVal)
 			}
 
-			ra.to = args[i+1]
+			*value = args[i+1]
 			i += 2
 
 			continue
 		}
 
-		if strings.HasPrefix(arg, "--to=") {
-			ra.to = arg[len("--to="):]
-			i++
-
-			continue
-		}
-
-		if arg == "--match" || arg == "-m" {
-			if i+1 >= len(args) {
-				return runArgs{}, false, errors.Errorf("flag %q %w", arg, errFlagRequiresVal)
-			}
-
-			ra.match = args[i+1]
-			i += 2
-
-			continue
-		}
-
-		if strings.HasPrefix(arg, "--match=") {
-			ra.match = arg[len("--match="):]
+		if name, after, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(name, "--") && valueFlags[name] != nil {
+			*valueFlags[name] = after
 			i++
 
 			continue
