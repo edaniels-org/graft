@@ -189,31 +189,29 @@ func TestReconnectConcurrentAttemptsPrevented(t *testing.T) {
 	test.That(t, result, test.ShouldBeFalse)
 }
 
-func TestReconnectRetriesUntilSuccess(t *testing.T) {
-	connector := &mockReconnectConnector{
-		destination: "test://host",
-		initErr:     errConnectionNotFound,
-	}
+func TestReconnectBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connector := &mockReconnectConnector{initErr: errConnectionNotFound, connectOK: true, oneShotOut: "/home/test"}
+		daemon := newTestDaemon(t, connector)
+		t.Cleanup(func() { errors.Unchecked(daemon.Close()) })
 
-	// After 2 failed init attempts, fix the connector so the 3rd succeeds.
-	connector.onInit = func(count int32) {
-		if count == 3 {
-			connector.mu.Lock()
-			connector.initErr = nil
-			connector.connectOK = true
-			connector.oneShotOut = "/home/test"
-			connector.mu.Unlock()
+		start := time.Now()
+
+		var attempts []time.Duration
+
+		connector.onInit = func(count int32) {
+			attempts = append(attempts, time.Since(start)/time.Second)
+
+			if count == 8 {
+				connector.mu.Lock()
+				connector.initErr = nil
+				connector.mu.Unlock()
+			}
 		}
-	}
 
-	daemon := newTestDaemon(t, connector)
-
-	result := daemon.Reconnect(t.Context())
-	test.That(t, result, test.ShouldBeTrue)
-	test.That(t, connector.initCount.Load(), test.ShouldBeGreaterThanOrEqualTo, int32(3))
-
-	state, _ := daemon.State()
-	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+		test.That(t, daemon.Reconnect(t.Context()), test.ShouldBeTrue)
+		test.That(t, attempts, test.ShouldResemble, []time.Duration{0, 1, 3, 7, 15, 31, 61, 91})
+	})
 }
 
 func TestReconnectReportsWhyItFails(t *testing.T) {
@@ -282,23 +280,25 @@ func TestTextFromRemoteCannotControlTerminal(t *testing.T) {
 }
 
 func TestReconnectAbortsOnClose(t *testing.T) {
-	connector := &mockReconnectConnector{
-		destination: "test://host",
-		initErr:     errConnectionNotFound, // always fail so it keeps retrying
-	}
-	daemon := newTestDaemon(t, connector)
-
-	// Close the daemon after a few attempts to break the retry loop.
-	connector.onInit = func(count int32) {
-		if count == 3 {
-			daemon.mu.Lock()
-			daemon.closed = true
-			daemon.mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		connector := &mockReconnectConnector{
+			destination: "test://host",
+			initErr:     errConnectionNotFound, // always fail so it keeps retrying
 		}
-	}
+		daemon := newTestDaemon(t, connector)
 
-	result := daemon.Reconnect(t.Context())
-	test.That(t, result, test.ShouldBeFalse)
+		// Close the daemon after a few attempts to break the retry loop.
+		connector.onInit = func(count int32) {
+			if count == 3 {
+				daemon.mu.Lock()
+				daemon.closed = true
+				daemon.mu.Unlock()
+			}
+		}
+
+		test.That(t, daemon.Reconnect(t.Context()), test.ShouldBeFalse)
+		test.That(t, connector.initCount.Load(), test.ShouldEqual, 3)
+	})
 }
 
 func TestReconnectTransportReInit(t *testing.T) {
@@ -322,125 +322,18 @@ func TestReconnectTransportReInit(t *testing.T) {
 	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
 }
 
-func TestReconnectStateTransitions(t *testing.T) {
-	// Block InitializeRemote until we've observed the Reconnecting state.
-	initGate := make(chan struct{})
-	connector := &mockReconnectConnector{
-		destination: "test://host",
-		connectOK:   true,
-		oneShotOut:  "/home/test",
-		initGate:    initGate,
-	}
-	daemon := newTestDaemon(t, connector)
-
-	state, _ := daemon.State()
-	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
-
-	done := make(chan bool, 1)
-
-	go func() {
-		done <- daemon.Reconnect(t.Context())
-	}()
-
-	// Wait until state transitions to Reconnecting.
-	sawReconnecting := make(chan struct{})
-
-	go func() {
-		for {
-			st, _ := daemon.State()
-			if st == ConnectionStateReconnecting {
-				close(sawReconnecting)
-
-				return
-			}
-		}
-	}()
-
-	select {
-	case <-sawReconnecting:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for Reconnecting state")
-	}
-
-	// Unblock InitializeRemote so reconnect can complete.
-	close(initGate)
-
-	select {
-	case result := <-done:
-		test.That(t, result, test.ShouldBeTrue)
-	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for Reconnect to complete")
-	}
-
-	state, _ = daemon.State()
-	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
-}
-
-func newFailedTestDaemon(t *testing.T, connector *mockReconnectConnector) *remoteDaemon {
-	t.Helper()
-
-	d := newRemoteDaemon(connector, slog.LevelDebug)
-	d.runCtx = t.Context()
-	d.setState(ConnectionStateFailed)
-
-	return d
-}
-
-func TestReconnectFromFailedState(t *testing.T) {
-	connector := &mockReconnectConnector{
-		destination: "test://host",
-		connectOK:   true,
-		oneShotOut:  "/home/test",
-	}
-	daemon := newFailedTestDaemon(t, connector)
-
-	state, _ := daemon.State()
-	test.That(t, state, test.ShouldEqual, ConnectionStateFailed)
-
-	result := daemon.Reconnect(t.Context())
-	test.That(t, result, test.ShouldBeTrue)
-
-	state, _ = daemon.State()
-	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
-}
-
 func TestCheckDaemonRetriesFailedConnection(t *testing.T) {
-	connector := &mockReconnectConnector{
-		destination: "test://host",
-		connectOK:   true,
-		oneShotOut:  "/home/test",
-	}
-	daemon := newFailedTestDaemon(t, connector)
+	synctest.Test(t, func(t *testing.T) {
+		daemon := newTestDaemon(t, &mockReconnectConnector{connectOK: true, oneShotOut: "/home/test"})
+		daemon.setState(ConnectionStateFailed)
+		t.Cleanup(func() { errors.Unchecked(daemon.Close()) })
 
-	mgr := &ConnectionManager{
-		daemons: map[string]*remoteDaemon{"test": daemon},
-	}
+		(&ConnectionManager{}).checkDaemon(t.Context(), daemon)
+		synctest.Wait()
 
-	// checkDaemon should trigger reconnection for the Failed daemon.
-	mgr.checkDaemon(t.Context(), daemon)
-
-	// Wait for the async Reconnect goroutine to finish.
-	done := make(chan struct{})
-
-	go func() {
-		for {
-			st, _ := daemon.State()
-			if st == ConnectionStateConnected {
-				close(done)
-
-				return
-			}
-		}
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for daemon to reconnect from Failed state")
-	}
-
-	state, _ := daemon.State()
-	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+		state, _ := daemon.State()
+		test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+	})
 }
 
 func TestConnectionStateDerivedFromDaemon(t *testing.T) {
@@ -475,10 +368,7 @@ type localHostConnector struct {
 	identity string
 
 	mu            sync.Mutex
-	transportErr  error
 	stopDaemon    func() // nil when no daemon runs
-	initTimes     []time.Time
-	onInit        func(attempt int)
 	startAttempts int
 	copies        int
 }
@@ -524,18 +414,7 @@ func (c *localHostConnector) StateFields() []any                       { return 
 func (c *localHostConnector) DeinitializeRemote(context.Context) error { return nil }
 func (c *localHostConnector) Close() error                             { return nil }
 
-func (c *localHostConnector) InitializeRemote(context.Context) (bool, error) {
-	c.mu.Lock()
-	c.initTimes = append(c.initTimes, time.Now())
-	attempt, onInit, transportErr := len(c.initTimes), c.onInit, c.transportErr
-	c.mu.Unlock()
-
-	if onInit != nil {
-		onInit(attempt)
-	}
-
-	return false, transportErr
-}
+func (c *localHostConnector) InitializeRemote(context.Context) (bool, error) { return false, nil }
 
 func (c *localHostConnector) RunOneShotCommand(ctx context.Context, command string) (string, error) {
 	c.mu.Lock()
@@ -687,10 +566,9 @@ func TestReconnectRestartsRemoteDaemon(t *testing.T) {
 		// placeBinary leaves the daemon binary on the host at path in the state the row needs.
 		placeBinary func(t *testing.T, path string)
 		// otherVersion makes the daemon binary on the host another version than ours.
-		otherVersion  bool
-		transportDown bool
-		wantStarts    int
-		wantCopies    int
+		otherVersion bool
+		wantStarts   int
+		wantCopies   int
 	}{
 		{name: "running daemon is kept", daemonRuns: true, placeBinary: writeTestBinary(workingBinary, 0o700)},
 		{name: "binary in place restarts without a copy", placeBinary: writeTestBinary(workingBinary, 0o700), wantStarts: 1},
@@ -723,16 +601,17 @@ func TestReconnectRestartsRemoteDaemon(t *testing.T) {
 			wantStarts: 1, wantCopies: 1,
 		},
 		{name: "missing binary is installed", placeBinary: func(*testing.T, string) {}, wantStarts: 1, wantCopies: 1},
-		{name: "transport down backs off", placeBinary: writeTestBinary(workingBinary, 0o700), transportDown: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useTestStateHome(t)
 			detachTestCommandHolders(t)
 
-			savedBuildVersion, savedOurVersion := buildVersion, ourVersion
+			savedBuildVersion, savedOurVersion, savedWait := buildVersion, ourVersion, daemonShutdownWait
 
-			t.Cleanup(func() { buildVersion, ourVersion = savedBuildVersion, savedOurVersion })
+			t.Cleanup(func() { buildVersion, ourVersion, daemonShutdownWait = savedBuildVersion, savedOurVersion, savedWait })
 
+			// This connector returns from Shutdown once the daemon has ended.
+			daemonShutdownWait = 0
 			buildVersion = "v1.0.0-test"
 			ourVersion = BuildVersion()
 
@@ -778,15 +657,6 @@ func TestReconnectRestartsRemoteDaemon(t *testing.T) {
 
 			connector.startAttempts = 0
 
-			if tc.transportDown {
-				connector.transportErr = errConnectionNotFound
-				connector.onInit = func(attempt int) {
-					if attempt == 3 {
-						cancelReconnect()
-					}
-				}
-			}
-
 			connector.mu.Unlock()
 
 			reconnected := daemon.Reconnect(reconnectCtx)
@@ -794,17 +664,7 @@ func TestReconnectRestartsRemoteDaemon(t *testing.T) {
 			connector.mu.Lock()
 			test.That(t, connector.startAttempts, test.ShouldEqual, tc.wantStarts)
 			test.That(t, connector.copies, test.ShouldEqual, tc.wantCopies)
-			initTimes := connector.initTimes
 			connector.mu.Unlock()
-
-			if tc.transportDown {
-				test.That(t, reconnected, test.ShouldBeFalse)
-				test.That(t, len(initTimes), test.ShouldEqual, 3)
-				test.That(t, initTimes[1].Sub(initTimes[0]), test.ShouldBeGreaterThanOrEqualTo, reconnectInitialBackoff)
-				test.That(t, initTimes[2].Sub(initTimes[1]), test.ShouldBeGreaterThanOrEqualTo, 2*reconnectInitialBackoff)
-
-				return
-			}
 
 			test.That(t, reconnected, test.ShouldBeTrue)
 

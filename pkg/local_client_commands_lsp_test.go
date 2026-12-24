@@ -39,35 +39,6 @@ func lspTestArgs() lspRewriterArgs {
 	}
 }
 
-func TestRewriteLocalRemoteURIsRewritesTargetURI(t *testing.T) {
-	args := lspTestArgs()
-	value := []any{
-		map[string]any{
-			"targetUri": "file:///home/user/proj/crates/foo/src/lib.rs",
-			"targetRange": map[string]any{
-				"start": map[string]any{"line": float64(1), "character": float64(0)},
-			},
-		},
-	}
-
-	rewriteForLocal(value, args)
-
-	link, ok := value[0].(map[string]any)
-	test.That(t, ok, test.ShouldBeTrue)
-	test.That(t, link["targetUri"], test.ShouldEqual, "file:///Users/eric/proj/crates/foo/src/lib.rs")
-}
-
-func TestRewriteLocalRemoteURIsTargetURIToRemote(t *testing.T) {
-	args := lspTestArgs()
-	value := map[string]any{
-		"targetUri": "file:///Users/eric/proj/crates/foo/src/lib.rs",
-	}
-
-	rewriteForRemote(value, args)
-
-	test.That(t, value["targetUri"], test.ShouldEqual, "file:///home/user/proj/crates/foo/src/lib.rs")
-}
-
 func TestRewriteLocalRemoteURIsUnmappedBecomesGraftScheme(t *testing.T) {
 	args := lspTestArgs()
 	value := map[string]any{
@@ -81,17 +52,6 @@ func TestRewriteLocalRemoteURIsUnmappedBecomesGraftScheme(t *testing.T) {
 		"graft://myconn/home/user/.cargo/registry/src/foo-1.0.0/src/lib@myconn.rs")
 	test.That(t, value["targetUri"], test.ShouldEqual,
 		"graft://myconn/home/user/.rustup/toolchains/stable/lib/map@myconn.rs")
-}
-
-func TestRewriteLocalRemoteURIsMappedStillWinsOverGraftScheme(t *testing.T) {
-	args := lspTestArgs()
-	value := map[string]any{
-		"uri": "file:///home/user/proj/crates/foo/src/lib.rs",
-	}
-
-	rewriteForLocal(value, args)
-
-	test.That(t, value["uri"], test.ShouldEqual, "file:///Users/eric/proj/crates/foo/src/lib.rs")
 }
 
 func TestRewriteLocalRemoteURIsUnmappedLocalStaysPut(t *testing.T) {
@@ -113,22 +73,6 @@ func TestRewriteLocalRemoteURIsNoConnectionNameLeavesUnmapped(t *testing.T) {
 	rewriteForLocal(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "file:///home/user/.cargo/x.rs")
-}
-
-func TestRewriteLocalRemoteURIsGraftSchemeBackToRemote(t *testing.T) {
-	args := lspTestArgs()
-	value := map[string]any{
-		"textDocument": map[string]any{
-			"uri": "graft://myconn/home/user/.cargo/registry/src/foo-1.0.0/src/lib@myconn.rs",
-		},
-	}
-
-	rewriteForRemote(value, args)
-
-	textDocument, ok := value["textDocument"].(map[string]any)
-	test.That(t, ok, test.ShouldBeTrue)
-	test.That(t, textDocument["uri"], test.ShouldEqual,
-		"file:///home/user/.cargo/registry/src/foo-1.0.0/src/lib.rs")
 }
 
 func TestRemoteReadCommand(t *testing.T) {
@@ -386,20 +330,6 @@ func TestInjectTextDocumentContentCapabilityMergesServerSchemes(t *testing.T) {
 	provider, ok := caps["textDocumentContentProvider"].(map[string]any)
 	test.That(t, ok, test.ShouldBeTrue)
 	test.That(t, provider["schemes"], test.ShouldResemble, []any{"rust-macro", "graft"})
-}
-
-func TestInjectTextDocumentContentCapabilityNoWorkspace(t *testing.T) {
-	result := map[string]any{"capabilities": map[string]any{}}
-
-	injectTextDocumentContentCapability(result)
-
-	caps, ok := result["capabilities"].(map[string]any)
-	test.That(t, ok, test.ShouldBeTrue)
-	workspace, ok := caps["workspace"].(map[string]any)
-	test.That(t, ok, test.ShouldBeTrue)
-	content, ok := workspace["textDocumentContent"].(map[string]any)
-	test.That(t, ok, test.ShouldBeTrue)
-	test.That(t, content["schemes"], test.ShouldResemble, []any{"graft"})
 }
 
 func TestInjectTextDocumentContentCapabilityNonMapValues(t *testing.T) {

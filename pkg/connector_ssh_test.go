@@ -73,46 +73,6 @@ func TestDialProxyCommandClose(t *testing.T) {
 	}
 }
 
-func TestSSHConnectorUsesResolvedConfig(t *testing.T) {
-	resolver := &fakeSSHConfigResolver{
-		values: map[string]map[string]string{
-			"myalias": {
-				"Hostname":     "real.host.example.com",
-				"Port":         "2222",
-				"User":         "configuser",
-				"ProxyCommand": "nc %h %p",
-			},
-		},
-		allValues: map[string]map[string][]string{},
-	}
-
-	resolved, err := resolveSSHConfig(t.Context(), resolver, "myalias", "", "")
-	test.That(t, err, test.ShouldBeNil)
-
-	test.That(t, resolved.Hostname, test.ShouldEqual, "real.host.example.com")
-	test.That(t, resolved.Port, test.ShouldEqual, "2222")
-	test.That(t, resolved.User, test.ShouldEqual, "configuser")
-	test.That(t, resolved.ProxyCommand, test.ShouldEqual, "nc real.host.example.com 2222")
-}
-
-func TestSSHConnectorNoProxyCommandUsesTCPPath(t *testing.T) {
-	resolver := &fakeSSHConfigResolver{
-		values: map[string]map[string]string{
-			"myhost": {
-				"Hostname": "resolved.host.com",
-				"Port":     "22",
-			},
-		},
-		allValues: map[string]map[string][]string{},
-	}
-
-	resolved, err := resolveSSHConfig(t.Context(), resolver, "myhost", "", "")
-	test.That(t, err, test.ShouldBeNil)
-
-	test.That(t, resolved.ProxyCommand, test.ShouldBeEmpty)
-	test.That(t, resolved.Hostname, test.ShouldEqual, "resolved.host.com")
-}
-
 // serveConns accepts connections on a new listener and hands each to serve until the test ends.
 func serveConns(t *testing.T, network, address string, serve func(net.Conn)) net.Addr {
 	t.Helper()

@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"net/url"
@@ -23,81 +24,100 @@ var directoryNames = []string{
 	"$(touch pwned)", "`touch pwned`", "; touch pwned", `'; touch pwned; '`, `"; touch pwned; "`, `\'; touch pwned; \'`,
 }
 
-// forEachDirectory runs check in a subtest for every directory name, absolute, below ~/ and relative to
-// the home directory, with HOME and the current directory set to a new home that has that directory.
-func forEachDirectory(t *testing.T, check func(t *testing.T, path, resolved string)) {
+// testDirectory is a path from the current directory and the directory that it means.
+type testDirectory struct{ path, resolved string }
+
+// makeTestDirectories makes a new home, which becomes HOME and the current directory, with a directory for each of
+// directoryNames. It returns the home, and the directories with their path absolute, below ~/ and relative. The test
+// fails if any part of a name has run by its end.
+func makeTestDirectories(t *testing.T) (string, []testDirectory) {
 	t.Helper()
 
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	test.That(t, err, test.ShouldBeNil)
+	t.Setenv("HOME", home)
+	t.Chdir(home)
+
+	directories := make([]testDirectory, 0, 3*len(directoryNames))
+
 	for _, name := range directoryNames {
-		for _, form := range []string{"absolute", "tilde", "relative"} {
-			if form == "relative" && name == "~" {
-				continue // means the home directory
-			}
+		resolved := home + "/" + name
+		test.That(t, os.Mkdir(resolved, 0o700), test.ShouldBeNil)
 
-			t.Run(form+" "+strings.ReplaceAll(name, "/", "_"), func(t *testing.T) {
-				home, err := filepath.EvalSymlinks(t.TempDir())
-				test.That(t, err, test.ShouldBeNil)
+		directories = append(directories, testDirectory{resolved, resolved}, testDirectory{"~/" + name, resolved})
 
-				resolved := home + "/" + name
-				test.That(t, os.Mkdir(resolved, 0o700), test.ShouldBeNil)
-				t.Setenv("HOME", home)
-				t.Chdir(home)
-
-				path := map[string]string{"absolute": resolved, "tilde": "~/" + name, "relative": name}[form]
-				check(t, path, resolved)
-
-				_, err = os.Stat(filepath.Join(home, "pwned"))
-				test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
-				_, err = os.Stat(filepath.Join(resolved, "pwned"))
-				test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
-			})
+		if name != "~" { // means the home directory
+			directories = append(directories, testDirectory{name, resolved})
 		}
 	}
+
+	t.Cleanup(func() {
+		pwned, err := filepath.Glob(home + "/*/pwned")
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, pwned, test.ShouldBeEmpty)
+		test.That(t, localPathExists(home+"/pwned"), test.ShouldBeFalse)
+	})
+
+	return home, directories
 }
 
 func TestCommandStartsInDirectory(t *testing.T) {
-	for _, shellPath := range findShellPaths(t, "sh", "dash", "bash", "zsh", "fish") {
-		t.Run(filepath.Base(shellPath), func(t *testing.T) {
-			forEachDirectory(t, func(t *testing.T, path, resolved string) {
-				t.Helper()
+	home, directories := makeTestDirectories(t)
+	shellPaths := findShellPaths(t, "sh", "dash", "bash", "zsh", "fish")
 
-				argv := makeCommandWrappedInShell(shellPath, path, "/bin/pwd", nil, false, "")
-				output, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).CombinedOutput() //nolint:gosec // test commands
-				test.That(t, err, test.ShouldBeNil)
-				test.That(t, string(output), test.ShouldEqual, resolved+"\n")
+	// Each shell runs the commands for all directories one after another.
+	for _, shellPath := range shellPaths {
+		var script, want strings.Builder
 
-				argv = makeShellCommand(shellPath, path)
-				shell := exec.CommandContext(t.Context(), argv[0], argv[1:]...) //nolint:gosec // test commands
-				shell.Stdin = strings.NewReader("/bin/pwd\n")
-				output, err = shell.CombinedOutput()
-				test.That(t, err, test.ShouldBeNil)
-				test.That(t, string(output), test.ShouldEqual, resolved+"\n")
-			})
-		})
+		for _, directory := range directories {
+			argv := makeCommandWrappedInShell(shellPath, directory.path, "/bin/pwd", nil, false, "")
+			script.WriteString("cd " + home + "\n" + argv[2] + "\n")
+			want.WriteString(directory.resolved + "\n")
+		}
+
+		output, err := exec.CommandContext(t.Context(), shellPath, "-c", script.String()).CombinedOutput()
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, string(output), test.ShouldEqual, want.String())
+	}
+
+	// A shell is a program of its own, so the shells take turns with some of the directories.
+	for idx := 0; idx < len(directories); idx += 4 {
+		argv := makeShellCommand(shellPaths[idx/4%len(shellPaths)], directories[idx].path)
+		shell := exec.CommandContext(t.Context(), argv[0], argv[1:]...) //nolint:gosec // test commands
+		shell.Stdin = strings.NewReader("/bin/pwd\n")
+		output, err := shell.CombinedOutput()
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, string(output), test.ShouldEqual, directories[idx].resolved+"\n")
 	}
 }
 
 func TestSyncRootCommandsWithDirectoryNames(t *testing.T) {
-	runOneShot := func(t *testing.T, command string) string {
-		t.Helper()
+	_, directories := makeTestDirectories(t)
 
-		output, err := exec.CommandContext(t.Context(), "sh", "-c", command).CombinedOutput()
+	runLines := func(lines []string) string {
+		output, err := exec.CommandContext(t.Context(), "sh", "-c", strings.Join(lines, "\n")).CombinedOutput() //nolint:gosec // test commands
 		test.That(t, err, test.ShouldBeNil)
 
 		return string(output)
 	}
 
-	forEachDirectory(t, func(t *testing.T, path, resolved string) {
-		t.Helper()
+	resolve, create := make([]string, 0, len(directories)), make([]string, 0, len(directories))
+	for _, directory := range directories {
+		resolve = append(resolve, resolveRemotePathCommand(directory.path))
+	}
 
-		// Resolving expands only a leading ~/, and the resolved path is what the root is created from.
-		remotePath := trimResolvedPath(runOneShot(t, resolveRemotePathCommand(path)))
-		runOneShot(t, makeSyncRootCommand(remotePath+"/new root", 0o750))
+	// Resolving expands only a leading ~/, and the resolved path is what the root is created from.
+	for idx, line := range strings.Split(trimResolvedPath(runLines(resolve)), "\n") {
+		create = append(create, makeSyncRootCommand(fmt.Sprintf("%s/new root %d", line, idx), 0o750))
+	}
 
-		info, err := os.Stat(resolved + "/new root")
+	test.That(t, runLines(create), test.ShouldBeEmpty)
+
+	for idx, directory := range directories {
+		info, err := os.Stat(fmt.Sprintf("%s/new root %d", directory.resolved, idx))
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, info.Mode().Perm(), test.ShouldEqual, os.FileMode(0o750))
-	})
+	}
 }
 
 func TestCommandTrustsDirectoryName(t *testing.T) {

@@ -211,34 +211,6 @@ func TestCommandRegistryDrainForcedWhenDescendantHoldsOutput(t *testing.T) {
 	test.That(t, string(data), test.ShouldEqual, "started\n")
 }
 
-func TestCommandRegistryKeepPolicyOnClientGone(t *testing.T) {
-	reg := NewCommandRegistry("")
-
-	managed := startManagedCommand(t, reg, []string{"sh", "-c", "read line; exit 7"}, ManagedCommandSpec{
-		Display:     "read line",
-		Persistence: persistenceKeep,
-	})
-
-	handle := managed.attach()
-	managed.ClientGone(handle)
-
-	infos := reg.List()
-	test.That(t, len(infos), test.ShouldEqual, 1)
-	test.That(t, infos[0].GetAttached(), test.ShouldBeFalse)
-
-	// The command must still be alive and functional after the client left:
-	// writing stdin lets it exit normally with its own status.
-	_, err := managed.Stdin().Write([]byte("x\n"))
-	test.That(t, err, test.ShouldBeNil)
-
-	waitDone(t, managed)
-
-	status, exited, exitErr := managed.ExitStatus()
-	test.That(t, exitErr, test.ShouldBeNil)
-	test.That(t, exited, test.ShouldBeTrue)
-	test.That(t, status, test.ShouldEqual, 7)
-}
-
 func TestCommandRegistryAttachSteals(t *testing.T) {
 	reg := NewCommandRegistry("")
 

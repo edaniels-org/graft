@@ -23,6 +23,9 @@ func TestGenerateUnitFile(t *testing.T) {
 	test.That(t, unit, test.ShouldNotBeEmpty)
 
 	unitStr := string(unit)
+	for _, section := range []string{"[Unit]\n", "[Service]\n", "[Install]\n"} {
+		test.That(t, unitStr, test.ShouldContainSubstring, section)
+	}
 
 	// Check ExecStart
 	test.That(t, strings.Contains(unitStr, "ExecStart=/usr/local/bin/graft daemon --replace"), test.ShouldBeTrue)
@@ -46,22 +49,6 @@ func TestGenerateUnitFile(t *testing.T) {
 
 	// All paths should be absolute (no ~)
 	test.That(t, strings.Contains(unitStr, "~"), test.ShouldBeFalse)
-}
-
-func TestGenerateUnitFileValidINI(t *testing.T) {
-	mgr := &SystemdServiceManager{
-		homeDir: "/home/testuser",
-	}
-
-	unit, err := mgr.generateUnitFile("/usr/local/bin/graft", "/home/testuser/.local/state/graft/local/logs")
-	test.That(t, err, test.ShouldBeNil)
-
-	unitStr := string(unit)
-
-	// Basic INI structure checks
-	test.That(t, strings.Contains(unitStr, "[Unit]"), test.ShouldBeTrue)
-	test.That(t, strings.Contains(unitStr, "[Service]"), test.ShouldBeTrue)
-	test.That(t, strings.Contains(unitStr, "[Install]"), test.ShouldBeTrue)
 }
 
 func TestParseSystemctlShowRunning(t *testing.T) {

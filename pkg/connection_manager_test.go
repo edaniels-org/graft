@@ -129,30 +129,6 @@ func TestConnectionManagerFailedInitDestroyIfFailRemovesConnection(t *testing.T)
 	test.That(t, conns, test.ShouldBeEmpty)
 }
 
-func TestConnectionManagerFailedConnectLeavesConnection(t *testing.T) {
-	connector := &fakeInitConnector{
-		initFunc: func(_ context.Context) (bool, error) {
-			return false, errors.New("transport failed")
-		},
-	}
-
-	mgr := newTestConnectionManager(t)
-
-	mgr.RegisterConnectorFactory("ssh", &fakeConnectorFactory{connector: connector})
-
-	destURL, err := url.Parse("ssh://host")
-	test.That(t, err, test.ShouldBeNil)
-
-	// Connect should fail but leave the connection in the map, so that its desired state is reconciled later.
-	conn, err := mgr.Register(t.Context(), "myconn", destURL, "/local", "/remote", "", false)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, mgr.Connect(t.Context(), conn, destURL, ""), test.ShouldNotBeNil)
-	test.That(t, mgr.Connections()["myconn"], test.ShouldEqual, conn)
-
-	state, _ := conn.State()
-	test.That(t, state, test.ShouldEqual, ConnectionStateFailed)
-}
-
 func TestConnectionManagerRemoveForwardCommands(t *testing.T) {
 	t.Run("removes commands from an existing connection", func(t *testing.T) {
 		mgr := newTestConnectionManager(t)

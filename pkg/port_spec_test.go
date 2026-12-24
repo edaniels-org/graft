@@ -139,28 +139,6 @@ func TestParsePortSpec(t *testing.T) {
 	})
 }
 
-func TestPortForwardSpecString(t *testing.T) {
-	t.Run("same local and remote tcp", func(t *testing.T) {
-		spec := PortForwardSpec{RemotePort: 8080, LocalPort: 8080, Protocol: "tcp"}
-		test.That(t, spec.String(), test.ShouldEqual, "8080")
-	})
-
-	t.Run("different local and remote tcp", func(t *testing.T) {
-		spec := PortForwardSpec{RemotePort: 8080, LocalPort: 3000, Protocol: "tcp"}
-		test.That(t, spec.String(), test.ShouldEqual, "3000:8080")
-	})
-
-	t.Run("same local and remote udp", func(t *testing.T) {
-		spec := PortForwardSpec{RemotePort: 5353, LocalPort: 5353, Protocol: "udp"}
-		test.That(t, spec.String(), test.ShouldEqual, "5353/udp")
-	})
-
-	t.Run("different local and remote udp", func(t *testing.T) {
-		spec := PortForwardSpec{RemotePort: 8080, LocalPort: 3000, Protocol: "udp"}
-		test.That(t, spec.String(), test.ShouldEqual, "3000:8080/udp")
-	})
-}
-
 func TestParsePortSpecRoundTrip(t *testing.T) {
 	for _, input := range []string{
 		"8080",

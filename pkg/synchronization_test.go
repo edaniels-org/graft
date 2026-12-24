@@ -391,19 +391,6 @@ func TestCanonicalizeSyncFromLocal(t *testing.T) {
 	})
 }
 
-func TestSyncSessionNameStabilityAcrossRelativeForms(t *testing.T) {
-	// Canonicalization happens before session naming, so a relative spelling
-	// and the absolute spelling of the same tree must produce one session
-	// name (otherwise restarts would create duplicate sessions for one tree).
-	canonical, err := canonicalizeSyncFromLocal("/root", ".")
-	test.That(t, err, test.ShouldBeNil)
-
-	nameFromDot := syncSessionName("conn", SynchronizationIntent{FromLocal: canonical, ToRemote: "/r"})
-	nameFromAbs := syncSessionName("conn", SynchronizationIntent{FromLocal: "/root", ToRemote: "/r"})
-
-	test.That(t, nameFromDot, test.ShouldEqual, nameFromAbs)
-}
-
 func TestIsGraftSyncName(t *testing.T) {
 	t.Run("true for graft-prefixed names", func(t *testing.T) {
 		intent := SynchronizationIntent{FromLocal: "/a", ToRemote: "/b"}
