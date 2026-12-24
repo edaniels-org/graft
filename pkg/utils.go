@@ -115,10 +115,8 @@ func IsCanceledError(err error) bool {
 	return errors.Is(err, context.Canceled) || status.Convert(err).Code() == codes.Canceled
 }
 
-// SSHPath returns the expected ssh configuration path for the current user.
-//
-// TODO(erd): verify how universal this is or if there's some better binary to call
-// to figure this out, like ssh itself (or some library).
+// SSHPath returns the ssh configuration path for the current user. OpenSSH compiles in the .ssh name,
+// so there is no setting to look up.
 func SSHPath() (string, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -355,9 +353,8 @@ func SessionPath(sessionPID uint64) (string, error) {
 	return SessionPathFromRoot(sessionsRoot, strconv.FormatUint(sessionPID, 10)), nil
 }
 
-// SessionPathFromRoot returns the expected session path for the given session root and pid of the current user.
-//
-// TODO(erd): why is this needed as exported/factored?
+// SessionPathFromRoot returns the session path for the given session root and pid. The session manager
+// uses it with the root it was created with, which need not be the current user's.
 func SessionPathFromRoot(sessionsRoot, sessionPID string) string {
 	return filepath.Join(sessionsRoot, sessionPID)
 }
@@ -450,19 +447,34 @@ func (conn connIOPipe) SetWriteDeadline(_ time.Time) error {
 }
 
 // ResolveConnectionName constructs a connection name from a possible set name and os name. If neither
-// are set, a UUID is used.
-//
-// TODO(erd): Replace UUID with human-readable naming scheme (e.g. adjective-noun).
+// are set, a random name such as "brisk-otter-3f9a" is used.
 func ResolveConnectionName(name, os string) string {
 	if name == "" {
 		name = os
 	}
 
 	if name == "" {
-		name = uuid.NewString()
+		name = randomConnectionName()
 	}
 
 	return name
+}
+
+// randomConnectionName returns a name that is easy to type and valid as a container name. The hex suffix
+// keeps two of them from colliding.
+func randomConnectionName() string {
+	adjectives := []string{
+		"amber", "bold", "brisk", "calm", "clever", "eager", "gentle", "happy",
+		"keen", "lucky", "mellow", "nimble", "quiet", "sunny", "swift", "witty",
+	}
+	nouns := []string{
+		"badger", "falcon", "finch", "fox", "heron", "lynx", "maple", "marten",
+		"orchid", "otter", "panda", "raven", "robin", "spruce", "walnut", "willow",
+	}
+	random := uuid.New()
+
+	return fmt.Sprintf("%s-%s-%x",
+		adjectives[int(random[0])%len(adjectives)], nouns[int(random[1])%len(nouns)], random[2:4])
 }
 
 // flushingWriter wraps a writer and tracks how many visual terminal rows

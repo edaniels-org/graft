@@ -38,9 +38,7 @@ func VersionIsInSourceTree() bool {
 }
 
 // BuildVersion utilizes golang build-time debug info to return a version info object.
-//
-// TODO(erd): verify we can get this info even if we start stripping out some debug info
-// for security reasons.
+// Stripped binaries (-ldflags "-w -s") still carry this info.
 func BuildVersion() *graftv1.VersionInfo {
 	var info graftv1.VersionInfo
 	if !ourBuildInfoOk {

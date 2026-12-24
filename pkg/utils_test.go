@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -468,4 +469,13 @@ func TestListenUnixSocket(t *testing.T) {
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, listener, test.ShouldBeNil)
 	})
+}
+
+func TestResolveConnectionName(t *testing.T) {
+	test.That(t, ResolveConnectionName("mine", "linux"), test.ShouldEqual, "mine")
+	test.That(t, ResolveConnectionName("", "linux"), test.ShouldEqual, "linux")
+
+	random := ResolveConnectionName("", "")
+	test.That(t, regexp.MustCompile(`^[a-z]+-[a-z]+-[0-9a-f]{4}$`).MatchString(random), test.ShouldBeTrue)
+	test.That(t, ResolveConnectionName("", ""), test.ShouldNotEqual, random)
 }

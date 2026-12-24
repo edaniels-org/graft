@@ -46,15 +46,13 @@ func New(e string) ErrorLike {
 // it will not be wrapped and instead will be returned without modification. If
 // that value is already an error then it will be used directly and wrapped.
 // Otherwise, the value will be passed to fmt.Errorf("%v") and then wrapped. To
-// explicitly wrap an *Error with a new stacktrace use Errorf. The skip
-// parameter indicates how far up the stack to start the stacktrace. 0 is from
-// the current call, 1 from its caller, etc.
+// explicitly wrap an *Error with a new stacktrace use Errorf. The stacktrace
+// starts at the caller of Wrap.
 func Wrap(e any) ErrorLike {
 	if isNil(e) {
 		return nil
 	}
 
-	// TODO(erd): Verify that skip=1 produces correct caller info for wrapped errors.
 	return handleGRPCStatus(e, errors.Wrap(e, 1))
 }
 
@@ -93,7 +91,7 @@ func WrapSuffix(e error, suffix string) ErrorLike {
 // errors in return values.
 func Errorf(format string, a ...any) ErrorLike {
 	//nolint:err113
-	return errors.Wrap(fmt.Errorf(format, a...), 2)
+	return errors.Wrap(fmt.Errorf(format, a...), 1)
 }
 
 // As assigns error or any wrapped error to the value target points
