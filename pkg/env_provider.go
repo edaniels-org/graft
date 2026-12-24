@@ -67,9 +67,8 @@ func (m *miseEnvProvider) CaptureEnv(ctx context.Context, dir string) ([]string,
 		return nil, errors.WrapPrefix(err, "error normalizing directory for env capture")
 	}
 
-	cmd := exec.CommandContext(ctx, "mise", "env", "-C", normalizedDir)
+	cmd := newCaptureCommand(ctx, "mise", "env", "-C", normalizedDir)
 	cmd.Dir = normalizedDir
-	cmd.WaitDelay = backgroundOutputDelay
 
 	if trustEnv := m.trustedConfigPathsEnv(); trustEnv != "" {
 		cmd.Env = append(os.Environ(), trustEnv)
@@ -247,11 +246,13 @@ func (eps *EnvProviderSet) discoverAndCacheSearchPaths(ctx context.Context, dir 
 // zshMiseHook evaluates mise now, after each change of directory and after each mise command. It keeps
 // the user's own chpwd and mise functions.
 //
-// A command run by mise itself, such as "mise run build", loses its exit status when a SIGINT arrives. The
-// mise function keeps zsh running as its parent, and zsh dies from that SIGINT.
+// The mise function keeps zsh running as the parent of mise. Its traps make zsh wait when a signal reaches
+// both, and exit with mise's own status, such as that of a task that handled a SIGINT.
 const zshMiseHook = `_graft_mise_hook() { eval "$(command mise hook-env -s bash 2>/dev/null)"; }; ` +
 	`chpwd_functions+=(_graft_mise_hook); ` +
-	`(( $+functions[mise] )) || functions[mise]='command mise "$@"; local mise_status=$?; _graft_mise_hook; return $mise_status'; ` +
+	`(( $+functions[mise] )) || functions[mise]='setopt localoptions localtraps; ` +
+	`trap "exit \$?" INT TERM HUP; trap : USR1 USR2; ` +
+	`command mise "$@"; local mise_status=$?; _graft_mise_hook; return $mise_status'; ` +
 	`_graft_mise_hook; `
 
 // ShellHookPrefix returns shell code that re-evaluates mise while a non-interactive -c command runs,
@@ -279,7 +280,7 @@ func (eps *EnvProviderSet) ShellHookPrefix(shellPath string) string {
 			return prefix + zshMiseHook
 		}
 
-		return prefix + `trap 'eval "$(mise hook-env -s bash 2>/dev/null)"' DEBUG; `
+		return prefix + bashDebugTrap(`eval "$(mise hook-env -s bash 2>/dev/null)"`)
 	}
 
 	return ""

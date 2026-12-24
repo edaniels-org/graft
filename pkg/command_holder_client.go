@@ -297,11 +297,6 @@ func (hp *holderProcess) Signal(sig string) error {
 	return signalCommandGroup(hp.pid, sig)
 }
 
-// SetEnvVar fails like it does for any started command.
-func (hp *holderProcess) SetEnvVar(_, _ string) error {
-	return errors.New("cannot set env var after start")
-}
-
 // NotifyWindowChange asks the holder to resize the command's pty.
 func (hp *holderProcess) NotifyWindowChange(h, w int) error {
 	var payload [4]byte

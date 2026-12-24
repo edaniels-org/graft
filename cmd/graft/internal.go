@@ -17,7 +17,7 @@ var reportCwdCmd = &cobra.Command{
 		client, ctx := newClient(cmd.Context(), cmd, args, false)
 		defer client.Close()
 
-		return client.ReportCWD(ctx, reportCwdPID, args[0])
+		return client.UpdateSessionCWD(ctx, reportCwdPID, args[0])
 	},
 }
 

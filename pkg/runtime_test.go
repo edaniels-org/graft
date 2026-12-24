@@ -230,6 +230,41 @@ func TestCollectCommandsFromPATHWithBackgroundProcess(t *testing.T) {
 	}
 }
 
+// TestCaptureThatHangsLeavesNothing checks that a startup file that starts a process and then hangs does
+// not leave that process behind each time it is run again.
+func TestCaptureThatHangsLeavesNothing(t *testing.T) {
+	countLeft := trackLeftProcesses(t)
+	pidsPath := os.Getenv("LEFT_PIDS")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := defaultRefreshPATHShellRunner(ctx, "/bin/bash", "-c", leaveProcessScript+"; /bin/sleep 300; true")
+		done <- err
+	}()
+
+	var pid int
+
+	test.That(t, waitFor(t, func() bool {
+		data, err := os.ReadFile(pidsPath)
+		if err != nil || !strings.HasSuffix(string(data), "\n") {
+			return false
+		}
+
+		pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+
+		return err == nil
+	}), test.ShouldBeNil)
+
+	cancel()
+	test.That(t, <-done, test.ShouldNotBeNil)
+	waitForProcessGone(t, pid)
+	test.That(t, countLeft(), test.ShouldEqual, 1)
+}
+
 // TestCollectCommandsFromPATHAfterFailure checks that a failed capture keeps the last list,
 // or uses the daemon's $PATH if there is none, while a successful one that finds nothing
 // clears it.

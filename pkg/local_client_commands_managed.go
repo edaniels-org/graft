@@ -169,11 +169,12 @@ func (client *LocalClient) AttachManagedCommand(
 	}
 
 	handler := RunCommandGRPCClientHandler{
-		stdin:      os.Stdin,
-		stdout:     os.Stdout,
-		stderr:     os.Stderr,
-		runningCmd: runningCmd,
-		detachKey:  interactive,
+		stdin:         os.Stdin,
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
+		runningCmd:    runningCmd,
+		detachKey:     interactive,
+		signalCommand: client.commandSignaler(commandID, connectionName, runningCmd),
 	}
 
 	code, handleErr := handler.Handle(ctx)

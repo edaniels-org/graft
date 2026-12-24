@@ -215,7 +215,6 @@ func (f *fakeSignalCommand) Stdout() io.Reader                 { return strings.
 func (f *fakeSignalCommand) Stderr() io.Reader                 { return strings.NewReader("") }
 func (f *fakeSignalCommand) Wait() (int, error)                { return 0, nil }
 func (f *fakeSignalCommand) Release()                          {}
-func (f *fakeSignalCommand) SetEnvVar(_, _ string) error       { return nil }
 func (f *fakeSignalCommand) NotifyWindowChange(_, _ int) error { return nil }
 
 func (f *fakeSignalCommand) Signal(sig string) error {
@@ -224,12 +223,14 @@ func (f *fakeSignalCommand) Signal(sig string) error {
 	return nil
 }
 
+func (f *fakeSignalCommand) signalCommand(_ context.Context, sig string) error { return f.Signal(sig) }
+
 func TestForwardSignalsToCommand(t *testing.T) {
 	cmd := &fakeSignalCommand{signals: make(chan string, 8)}
 	sigs := make(chan os.Signal, 8)
 	terminated := make(chan int, 1)
 
-	go forwardSignalsToCommand(t.Context(), cmd, sigs, terminated)
+	go forwardSignalsToCommand(t.Context(), cmd.signalCommand, sigs, terminated)
 
 	expectForward := func(sig os.Signal, want string) {
 		t.Helper()
@@ -277,7 +278,7 @@ func TestForwardSignalsHangupDetachesWithoutForwarding(t *testing.T) {
 	sigs := make(chan os.Signal, 8)
 	terminated := make(chan int, 1)
 
-	go forwardSignalsToCommand(t.Context(), cmd, sigs, terminated)
+	go forwardSignalsToCommand(t.Context(), cmd.signalCommand, sigs, terminated)
 
 	sigs <- syscall.SIGHUP
 

@@ -187,6 +187,28 @@ func TestExecuteLocalCommandRedirectStderrCompletes(t *testing.T) {
 	test.That(t, string(stderr), test.ShouldEqual, "err\n")
 }
 
+func TestExecuteLocalCommandPtyWithBothOutputsRedirected(t *testing.T) {
+	cmd, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "read line; echo out $line; echo err >&2; exit 3"}, true, true, true)
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(cmd.Release)
+
+	// The terminal echoes this, and on macOS the command cannot exit while that echo is unread.
+	_, err = cmd.Stdin().Write([]byte("hi\n"))
+	test.That(t, err, test.ShouldBeNil)
+
+	stdout, err := io.ReadAll(cmd.Stdout())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(stdout), test.ShouldEqual, "out hi\n")
+
+	stderr, err := io.ReadAll(cmd.Stderr())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(stderr), test.ShouldEqual, "err\n")
+
+	exitStatus, err := cmd.Wait()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, exitStatus, test.ShouldEqual, 3)
+}
+
 func TestSignalFromNameAliases(t *testing.T) {
 	for _, name := range []string{"SIGTERM", "TERM", "term", "sigterm"} {
 		sig, err := signalFromName(name)
