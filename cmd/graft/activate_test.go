@@ -20,7 +20,16 @@ const (
 
 var testGraftBinary string
 
+// processMain, if a test process sets it in an init function, runs instead of the tests.
+var processMain func()
+
 func TestMain(m *testing.M) {
+	if processMain != nil {
+		processMain()
+
+		return
+	}
+
 	dir, err := os.MkdirTemp("", "graft-test-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create temp dir: %v\n", err)
