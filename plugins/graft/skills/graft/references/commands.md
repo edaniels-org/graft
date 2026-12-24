@@ -65,11 +65,16 @@ hierarchy (explicit `--to` -> session pin -> CWD-based).
 
 Open an interactive remote shell with a TTY.
 
-### `graft sync [--to <connection>] [--dest-dir <path>] [source]`
+### `graft sync [--to <connection>] [--dest-dir <path>] [--discard-history] [source]`
 
 Trigger an immediate sync. Usually unnecessary - if a connection was created
 with `--sync`, the daemon syncs continuously in the background. Use this when
 you want a one-shot push of a specific source.
+
+A sync halts, without changing any file, when one side has lost all its files. The
+command then fails and says which side. Do not run `--discard-history` on your own:
+it fills that side from the other one, which is wrong if the files are to come back,
+and the remote version of everything that differs is lost.
 
 ### `graft logs <connection>`
 

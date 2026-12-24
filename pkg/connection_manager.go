@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mutagen-io/mutagen/pkg/selection"
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
 
 	"github.com/edaniels/graft/errors"
@@ -33,6 +34,9 @@ type ConnectionManager struct {
 	schemes             map[string]ConnectorFactory
 	connectionRootsPath string // global file mapping local roots to connection names
 	connMgrMu           sync.Mutex
+
+	// syncManager has the sync sessions of all connections. It is nil if there can be none.
+	syncManager *synchronization.Manager
 
 	// published is a copy of connections republished on every mutation, for
 	// lookups that must not take connMgrMu (see lookupConnectionLockFree).
@@ -201,6 +205,46 @@ func (mgr *ConnectionManager) agreeOnSettings(ctx context.Context, d *remoteDaem
 
 		return errors.Wrap(connector.ConnectAs(d.connectAs, agreedKey))
 	}
+}
+
+// discardSyncHistories terminates the sync sessions of the connections that use d, whose container is new. Their history
+// is about the files of a container that is gone, and mutagen would delete the local copies of all that the new one
+// lacks. The syncs then start anew, and local files win over those that came with the image.
+func (mgr *ConnectionManager) discardSyncHistories(ctx context.Context, d *remoteDaemon) error {
+	if mgr.syncManager == nil {
+		return nil
+	}
+
+	mgr.connMgrMu.Lock()
+
+	uses := map[string]bool{}
+	for name, conn := range mgr.connections {
+		uses[name] = conn.lockedDaemon() == d
+	}
+
+	mgr.connMgrMu.Unlock()
+
+	_, states, err := mgr.syncManager.List(ctx, &selection.Selection{All: true}, 0)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	for _, state := range states {
+		session := state.GetSession()
+		if !isGraftSyncName(session.GetName()) || !uses[session.GetBeta().GetHost()] {
+			continue
+		}
+
+		slog.InfoContext(ctx, "container is new; discarding sync history", "session_id", session.GetIdentifier())
+
+		if err := mgr.syncManager.Terminate(
+			ctx, &selection.Selection{Specifications: []string{session.GetIdentifier()}}, "",
+		); err != nil {
+			return errors.WrapPrefix(err, "error discarding the sync history of a removed container")
+		}
+	}
+
+	return nil
 }
 
 // requestedDestinations returns the different destinations of the connections that share d, as the user wrote them, in
@@ -413,6 +457,7 @@ func (mgr *ConnectionManager) getOrCreateDaemon(
 	d.connectAs = destURL.String()
 	d.refCount = 1
 	d.beforeConnect = func(ctx context.Context) error { return mgr.agreeOnSettings(ctx, d, scheme) }
+	d.afterNewContainer = func(ctx context.Context) error { return mgr.discardSyncHistories(ctx, d) }
 
 	mgr.connMgrMu.Lock()
 
@@ -923,6 +968,9 @@ func (mgr *ConnectionManager) checkAndLogDaemons(ctx context.Context) {
 	}
 }
 
+// checkDaemon asks a connected daemon for its status, and reconnects in the background if the
+// connection is dead or no answer arrives within healthCheckTimeout. It returns the status, or nil
+// if there is none within healthCheckWait or an earlier check is still waiting for its answer.
 func (mgr *ConnectionManager) checkDaemon(ctx context.Context, d *remoteDaemon) *graftv1.StatusResponse {
 	state, _ := d.State()
 	if state == ConnectionStateFailed {
@@ -942,22 +990,38 @@ func (mgr *ConnectionManager) checkDaemon(ctx context.Context, d *remoteDaemon) 
 		return nil
 	}
 
-	remClient := graftv1.NewGraftServiceClient(cc)
-
-	healthCtx, healthCancel := context.WithTimeout(ctx, 5*time.Second) //nolint:mnd // health check timeout
-	defer healthCancel()
-
-	resp, err := remClient.Status(healthCtx, &graftv1.StatusRequest{})
-	if err != nil {
-		slog.ErrorContext(ctx, "health check failed; triggering reconnect",
-			"error", err, "destination", d.Destination())
-
-		go d.Reconnect(d.runCtx)
-
+	if !d.checkPending.CompareAndSwap(false, true) {
 		return nil
 	}
 
-	return resp
+	result := make(chan *graftv1.StatusResponse, 1)
+
+	go func() {
+		defer d.checkPending.Store(false)
+
+		healthCtx, healthCancel := context.WithTimeout(ctx, healthCheckTimeout)
+		defer healthCancel()
+
+		resp, err := graftv1.NewGraftServiceClient(cc).Status(healthCtx, &graftv1.StatusRequest{})
+		result <- resp
+
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+
+		slog.ErrorContext(ctx, "health check failed; triggering reconnect",
+			"error", err, "destination", d.Destination())
+		d.Reconnect(d.runCtx)
+	}()
+
+	select {
+	case resp := <-result:
+		return resp
+	case <-time.After(healthCheckWait):
+		slog.DebugContext(ctx, "health check not answered yet", "destination", d.Destination())
+
+		return nil
+	}
 }
 
 // EstablishSynchronization sets up bidi file sync between this local host and a remote connection configured by

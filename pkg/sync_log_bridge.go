@@ -11,14 +11,8 @@ import (
 // syncLoopTerminatedMsg prefixes the one mutagen controller log line that
 // says WHY a sync loop died (controller.run). Mutagen emits it at DEBUG; it
 // is promoted to WARN so a perpetually dying sync loop cannot restart
-// unnoticed.
-//
-// TODO(erd): investigate the sync loop death cadence observed in production:
-// the loop died and restarted every ~17-20 minutes (36 restarts/day) while
-// the daemon logged "health check failed; triggering reconnect" 278 times in
-// a day. Suspected Tailscale SSH check-mode cycling the transport. Correlate
-// loop terminations (now visible at WARN via this bridge) with health-check
-// reconnects to confirm.
+// unnoticed. A reconnect of the remote daemon closes the stream a loop runs on,
+// so it ends every loop on that connection.
 const syncLoopTerminatedMsg = "Synchronization loop terminated with error:"
 
 // mutagenSyncLogBridge adapts the daemon's slog handler for mutagen's

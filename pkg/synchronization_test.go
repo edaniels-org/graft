@@ -1,6 +1,9 @@
 package graft
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -132,12 +135,20 @@ func TestGitReplicaBetaConfiguration(t *testing.T) {
 }
 
 func TestMakeSyncRootCommand(t *testing.T) {
-	t.Run("pins roots graft creates to the directory mode in octal", func(t *testing.T) {
-		test.That(t, makeSyncRootCommand("/home/u/proj", 0o755),
-			test.ShouldEqual, "test -d '/home/u/proj' || (mkdir -p '/home/u/proj' && chmod 755 '/home/u/proj')")
-		test.That(t, makeSyncRootCommand("/home/u/proj/.git", 0o700),
-			test.ShouldEqual, "test -d '/home/u/proj/.git' || (mkdir -p '/home/u/proj/.git' && chmod 700 '/home/u/proj/.git')")
-	})
+	for _, shellPath := range findShellPaths(t, "sh", "dash", "bash", "zsh", "fish") {
+		root := filepath.Join(t.TempDir(), "it's new", "root")
+
+		// The first run creates the root, and the second one leaves its mode alone.
+		for _, mode := range []uint32{0o750, 0o700} {
+			output, err := exec.CommandContext(t.Context(), shellPath, "-c", makeSyncRootCommand(root, mode)).CombinedOutput()
+			test.That(t, string(output), test.ShouldBeEmpty)
+			test.That(t, err, test.ShouldBeNil)
+
+			info, err := os.Stat(root)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, info.Mode().Perm(), test.ShouldEqual, os.FileMode(0o750))
+		}
+	}
 }
 
 func TestActiveSyncInheritModesInto(t *testing.T) {

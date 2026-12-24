@@ -217,6 +217,10 @@ func NewServer(
 		return nil, errors.Wrap(err)
 	}
 
+	if connMgr != nil {
+		connMgr.syncManager = synchronizationManager
+	}
+
 	// Remote daemons own the commands they spawn; commands.json records the
 	// running set so a fresh daemon can clean up after a crashed predecessor.
 	// Kept commands run under command holders in commands/ instead, which

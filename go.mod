@@ -13,7 +13,6 @@ tool (
 
 require (
 	github.com/Masterminds/semver/v3 v3.4.0
-	github.com/bramvdbogaerde/go-scp v1.6.0
 	github.com/containerd/errdefs v1.0.0
 	github.com/creack/pty v1.1.24
 	github.com/denormal/go-gitignore v0.0.0-20180930084346-ae8ad1d07817

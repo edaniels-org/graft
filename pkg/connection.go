@@ -706,10 +706,8 @@ func (conn *Connection) EstablishSynchronization(
 	// pinned to the session's directory mode rather than inherited from the
 	// remote umask: a umask-derived 0700 root would block traversal into an
 	// otherwise world-readable tree.
-	mkdirCmd := makeSyncRootCommand(syncIntent.ToRemote, betaConfig.GetDefaultDirectoryMode())
-
-	if _, mkdirErr := conn.lockedDaemon().Connector().RunOneShotCommand(ctx, mkdirCmd); mkdirErr != nil {
-		return nil, errors.WrapPrefix(mkdirErr, "error making directory for sync to remote path")
+	if mkdirErr := conn.makeSyncRoot(ctx, syncIntent.ToRemote, betaConfig.GetDefaultDirectoryMode()); mkdirErr != nil {
+		return nil, mkdirErr
 	}
 
 	// Fail fast when the daemon has no live transport rather than creating a
@@ -881,10 +879,8 @@ func (conn *Connection) establishGitReplica(
 		replicaDirMode = 0o700
 	}
 
-	mkdirCmd := makeSyncRootCommand(gitIntent.ToRemote, replicaDirMode)
-
-	if _, mkdirErr := conn.lockedDaemon().Connector().RunOneShotCommand(ctx, mkdirCmd); mkdirErr != nil {
-		return nil, errors.WrapPrefix(mkdirErr, "error making directory for git replica remote path")
+	if mkdirErr := conn.makeSyncRoot(ctx, gitIntent.ToRemote, replicaDirMode); mkdirErr != nil {
+		return nil, mkdirErr
 	}
 
 	sessionID, err := conn.establishSession(ctx, syncManager,
@@ -905,6 +901,17 @@ func (conn *Connection) establishGitReplica(
 	}
 
 	return pauseSessionFunc(syncManager, sessionID), nil
+}
+
+// makeSyncRoot makes a remote directory with the given mode unless it exists.
+func (conn *Connection) makeSyncRoot(ctx context.Context, remotePath string, mode uint32) error {
+	_, err := conn.lockedDaemon().Connector().RunOneShotCommand(ctx, makeSyncRootCommand(remotePath, mode))
+	if err != nil {
+		return errors.WrapPrefix(err, fmt.Sprintf(
+			"nothing is synced, because the remote directory %s can not be made; if a file is there now, move it away", remotePath))
+	}
+
+	return nil
 }
 
 // establishSession resumes a paused session matching sessionName, or creates

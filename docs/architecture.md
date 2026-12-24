@@ -72,7 +72,7 @@ Clients (the `graft` CLI) talk to the local daemon over this socket using gRPC.
 The local daemon automatically installs and manages the remote daemon. On first connection:
 
 1. Discovers the remote OS, architecture, and home directory
-2. Copies the appropriate `graft` binary via SCP (SSH) or `docker cp` (Docker)
+2. Copies the appropriate `graft` binary over an SSH session (SSH) or `docker cp` (Docker)
 3. Starts it with `bash -ic 'graft daemon --as-remote'`, or with `sh` if the remote has no bash
 
 The remote daemon listens on `~/.local/state/graft/remote/graftd.sock` on the remote machine. It handles command execution, command discovery, file sync endpoints, and port scanning.
@@ -98,7 +98,7 @@ In both cases the resulting `net.Conn` is wrapped into a `grpc.ClientConn` using
 
 ### Reconnection
 
-A health check runs every second. If the remote daemon becomes unreachable, or if initial connection failed (e.g. network not yet available at startup), the connection enters `Reconnecting` state and retries with exponential backoff (1s to 30s). Reconnection re-initializes the transport, checks the daemon, and reinstalls if the version has drifted.
+A health check runs every second. A slow answer alone does not end the connection, because a reconnect also ends its file syncs. If an SSH connection receives nothing at all for 30 seconds, if the connection closes, if a health check gets no answer for 60 seconds, or if initial connection failed (e.g. network not yet available at startup), the connection enters `Reconnecting` state and retries with exponential backoff (1s to 30s). Reconnection re-initializes the transport, checks the daemon, and reinstalls if the version has drifted.
 
 ## Connections
 
@@ -254,7 +254,22 @@ When `graft sync` is called, the local daemon:
 
 1. Reads `.gitignore` rules from the source directory
 2. Creates the remote directory
-3. Creates a mutagen sync session with `TwoWayResolved` mode
+3. Creates a mutagen sync session with `TwoWayResolved` mode, or resumes the paused one
+4. If the session is halted or can not scan a side, resumes it to see whether the cause is gone, and otherwise returns an error that says what is wrong
+
+A session keeps a history of what both sides had in common. A file that is in it and is missing on one side counts as deleted there, and is deleted on the other side too, so a remote directory that has lost some of its files while graft was not connected takes the local ones with it. Two checks halt a session without changing any file:
+
+- Mutagen's own halts a session if one side goes from two or more entries to none, or if the directory itself is gone or no longer a directory.
+- `remoteSyncEndpoint` in `pkg/sync_halt.go` halts it if the first scan of the remote after a connect, of any kind, finds none of what was synced. Other files that are there, and ignored entries such as `.git`, do not count. It wraps the endpoint because mutagen reconnects a session by itself.
+
+A halt lasts until `graft sync`, also across a lost connection, but it is not saved. When the local daemon restarts, or the connection is made again after `graft disconnect`, the session scans both sides again, and goes on if the remote has any of the synced files. The others then count as deleted. So files have to be restored in another directory, which is moved into place when it is complete.
+
+The history is discarded in these cases, and the session then syncs as if for the first time, without a halt:
+
+- `graft sync --discard-history`.
+- Graft has just made the container of a connection. `ConnectionManager.discardSyncHistories` terminates its sessions before the remote daemon is installed, so no session with a history ever sees the new container, and nothing about it has to be remembered for later. An empty directory is no such proof, since a disk that is not mounted looks the same.
+- The ignore rules or the file modes differ from those of the session when graft establishes the sync. The rules come from `.gitignore` and `syncInclude`, so a `.gitignore` that changed since graft last connected is enough. Mutagen can not change the configuration of a session, so `establishSession` makes a new one.
+- The sync is no longer in the config, for example after `graft disconnect`. `reapOrphanSyncs` terminates its session within about 30 seconds while any connection is up. If the connection is made again before that, the history is kept.
 
 Mutagen's sync protocol runs over gRPC via the `SyncFilesToConnectionProtocol` RPC. A stream wrapper translates between mutagen's binary stream protocol and gRPC protobuf messages so mutagen doesn't need any modifications.
 

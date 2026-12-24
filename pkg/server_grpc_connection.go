@@ -135,6 +135,12 @@ func populateSyncStatus(ss *graftv1.SyncStatus, state *synchronization.State) {
 	ss.Paused = state.GetSession().GetPaused()
 	ss.Status = state.GetStatus().Description()
 	ss.LastError = state.GetLastError()
+
+	if remoteLostFiles(state) {
+		ss.Status = "Halted because the remote directory has none of the files that were synced"
+		ss.LastError = ""
+	}
+
 	// Populate structured conflicts.
 	for _, c := range state.GetConflicts() {
 		sc := &graftv1.SyncConflict{Path: formatPath(c.GetRoot())}
@@ -753,6 +759,8 @@ func (srv *Server) SyncFilesToConnection(
 		DefaultDirectoryMode: dirMode,
 	}
 
+	began := time.Now()
+
 	shadowed, syncErr := srv.connMgr.EstablishSynchronization(
 		ctx,
 		req.GetToConnectionName(),
@@ -771,7 +779,13 @@ func (srv *Server) SyncFilesToConnection(
 		return nil, err
 	}
 
-	return &graftv1.SyncFilesToConnectionResponse{Warnings: shadowedIncludeWarnings(shadowed)}, nil
+	if err := conn.checkSyncRuns(ctx, srv.synchronizationManager, sourceDir, began, req.GetDiscardHistory()); err != nil {
+		return nil, err
+	}
+
+	return &graftv1.SyncFilesToConnectionResponse{
+		Warnings: shadowedIncludeWarnings(shadowed), HistoryDiscarded: req.GetDiscardHistory(),
+	}, nil
 }
 
 // shadowedIncludeWarnings turns shadowed syncInclude patterns into
