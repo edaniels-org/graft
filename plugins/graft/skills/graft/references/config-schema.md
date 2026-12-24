@@ -44,7 +44,7 @@ destinations:
 | `user` | string | SSH username. Optional if encoded in SSH config |
 | `syncTo` | string | remote directory to sync to. Required if `sync: true` |
 | `sync` | bool | enable bidirectional file sync to `syncTo` |
-| `prefix` | bool | prefix forwarded commands with the connection name (e.g. `make` -> `build-make`) to avoid collisions when multiple connections forward the same command |
+| `prefix` | bool | prefix forwarded commands with the connection name (e.g. `make` -> `build-make`) to avoid collisions when multiple connections forward the same command. They work only where the connection is selected, unlike those of `graft forward --prefix` |
 
 ### Port spec grammar (in the `forward` list)
 
@@ -123,6 +123,7 @@ connections:
     remoteRoot: /home/ec2-user/work
     forward: [make, bazel]
     prefixForward: []
+    prefixForwardEverywhere: [] # those of prefixForward that exist in every shell
     synchronizations:
       - fromLocal: /Users/eric/work
         toRemote: /home/ec2-user/work

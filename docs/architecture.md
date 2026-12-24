@@ -150,6 +150,8 @@ connections:
       - node
     prefixForward:
       - cargo
+    prefixForwardEverywhere:
+      - cargo
     synchronizations:
       - fromLocal: /home/user/project
         toRemote: /home/user/project
@@ -181,13 +183,21 @@ When a session needs a connection (for running commands, opening a shell, etc.),
 2. **Session pin** - set via `graft use <connection>`, stored as `pinnedConnection` on the session
 3. **CWD-based** - matches the session's current working directory against each connection's `localRoot`
 
+The state of a connection plays no part in the last two, so a connection that drops stays selected.
+
 Background connections (created with `--background`) are excluded from CWD-based matching but can still be used explicitly or via pinning.
 
 If multiple non-background connections match the CWD, auto-selection is refused and the user must pin or specify explicitly.
 
 ### CWD tracking
 
-Every time the prompt renders, the shell hook runs `graft report-cwd` in the background. The daemon uses this to update the session's CWD state. The reconciliation loop then writes the resolved connection name to the session's `current_connection` file, which the shell prompt reads to display `[connection-name]`. The resolved name respects the selection hierarchy above (pin takes precedence over CWD).
+When the working directory has changed, the shell hooks run `graft report-cwd` and wait for it. They do so before each prompt, and also right after a `cd` in the middle of a command line, so that `cd project && make` uses the shims of `project`. The daemon updates the session's CWD state and its shims, and writes the resolved connection name to the session's `current_connection` file, which the shell prompt reads to display `[connection-name]`. The resolved name respects the selection hierarchy above (pin takes precedence over CWD).
+
+A shimmed command runs in the directory it was started from, which it sends along. It does not change the directory of the session.
+
+### Session folders
+
+The folder of a session holds its shims, what the prompt reads, and the CWD and the pin, which a restarted daemon loads again. The daemon removes the folders of shells that are gone. Since a PID can be reused, it records the start time of the shell's process in the folder. If the process that now has the PID started at another time, the folder is removed, unless its `activated` file shows that a new shell activated graft there. That shell keeps the folder, without the old CWD and pin.
 
 ## Command shimming
 
@@ -222,21 +232,31 @@ When a connection forwards commands (e.g. `forward: [python]`), the SessionManag
 
 Since the shim directory is first in PATH, typing `python` runs the shim instead of the local binary. The shim:
 
-1. Restores the original PATH (to avoid recursive shimming)
+1. Restores the original PATH, without the shims of any session (to avoid recursive shimming)
 2. Calls `graft run-shimmed-argv --pid=$GRAFT_SESSION --cwd=$(pwd) --cmd=python -- <args>`
-3. The daemon looks up which connection handles `python` and forwards it
+3. The daemon looks up which connection handles `python` and forwards it, or returns an error if that connection is not connected
+
+The `sudo` shim is always there. It forwards `sudo python` if there is a `python` shim, and otherwise runs the local `sudo`.
 
 ### Forward vs prefix-forward
 
-- **forward** - the shim has the same name as the command (`python` -> `python`). Only one connection can forward a given command name.
-- **prefixForward** - the shim is prefixed with the connection name (`python` -> `dev-python`). Multiple connections can forward the same command without conflict.
+- **forward** - the shim has the same name as the command (`python` -> `python`). It exists in sessions that have selected the connection, so several connections can forward the same command.
+- **prefixForward** - the shim is prefixed with the connection name (`python` -> `dev-python`). It exists in every session, also for background connections, if the user added it with `graft forward --prefix` or `graft connect --forward-prefix`. `prefixForwardEverywhere` records that. One that comes from a `graft.yaml`, or from a config saved before that field existed, exists only in sessions that have selected the connection. A repository chooses both the prefix and the command, so it could otherwise replace a command such as `docker-compose` in every shell. Characters of the connection name other than letters, digits and `._+@:,-`, and a leading `-`, become `_`.
+
+The selected connection wins a name that several connections have. Among others, such as `go` on `build-dev` and `dev-go` on `build`, or in a directory that belongs to two connections, the name is ambiguous. Its shim then exists and returns an error that lists the connections.
+
+### Dropped connections
+
+A shim says what a name means, and a connection being down does not change that. The shims of a connection stay in every state it can be in, and go away with the forward or the connection. A forwarded command that the remote does not have gets no shim, but only once the remote has listed its commands. Until then the name is left to the remote shell.
+
+When the local daemon starts, it registers all saved connections with their forwards and synchronizations before it serves sessions, and connects them afterwards. While no daemon runs, the shims stay on disk and report that.
 
 ### Reconciliation
 
 The SessionManager runs a reconciliation loop every second per session:
 
 1. Lists existing shim files
-2. Computes desired shims from connection forwardings and the session's CWD
+2. Computes desired shims from connection forwardings, the session's pin and its CWD
 3. Deletes stale shims, creates new ones
 4. Updates the `current_connection` file for the prompt
 
@@ -304,7 +324,7 @@ If a local port is already in use, the forward is marked as a conflict and repor
 
 The local daemon listens on a Unix socket at `~/.local/state/graft/local/graftd.sock` (see `Server.Run` in `pkg/server.go`). A client that can `connect(2)` to that socket can run arbitrary commands on any configured remote, open new connections, and read session state. Two POSIX checks have to pass for a connection to succeed:
 
-1. **Directory traversal.** The state directory tree under `~/.local/state/graft/` is created by `os.MkdirAll(sockDir, DirPerms)` during server construction in `pkg/server.go`, using `DirPerms = 0o750` from `pkg/utils.go`. Users outside the owning group cannot walk into the tree to reach the socket at all.
+1. **Directory traversal.** The state directory tree under `~/.local/state/graft/` is created by whichever comes first: `graft activate` in a shell, with mode `0700`, or `os.MkdirAll(sockDir, DirPerms)` during server construction in `pkg/server.go`, with `DirPerms = 0o750` from `pkg/utils.go`. Users outside the owning group cannot walk into the tree to reach the socket at all. Graft does not change the mode of directories that exist already.
 2. **Socket write permission.** The socket file is created by the `listenUnixSocket` helper in `pkg/utils.go`, which calls `net.Listen("unix", path)` and then chmods the result to `FilePerms = 0o600`. Both Linux and macOS enforce the write bit on `connect(2)` on a Unix socket, so only the socket's owning user can dial it.
 
 With those two checks in place, only the user who started the daemon can reach it. Graft does not sandbox or authenticate individual clients beyond that, however, so any process running under that user (a shell, a language SDK, a compromised package) has the same level of access the user does.
@@ -366,7 +386,7 @@ A known_hosts file or `~/.ssh/config` that exists but cannot be read stops the c
 | `~/.config/graft/local/config.yml` | Connection configuration |
 | `~/.local/state/graft/local/graftd.sock` | Local daemon socket |
 | `~/.local/state/graft/local/graftd.pid` | Local daemon PID file |
-| `~/.local/state/graft/local/sessions/` | Per-session shim directories and `current_connection` files |
+| `~/.local/state/graft/local/sessions/` | Per-session shim directories and state (see [Session folders](#session-folders)) |
 | `~/.local/state/graft/local/connection_roots` | CWD-to-connection mapping (used internally by the daemon) |
 | `~/.local/state/graft/local/logs/` | Local daemon logs. Each is moved to a `.1` file, replacing the last one, once it passes 2 MiB |
 | `~/.cache/graft/binaries/` | Cached cross-compiled remote daemon binaries |

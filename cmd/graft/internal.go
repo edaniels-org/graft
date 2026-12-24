@@ -2,6 +2,7 @@ package main
 
 import (
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc/status"
 
 	"github.com/edaniels/graft/errors"
 )
@@ -45,7 +46,8 @@ var runShimmedArgvCmd = &cobra.Command{
 			runShimmedSudo,
 		)
 		if err != nil {
-			return cliExit(cmd, args, err, 1)
+			// The user ran another command, so the message has to say that it comes from graft.
+			return cliExit(cmd, args, "graft: "+status.Convert(err).Message(), 1)
 		}
 
 		return cliExit(cmd, args, "", exitCode)

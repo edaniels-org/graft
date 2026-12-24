@@ -17,13 +17,13 @@ func (srv *Server) SessionReportCWD(ctx context.Context, req *graftv1.SessionRep
 }
 
 // SessionWhich asks which connection can handle the given command.
-func (srv *Server) SessionWhich(_ context.Context, req *graftv1.SessionWhichRequest) (*graftv1.SessionWhichResponse, error) {
+func (srv *Server) SessionWhich(ctx context.Context, req *graftv1.SessionWhichRequest) (*graftv1.SessionWhichResponse, error) {
 	sess, err := srv.sessMgr.SessionByPID(req.GetPid())
 	if err != nil {
 		return nil, err
 	}
 
-	cmd, err := srv.sessMgr.Which(sess, req.GetCommand())
+	cmd, err := srv.sessMgr.Which(ctx, sess, req.GetCommand(), sess.CWD())
 	if err != nil {
 		return nil, err
 	}
@@ -31,17 +31,12 @@ func (srv *Server) SessionWhich(_ context.Context, req *graftv1.SessionWhichRequ
 	return &graftv1.SessionWhichResponse{ConnectionName: cmd.conn.Name(), RemotePath: cmd.path}, nil
 }
 
-// SessionSelectConnection returns the best connection for session.
+// SessionSelectConnection returns the best connection for session in the directory of the request. The session stays in
+// the one it reported, since zsh can run graft in a subshell whose parent process is still the shell.
 func (srv *Server) SessionSelectConnection(
 	ctx context.Context,
 	req *graftv1.SessionSelectConnectionRequest,
 ) (*graftv1.SessionSelectConnectionResponse, error) {
-	updateErr := srv.sessMgr.UpdateSessionCWD(ctx,
-		req.GetPid(), req.GetCwd())
-	if updateErr != nil {
-		return nil, updateErr
-	}
-
 	sess, err := srv.sessMgr.SessionByPID(req.GetPid())
 	if err != nil {
 		return nil, err
@@ -87,7 +82,8 @@ func (srv *Server) SessionPinConnection(
 	return &graftv1.SessionPinConnectionResponse{ConnectionName: connName}, nil
 }
 
-// SessionShimmedCommands returns all commands that should be shimmed for a session across all established connections.
+// SessionShimmedCommands returns the commands that each connection forwards. A command is active if running
+// its local name in the session, from the directory in the request, now reaches that connection.
 func (srv *Server) SessionShimmedCommands(
 	ctx context.Context,
 	req *graftv1.SessionShimmedCommandsRequest,
@@ -97,28 +93,32 @@ func (srv *Server) SessionShimmedCommands(
 		return nil, err
 	}
 
-	resolvedConn, _ := srv.sessMgr.resolveSessionConnection(ctx, sess)
-	fwdings := srv.sessMgr.DesiredForwardingsForSession(ctx, sess, resolvedConn)
+	cwd := req.GetCwd()
+	if cwd == "" {
+		cwd = sess.CWD()
+	}
 
-	// dont care about the error, just the potential for results
-	resolved, _ := srv.sessMgr.resolveForwardedCommandsForSession(ctx, sess, resolvedConn) //nolint:errcheck
+	forwarded := srv.sessMgr.forwardedCommands(ctx, sess, cwd)
+	destCommands := map[string]*graftv1.CommandForwardings{}
 
-	destCommands := make(map[string]*graftv1.CommandForwardings, len(fwdings))
+	for _, conn := range srv.sessMgr.sortedConnections() {
+		state, _ := conn.State()
 
-	for dest, fwds := range fwdings {
-		commands := make([]*graftv1.CommandForwarding, 0, len(fwds))
+		var commands []*graftv1.CommandForwarding
 
-		for _, fwd := range fwds {
-			localName := fwd.LocalName(dest)
-			_, ok := resolved[localName]
+		for _, intent := range conn.ForwardIntents() {
+			localName := intent.LocalName(conn.Name())
+			command := forwarded[localName]
 			commands = append(commands, &graftv1.CommandForwarding{
 				Local:  localName,
-				Remote: fwd.Name,
-				Active: ok,
+				Remote: intent.Name,
+				Active: state == ConnectionStateConnected && command.conn == conn && command.name == intent.Name,
 			})
 		}
 
-		destCommands[dest] = &graftv1.CommandForwardings{Commands: commands}
+		if len(commands) != 0 {
+			destCommands[conn.Name()] = &graftv1.CommandForwardings{Commands: commands}
+		}
 	}
 
 	return &graftv1.SessionShimmedCommandsResponse{

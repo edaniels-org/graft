@@ -520,9 +520,6 @@ func (d *remoteDaemon) setConnectedState(
 	d.remoteSocketPath = remoteSocketPath
 	d.remoteConn = remoteConn
 	d.mu.Unlock()
-
-	d.availableCommands.Store(&[]string{})
-	d.availableCommandsByDirectory.Store(&map[string][]string{})
 }
 
 // discover runs OS/arch/home directory detection on the remote host, or returns

@@ -56,7 +56,14 @@ for `graft run -- <cmd>` explicitly rather than trusting PATH.
      of the current directory
 - **Command shimming**: when a connection forwards `make`, a `make` shim is
   injected into PATH. Running `make build` in that directory transparently
-  runs on the remote.
+  runs on the remote. While the connection is down the shim stays and fails
+  with `graft: connection not connected: ...`; it never runs the local `make`
+  instead. Do not work around that by calling the local binary by path. Check
+  `graft status`, and ask the user before running it locally.
+- **Same command on several connections**: the selected connection runs it.
+  Prefixed forwards (`graft forward --prefix`) add `<conn>-make` for each
+  connection, usable from any directory. Those from a `graft.yaml` work only
+  where its connection is selected.
 - **File sync** is bidirectional via mutagen, respects `.gitignore`, and
   reports conflicts/problems in status output.
 - **Port forwarding** has two flavors:

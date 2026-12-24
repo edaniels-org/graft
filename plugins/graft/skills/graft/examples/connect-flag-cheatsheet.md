@@ -77,8 +77,8 @@ graft connect . user@build-box:~/work \
 
 ## SSH with prefixed command forwarding
 
-When two connections both forward `python3`, you'll get a collision unless
-one of them prefixes. Use `--forward-prefix` to prefix shimmed commands with
+When two connections both forward `python3`, the plain name runs on the
+selected connection. To reach both from anywhere, use `--forward-prefix` to prefix shimmed commands with
 the connection name (`python3` -> `build-python3`):
 
 ```bash

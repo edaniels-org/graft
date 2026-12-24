@@ -38,10 +38,7 @@ func (srv *Server) ListConnections(
 	connSnapshot := srv.connMgr.Connections()
 	connections := make(map[string]*graftv1.ConnectionStatus, len(connSnapshot))
 
-	var (
-		selectedConn *Connection
-		haveConn     bool
-	)
+	var selectedConn *Connection
 
 	if req.GetPid() != 0 {
 		currSess, err := srv.sessMgr.SessionByPID(req.GetPid())
@@ -49,7 +46,7 @@ func (srv *Server) ListConnections(
 			return nil, err
 		}
 
-		selectedConn, haveConn = srv.sessMgr.resolveSessionConnection(ctx, currSess)
+		selectedConn, _ = srv.sessMgr.connectionsForSession(ctx, currSess, currSess.CWD())
 	}
 
 	for _, conn := range connSnapshot {
@@ -64,7 +61,7 @@ func (srv *Server) ListConnections(
 			status.StateReason = &reason
 		}
 
-		if haveConn && selectedConn == conn {
+		if selectedConn == conn {
 			status.Current = true
 		}
 
@@ -571,12 +568,6 @@ func (srv *Server) GetConnectionAvailableCommands(
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
-	updateErr := srv.sessMgr.UpdateSessionCWD(ctx,
-		req.GetPid(), req.GetCwd())
-	if updateErr != nil {
-		return nil, updateErr
-	}
-
 	sess, err := srv.sessMgr.SessionByPID(req.GetPid())
 	if err != nil {
 		return nil, err
@@ -593,9 +584,9 @@ func (srv *Server) GetConnectionAvailableCommands(
 }
 
 // UpdateConnectionForwardCommands adds the specified commands to be forwarded for a connection.
-// Commands that are already forwarded stay forwarded.
+// Commands that are already forwarded stay forwarded. The shims of all sessions are up to date once it returns.
 func (srv *Server) UpdateConnectionForwardCommands(
-	_ context.Context,
+	ctx context.Context,
 	req *graftv1.UpdateConnectionForwardCommandsRequest,
 ) (*graftv1.UpdateConnectionForwardCommandsResponse, error) {
 	conn, err := srv.connMgr.Connection(req.GetConnectionName())
@@ -606,8 +597,9 @@ func (srv *Server) UpdateConnectionForwardCommands(
 	fwdList := make([]ForwardCommandIntent, 0, len(req.GetCommands()))
 	for _, cmd := range req.GetCommands() {
 		fwdList = append(fwdList, ForwardCommandIntent{
-			Name:   cmd,
-			Prefix: req.GetPrefixCommands(),
+			Name:       cmd,
+			Prefix:     req.GetPrefixCommands(),
+			Everywhere: req.GetPrefixCommands() && req.GetEverywhere(),
 		})
 	}
 
@@ -615,15 +607,18 @@ func (srv *Server) UpdateConnectionForwardCommands(
 		return nil, err
 	}
 
+	srv.sessMgr.tick(ctx, 0)
+
 	return &graftv1.UpdateConnectionForwardCommandsResponse{}, nil
 }
 
-// RemoveConnectionForwardCommands removes the specified commands from being forwarded for a connection.
+// RemoveConnectionForwardCommands removes the specified commands from being forwarded for a connection. The shims of
+// all sessions are up to date once it returns.
 func (srv *Server) RemoveConnectionForwardCommands(
-	_ context.Context,
+	ctx context.Context,
 	req *graftv1.RemoveConnectionForwardCommandsRequest,
 ) (*graftv1.RemoveConnectionForwardCommandsResponse, error) {
-	conn, err := srv.connMgr.Connection(req.GetConnectionName())
+	conn, err := srv.connMgr.LookupConnection(req.GetConnectionName())
 	if err != nil {
 		return nil, err
 	}
@@ -631,6 +626,8 @@ func (srv *Server) RemoveConnectionForwardCommands(
 	if err := srv.RemoveForwardCommands(req.GetCommands(), conn.Name()); err != nil {
 		return nil, err
 	}
+
+	srv.sessMgr.tick(ctx, 0)
 
 	return &graftv1.RemoveConnectionForwardCommandsResponse{}, nil
 }

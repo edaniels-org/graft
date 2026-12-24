@@ -73,17 +73,18 @@ Use --sync with local_dir and remote_dir to enable file synchronization.`,
 		fwdCommands, fwdPorts := partitionForwardArgs(connectForward)
 
 		params := graft.ConnectParams{
-			Name:            connectName,
-			LocalRoot:       localDir,
-			RemoteRoot:      remoteDir,
-			ForwardCommands: fwdCommands,
-			ForwardPrefix:   connectForwardPrefix,
-			ForwardAgent:    connectForwardAgent,
-			PortForwards:    fwdPorts,
-			WithSync:        connectSyncFlag,
-			SyncGit:         connectSyncGitFlag,
-			SyncInclude:     connectSyncInclude,
-			Background:      connectBackground,
+			Name:              connectName,
+			LocalRoot:         localDir,
+			RemoteRoot:        remoteDir,
+			ForwardCommands:   fwdCommands,
+			ForwardPrefix:     connectForwardPrefix,
+			ForwardEverywhere: connectForwardPrefix,
+			ForwardAgent:      connectForwardAgent,
+			PortForwards:      fwdPorts,
+			WithSync:          connectSyncFlag,
+			SyncGit:           connectSyncGitFlag,
+			SyncInclude:       connectSyncInclude,
+			Background:        connectBackground,
 		}
 
 		switch {

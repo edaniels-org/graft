@@ -810,7 +810,7 @@ func (mgr *ConnectionManager) UpdateForwardCommands(name string, commands []Forw
 
 // RemoveForwardCommands removes the named commands from the given connection's forward list.
 func (mgr *ConnectionManager) RemoveForwardCommands(name string, commands []string) error {
-	conn, err := mgr.Connection(name)
+	conn, err := mgr.LookupConnection(name)
 	if err != nil {
 		return err
 	}
@@ -1213,23 +1213,42 @@ func (mgr *ConnectionManager) connectionByCWD(ctx context.Context, cwd string, a
 	return mgr.matchConnectionByCWD(ctx, cwd, allowBackground)
 }
 
+// matchConnectionByCWD returns the only connection whose local root contains cwd, if there is exactly one.
+// Must be called with connMgrMu held.
 func (mgr *ConnectionManager) matchConnectionByCWD(ctx context.Context, cwd string, allowBackground bool) (*Connection, bool) {
-	if cwd == "" {
+	matches := mgr.connectionsMatchingCWDLocked(ctx, cwd, allowBackground)
+	if len(matches) != 1 {
 		return nil, false
+	}
+
+	return matches[0], true
+}
+
+// connectionsMatchingCWD returns the connections whose local root contains cwd.
+func (mgr *ConnectionManager) connectionsMatchingCWD(ctx context.Context, cwd string, allowBackground bool) []*Connection {
+	mgr.connMgrMu.Lock()
+	defer mgr.connMgrMu.Unlock()
+
+	return mgr.connectionsMatchingCWDLocked(ctx, cwd, allowBackground)
+}
+
+func (mgr *ConnectionManager) connectionsMatchingCWDLocked(ctx context.Context, cwd string, allowBackground bool) []*Connection {
+	if cwd == "" {
+		return nil
 	}
 
 	cwd, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
 		slog.DebugContext(ctx, "error calling EvalSymlinks", "path", cwd, "error", err)
 
-		return nil, false
+		return nil
 	}
 
 	cwd, err = filepath.Abs(cwd)
 	if err != nil {
 		slog.DebugContext(ctx, "error calling Abs", "path", cwd, "error", err)
 
-		return nil, false
+		return nil
 	}
 
 	cwd = strings.ToLower(cwd)
@@ -1269,53 +1288,5 @@ func (mgr *ConnectionManager) matchConnectionByCWD(ctx context.Context, cwd stri
 		matches = append(matches, conn)
 	}
 
-	if len(matches) == 1 {
-		return matches[0], true
-	}
-
-	if len(matches) > 1 {
-		names := make([]string, len(matches))
-		for i, m := range matches {
-			names[i] = m.Name()
-		}
-
-		slog.WarnContext(ctx, "multiple connections match cwd; cannot auto-select",
-			"cwd", cwd,
-			"connections", names)
-
-		return nil, false
-	}
-
-	return nil, false
-}
-
-func (mgr *ConnectionManager) forwardings(_ context.Context, selectedConn *Connection) map[ForwardCommandIntent][]string {
-	mgr.connMgrMu.Lock()
-	defer mgr.connMgrMu.Unlock()
-
-	flatFwds := map[ForwardCommandIntent][]string{}
-
-	for destName, conn := range mgr.connections {
-		for _, fwd := range conn.ForwardIntents() {
-			// check if forwards are for this current session's connection
-			if !fwd.Global && (selectedConn == nil || selectedConn != conn) {
-				continue
-			}
-
-			if !fwd.Prefix {
-				if otherDest, ok := flatFwds[fwd]; ok {
-					slog.Error(
-						"conflicting forwards",
-						"name", fwd.Name,
-						"destinations", []string{destName, strings.Join(otherDest, ", ")})
-
-					continue
-				}
-			}
-
-			flatFwds[fwd] = append(flatFwds[fwd], destName)
-		}
-	}
-
-	return flatFwds
+	return matches
 }

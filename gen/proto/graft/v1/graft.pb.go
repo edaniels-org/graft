@@ -1910,6 +1910,7 @@ type UpdateConnectionForwardCommandsRequest struct {
 	ConnectionName string                 `protobuf:"bytes,1,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
 	Commands       []string               `protobuf:"bytes,2,rep,name=commands,proto3" json:"commands,omitempty"`
 	PrefixCommands bool                   `protobuf:"varint,3,opt,name=prefix_commands,json=prefixCommands,proto3" json:"prefix_commands,omitempty"`
+	Everywhere     bool                   `protobuf:"varint,4,opt,name=everywhere,proto3" json:"everywhere,omitempty"` // with prefix_commands, the commands exist in every shell and not only where the connection is selected
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1961,6 +1962,13 @@ func (x *UpdateConnectionForwardCommandsRequest) GetCommands() []string {
 func (x *UpdateConnectionForwardCommandsRequest) GetPrefixCommands() bool {
 	if x != nil {
 		return x.PrefixCommands
+	}
+	return false
+}
+
+func (x *UpdateConnectionForwardCommandsRequest) GetEverywhere() bool {
+	if x != nil {
+		return x.Everywhere
 	}
 	return false
 }
@@ -5681,11 +5689,14 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x03cwd\x18\x02 \x01(\tR\x03cwd\x12'\n" +
 	"\x0fconnection_name\x18\x03 \x01(\tR\x0econnectionName\"D\n" +
 	"&GetConnectionAvailableCommandsResponse\x12\x1a\n" +
-	"\bcommands\x18\x01 \x03(\tR\bcommands\"\x96\x01\n" +
+	"\bcommands\x18\x01 \x03(\tR\bcommands\"\xb6\x01\n" +
 	"&UpdateConnectionForwardCommandsRequest\x12'\n" +
 	"\x0fconnection_name\x18\x01 \x01(\tR\x0econnectionName\x12\x1a\n" +
 	"\bcommands\x18\x02 \x03(\tR\bcommands\x12'\n" +
-	"\x0fprefix_commands\x18\x03 \x01(\bR\x0eprefixCommands\")\n" +
+	"\x0fprefix_commands\x18\x03 \x01(\bR\x0eprefixCommands\x12\x1e\n" +
+	"\n" +
+	"everywhere\x18\x04 \x01(\bR\n" +
+	"everywhere\")\n" +
 	"'UpdateConnectionForwardCommandsResponse\"m\n" +
 	"&RemoveConnectionForwardCommandsRequest\x12'\n" +
 	"\x0fconnection_name\x18\x01 \x01(\tR\x0econnectionName\x12\x1a\n" +

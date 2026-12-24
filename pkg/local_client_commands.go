@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
 	"path"
@@ -90,6 +91,8 @@ func (client *LocalClient) GetStatus(ctx context.Context) (string, error) {
 
 	sortConnectionNames(connNames, resp.GetConnections())
 
+	forwardings := client.sessionForwardings(ctx)
+
 	for _, name := range connNames {
 		status := resp.GetConnections()[name]
 		fmt.Fprintf(&buf, "%s (%s)", name, status.GetSafeDestination())
@@ -107,9 +110,13 @@ func (client *LocalClient) GetStatus(ctx context.Context) (string, error) {
 		hasSyncs := len(status.GetSyncStatuses()) != 0
 		hasPorts := len(status.GetPortForwardStatuses()) != 0
 
-		if hasSyncs || hasPorts {
+		commandLines := formatForwardedCommands(forwardings[name], status.GetState())
+
+		if hasSyncs || hasPorts || commandLines != "" {
 			buf.WriteString(":")
 		}
+
+		buf.WriteString(commandLines)
 
 		for _, syncStatus := range status.GetSyncStatuses() {
 			if syncStatus.GetGitReplica() {
@@ -304,10 +311,10 @@ func (client *LocalClient) PrintShimmedCommands(ctx context.Context) error {
 		return client.handleError(err)
 	}
 
-	for dest, cmds := range resp.GetDestinationCommands() {
+	for _, dest := range slices.Sorted(maps.Keys(resp.GetDestinationCommands())) {
 		fmt.Fprintf(client.outWriter, "%s\n", dest)
 
-		for _, cmd := range cmds.GetCommands() {
+		for _, cmd := range resp.GetDestinationCommands()[dest].GetCommands() {
 			fmt.Fprintf(client.outWriter, "\t%s (%s) [active=%t]\n", cmd.GetLocal(), cmd.GetRemote(), cmd.GetActive())
 		}
 	}
@@ -369,9 +376,11 @@ type ConnectParams struct {
 	// Post-init options.
 	ForwardCommands []string
 	ForwardPrefix   bool
-	ForwardAgent    bool     // keep the local SSH agent forwarded to this connection
-	PortForwards    []string // explicit port forward specs (e.g. "8080", "3000:8080/tcp")
-	WithSync        bool
+	// ForwardEverywhere makes prefixed commands exist in every shell. A graft.yaml cannot ask for that.
+	ForwardEverywhere bool
+	ForwardAgent      bool     // keep the local SSH agent forwarded to this connection
+	PortForwards      []string // explicit port forward specs (e.g. "8080", "3000:8080/tcp")
+	WithSync          bool
 
 	// SyncSource/SyncDest override LocalRoot/RemoteRoot for sync when set.
 	SyncSource string
@@ -517,7 +526,7 @@ func (client *LocalClient) postInitConnection(
 ) error {
 	if len(params.ForwardCommands) > 0 {
 		if fwdErr := client.ForwardCommands(ctx, params.ForwardCommands, resolvedConnectionName,
-			params.ForwardPrefix,
+			params.ForwardPrefix, params.ForwardEverywhere,
 		); fwdErr != nil {
 			return fwdErr
 		}
@@ -557,6 +566,15 @@ func (client *LocalClient) postInitConnection(
 	}
 
 	client.printConnectSummary(resolvedConnectionName, params.LocalRoot, params.RemoteRoot, params.WithSync)
+
+	if len(params.ForwardCommands) != 0 {
+		names := make([]string, 0, len(params.ForwardCommands))
+		for _, command := range params.ForwardCommands {
+			names = append(names, ForwardCommandIntent{Name: command, Prefix: params.ForwardPrefix}.LocalName(resolvedConnectionName))
+		}
+
+		fmt.Fprintf(client.outWriter, "  forwards:     %s\n", PrintableLine(strings.Join(names, ", ")))
+	}
 
 	return nil
 }
@@ -1328,8 +1346,11 @@ func (client *LocalClient) runCommand(
 	return code, handleErr
 }
 
-// ForwardCommands updates the commands to forward for the connection associated with the connection name.
-func (client *LocalClient) ForwardCommands(ctx context.Context, commands []string, connectionName string, withPrefix bool) error {
+// ForwardCommands updates the commands to forward for the connection associated with the connection name. With
+// withPrefix, everywhere makes them exist in every shell and not only where the connection is selected.
+func (client *LocalClient) ForwardCommands(
+	ctx context.Context, commands []string, connectionName string, withPrefix, everywhere bool,
+) error {
 	if len(commands) == 0 {
 		return nil
 	}
@@ -1338,6 +1359,7 @@ func (client *LocalClient) ForwardCommands(ctx context.Context, commands []strin
 		ConnectionName: connectionName,
 		Commands:       commands,
 		PrefixCommands: withPrefix,
+		Everywhere:     everywhere,
 	}); err != nil {
 		return client.handleError(err)
 	}
@@ -1364,6 +1386,11 @@ func (client *LocalClient) RemoveForwardCommands(ctx context.Context, commands [
 func (client *LocalClient) resolveConnectionNameForEnvForward(ctx context.Context, opts RunCommandOptions) string {
 	if opts.ConnectionName != "" {
 		return opts.ConnectionName
+	}
+
+	// A shim can run on another connection than the one of the directory, which must not get its variables.
+	if !opts.ExactCommand && !opts.MakeShell {
+		return client.connectionForShim(ctx, opts.CallerPID, opts.CWD, opts.Command)
 	}
 
 	selectResp, err := client.SelectConnectionForCWD(ctx)
@@ -1590,8 +1617,10 @@ func (client *LocalClient) PrintPortForwards(ctx context.Context, connectionName
 
 // Which prints which connection a command is mapped to.
 func (client *LocalClient) Which(ctx context.Context, cmd string) error {
+	sessPID := client.sessionPIDOrParent()
+
 	resp, err := client.SessionWhich(ctx, &graftv1.SessionWhichRequest{
-		Pid:     client.ppid,
+		Pid:     sessPID,
 		Command: cmd,
 	})
 	if err != nil {
@@ -1599,6 +1628,20 @@ func (client *LocalClient) Which(ctx context.Context, cmd string) error {
 	}
 
 	fmt.Fprintf(client.outWriter, "%s: %s\n", resp.GetConnectionName(), PrintableLine(resp.GetRemotePath()))
+
+	shimResp, err := client.SessionShimmedCommands(ctx, &graftv1.SessionShimmedCommandsRequest{Pid: sessPID, Cwd: client.cwd})
+	if err != nil {
+		return client.handleError(err)
+	}
+
+	connResp, err := client.ListConnections(ctx, &graftv1.ListConnectionsRequest{})
+	if err != nil {
+		return client.handleError(err)
+	}
+
+	connName := resp.GetConnectionName()
+	fmt.Fprint(client.errWriter,
+		whichNotes(connName, cmd, connResp.GetConnections()[connName], shimResp.GetDestinationCommands()))
 
 	return nil
 }

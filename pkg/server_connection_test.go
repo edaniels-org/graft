@@ -318,8 +318,9 @@ func TestCommandsWaitForAnnouncedSync(t *testing.T) {
 	const sessionPID = 99997
 
 	test.That(t, srv.sessMgr.UpdateSessionCWD(t.Context(), sessionPID, localRoot), test.ShouldBeNil)
-	_, err = srv.sessMgr.RunCommand(t.Context(), sessionPID, "c", false, true, "make", nil, nil, false, false, false, false,
-		graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL)
+	_, err = srv.sessMgr.RunCommand(t.Context(), &graftv1.StartCommand{
+		Pid: sessionPID, Cwd: localRoot, ConnectionName: "c", ExactCommand: true, Command: "make",
+	})
 	test.That(t, errors.Is(err, errAwaitingFirstSync), test.ShouldBeTrue)
 
 	conn, err := srv.connMgr.Connection("c")
@@ -353,26 +354,17 @@ func TestFirstSyncHoldsBackOnlyItsDirectory(t *testing.T) {
 		Name: "c", Destination: "ssh://h", LocalRoot: project, WillSync: true, SyncSourceDir: workspace,
 	})
 	test.That(t, err, test.ShouldBeNil)
-
-	run := func(cwd string) error {
-		const sessionPID = 99997
-
-		test.That(t, srv.sessMgr.UpdateSessionCWD(t.Context(), sessionPID, cwd), test.ShouldBeNil)
-		_, runErr := srv.sessMgr.RunCommand(t.Context(), sessionPID, "c", false, true, "make", nil, nil, false, false, false, false,
-			graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL)
-
-		return runErr
-	}
+	test.That(t, srv.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make", Prefix: true, Everywhere: true}}, "c"), test.ShouldBeNil)
 
 	check := func() {
 		t.Helper()
 
 		for _, cwd := range []string{workspace, project, sibling, filepath.Join(link, "sibling")} {
-			test.That(t, errors.Is(run(cwd), errAwaitingFirstSync), test.ShouldBeTrue)
+			test.That(t, errors.Is(runShimmed(t.Context(), srv.sessMgr, "c-make", cwd), errAwaitingFirstSync), test.ShouldBeTrue)
 		}
 
 		// The mock connection has no daemon to run the command, which is as far as it can get.
-		runErr := run(elsewhere)
+		runErr := runShimmed(t.Context(), srv.sessMgr, "c-make", elsewhere)
 		test.That(t, runErr, test.ShouldNotBeNil)
 		test.That(t, errors.Is(runErr, errAwaitingFirstSync), test.ShouldBeFalse)
 	}

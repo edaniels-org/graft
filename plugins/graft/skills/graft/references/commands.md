@@ -106,12 +106,16 @@ Port spec grammar: `[local_port:]remote_port[/protocol]`
 - `5353/udp` - UDP forward
 - `3000:8080/udp` - full form
 
-`--prefix` makes shimmed commands prefix-named to avoid clashes.
+`--prefix` makes shimmed commands prefix-named (`build-make`). These work from
+every directory, whichever connection is selected. Unsafe characters of the
+connection name become `_`. Prefixed commands from a `graft.yaml` work only
+where its connection is selected.
 
 ### `graft forward list [--to <connection>]`
 
-Show every shimmed command and every active port forward
-(auto-detected and explicit) for the connection.
+Show the shimmed commands of every connection, and every active port forward
+(auto-detected and explicit) for the selected one. `active=true` means that
+running the command in this shell now reaches that connection.
 
 ### `graft forward remove [--to <connection>] <command|port>...`
 
@@ -122,8 +126,10 @@ process.
 
 ### `graft forward which <command>`
 
-Show which connection a forwarded command currently resolves to. Rejects
-port specs (port forwards are connection-wide, not command-shaped).
+Show which connection a forwarded command currently resolves to. On stderr it
+adds the connection's state if it is down, and other connections that forward
+the same command. Rejects port specs (port forwards are connection-wide, not
+command-shaped).
 
 ## Session and selection
 

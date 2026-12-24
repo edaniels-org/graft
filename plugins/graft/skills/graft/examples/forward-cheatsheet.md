@@ -69,7 +69,11 @@ listener.
 graft forward which make
 ```
 
-Resolves which connection a command shim points at. Port forwards are
+Resolves which connection a command shim points at, and lists the other
+connections that forward the same command. If the name could mean two
+connections, it fails and lists them. Pick one with `graft use`, or use
+prefixed forwards (`graft forward --prefix --to build make` adds `build-make`
+everywhere). Port forwards are
 connection-wide, not command-shaped, so this command rejects port specs
 with: "port forwards are connection-wide; use 'graft forward list' to see
 them".
