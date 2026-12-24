@@ -1,13 +1,20 @@
 package graft
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.viam.com/test"
+	"golang.org/x/exp/jsonrpc2"
 
 	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
@@ -24,7 +31,6 @@ func boolFlag(v bool) *atomic.Bool {
 
 func lspTestArgs() lspRewriterArgs {
 	return lspRewriterArgs{
-		Executable:            "rust-analyzer",
 		ConnectionName:        "myconn",
 		ClientSupportsContent: boolFlag(true),
 		Remappings: []*graftv1.PathRemapping{
@@ -44,7 +50,7 @@ func TestRewriteLocalRemoteURIsRewritesTargetURI(t *testing.T) {
 		},
 	}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 
 	link, ok := value[0].(map[string]any)
 	test.That(t, ok, test.ShouldBeTrue)
@@ -57,7 +63,7 @@ func TestRewriteLocalRemoteURIsTargetURIToRemote(t *testing.T) {
 		"targetUri": "file:///Users/eric/proj/crates/foo/src/lib.rs",
 	}
 
-	rewriteLocalRemoteURIs(value, args, true)
+	rewriteForRemote(value, args)
 
 	test.That(t, value["targetUri"], test.ShouldEqual, "file:///home/user/proj/crates/foo/src/lib.rs")
 }
@@ -69,7 +75,7 @@ func TestRewriteLocalRemoteURIsUnmappedBecomesGraftScheme(t *testing.T) {
 		"targetUri": "file:///home/user/.rustup/toolchains/stable/lib/map.rs",
 	}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual,
 		"graft://myconn/home/user/.cargo/registry/src/foo-1.0.0/src/lib@myconn.rs")
@@ -83,7 +89,7 @@ func TestRewriteLocalRemoteURIsMappedStillWinsOverGraftScheme(t *testing.T) {
 		"uri": "file:///home/user/proj/crates/foo/src/lib.rs",
 	}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "file:///Users/eric/proj/crates/foo/src/lib.rs")
 }
@@ -94,7 +100,7 @@ func TestRewriteLocalRemoteURIsUnmappedLocalStaysPut(t *testing.T) {
 	args := lspTestArgs()
 	value := map[string]any{"uri": "file:///Users/eric/elsewhere/file.rs"}
 
-	rewriteLocalRemoteURIs(value, args, true)
+	rewriteForRemote(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "file:///Users/eric/elsewhere/file.rs")
 }
@@ -104,7 +110,7 @@ func TestRewriteLocalRemoteURIsNoConnectionNameLeavesUnmapped(t *testing.T) {
 	args.ConnectionName = ""
 	value := map[string]any{"uri": "file:///home/user/.cargo/x.rs"}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "file:///home/user/.cargo/x.rs")
 }
@@ -117,7 +123,7 @@ func TestRewriteLocalRemoteURIsGraftSchemeBackToRemote(t *testing.T) {
 		},
 	}
 
-	rewriteLocalRemoteURIs(value, args, true)
+	rewriteForRemote(value, args)
 
 	textDocument, ok := value["textDocument"].(map[string]any)
 	test.That(t, ok, test.ShouldBeTrue)
@@ -156,11 +162,11 @@ func TestRewriteLocalRemoteURIsDocumentLinkTarget(t *testing.T) {
 		"range":  map[string]any{},
 	}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 	test.That(t, value["target"], test.ShouldEqual,
 		"graft://myconn/home/user/.cargo/registry/src/foo-1.0.0/README@myconn.md")
 
-	rewriteLocalRemoteURIs(value, args, true)
+	rewriteForRemote(value, args)
 	test.That(t, value["target"], test.ShouldEqual,
 		"file:///home/user/.cargo/registry/src/foo-1.0.0/README.md")
 }
@@ -216,7 +222,7 @@ func TestRewriteLocalRemoteURIsGraftSchemeOtherConnectionUntouched(t *testing.T)
 	args := lspTestArgs()
 	value := map[string]any{"uri": "graft://other-conn/home/x.rs"}
 
-	rewriteLocalRemoteURIs(value, args, true)
+	rewriteForRemote(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "graft://other-conn/home/x.rs")
 }
@@ -232,7 +238,7 @@ func TestRewriteLocalRemoteURIsLocallyExistingFileNotMinted(t *testing.T) {
 
 	value := map[string]any{"uri": "file://" + localFile}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "file://"+localFile)
 }
@@ -246,7 +252,7 @@ func TestRewriteLocalRemoteURIsClientWithoutContentSupportNoMint(t *testing.T) {
 		args.ClientSupportsContent = flag
 		value := map[string]any{"uri": "file:///home/user/.cargo/x.rs"}
 
-		rewriteLocalRemoteURIs(value, args, false)
+		rewriteForLocal(value, args)
 
 		test.That(t, value["uri"], test.ShouldEqual, "file:///home/user/.cargo/x.rs")
 	}
@@ -256,10 +262,10 @@ func TestRewriteLocalRemoteURIsMintPreservesQueryAndFragment(t *testing.T) {
 	args := lspTestArgs()
 	value := map[string]any{"uri": "file:///home/user/.cargo/x.rs?q=1#L10"}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 	test.That(t, value["uri"], test.ShouldEqual, "graft://myconn/home/user/.cargo/x@myconn.rs?q=1#L10")
 
-	rewriteLocalRemoteURIs(value, args, true)
+	rewriteForRemote(value, args)
 	test.That(t, value["uri"], test.ShouldEqual, "file:///home/user/.cargo/x.rs?q=1#L10")
 }
 
@@ -270,14 +276,14 @@ func TestRewriteLocalRemoteURIsPrefixBoundary(t *testing.T) {
 	args := lspTestArgs()
 	value := map[string]any{"uri": "file:///home/user/projfoo/src/x.rs"}
 
-	rewriteLocalRemoteURIs(value, args, false)
+	rewriteForLocal(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "graft://myconn/home/user/projfoo/src/x@myconn.rs")
 
 	// Same boundary rule on the way out.
 	value = map[string]any{"uri": "file:///Users/eric/projfoo/src/x.rs"}
 
-	rewriteLocalRemoteURIs(value, args, true)
+	rewriteForRemote(value, args)
 
 	test.That(t, value["uri"], test.ShouldEqual, "file:///Users/eric/projfoo/src/x.rs")
 }
@@ -465,4 +471,224 @@ func TestHandleTextDocumentContentBadParams(t *testing.T) {
 
 	_, err = handleTextDocumentContent(map[string]any{}, args, readFile)
 	test.That(t, err, test.ShouldNotBeNil)
+}
+
+// TestRewriteBothWays rewrites each server value to its local form and back.
+func TestRewriteBothWays(t *testing.T) {
+	args := lspTestArgs()
+	args.Remappings = append(args.Remappings,
+		&graftv1.PathRemapping{FromPrefix: "/Users/eric/proj/data", ToPrefix: "/mnt/data/"})
+
+	for name, tc := range map[string]struct{ remote, local string }{
+		"edits keyed by document": {
+			`{"changes":{"file:///home/user/proj/a.go":[{"newText":"file:///home/user/proj/a.go"}]}}`,
+			`{"changes":{"file:///Users/eric/proj/a.go":[{"newText":"file:///home/user/proj/a.go"}]}}`,
+		},
+		"file rename": {
+			`{"kind":"rename","newUri":"file:///home/user/proj/b.go","oldUri":"file:///home/user/proj/a.go"}`,
+			`{"kind":"rename","newUri":"file:///Users/eric/proj/b.go","oldUri":"file:///Users/eric/proj/a.go"}`,
+		},
+		"watcher patterns": {
+			`[{"globPattern":"/home/user/proj/**"},{"globPattern":{"baseUri":"file:///home/user/proj","pattern":"**"}}]`,
+			`[{"globPattern":"/Users/eric/proj/**"},{"globPattern":{"baseUri":"file:///Users/eric/proj","pattern":"**"}}]`,
+		},
+		"command arguments": {
+			`{"arguments":["file:///home/user/proj/a.go","/home/user/proj",{"URIs":["file:///home/user/proj/b.go"]}]}`,
+			`{"arguments":["file:///Users/eric/proj/a.go","/home/user/proj",{"URIs":["file:///Users/eric/proj/b.go"]}]}`,
+		},
+		"root path": {`{"rootPath":"/home/user/proj"}`, `{"rootPath":"/Users/eric/proj"}`},
+		"most specific remapping": {
+			`{"uri":"file:///mnt/data/x.csv"}`,
+			`{"uri":"file:///Users/eric/proj/data/x.csv"}`,
+		},
+		"numbers beyond float64": {`{"data":18446744073709551615}`, `{"data":18446744073709551615}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, direction := range []struct {
+				rewrite    func(any, lspRewriterArgs) any
+				from, want string
+			}{
+				{rewriteForLocal, tc.remote, tc.local},
+				{rewriteForRemote, tc.local, tc.remote},
+			} {
+				value, err := decodeLSPValue(json.RawMessage(direction.from))
+				test.That(t, err, test.ShouldBeNil)
+
+				encoded, err := encodeLSPValue(direction.rewrite(value, args))
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, string(encoded), test.ShouldEqual, direction.want)
+			}
+		})
+	}
+}
+
+// lspMessages is a [jsonrpc2.Writer] that records messages in their wire form.
+type lspMessages chan string
+
+func (m lspMessages) Write(_ context.Context, msg jsonrpc2.Message) (int64, error) {
+	encoded, err := jsonrpc2.EncodeMessage(msg)
+	m <- string(encoded)
+
+	return int64(len(encoded)), errors.Wrap(err)
+}
+
+func newTestLSPProxy() (*lspProxy, lspMessages, lspMessages) {
+	toServer, toClient := make(lspMessages, 1), make(lspMessages, 1)
+	args := lspTestArgs()
+	args.ClientSupportsContent = boolFlag(false)
+
+	return &lspProxy{
+		args:     args,
+		logger:   slog.New(slog.DiscardHandler),
+		toServer: toServer,
+		toClient: toClient,
+		readFile: func(_ context.Context, path string) (string, error) { return "content of " + path, nil },
+	}, toServer, toClient
+}
+
+func TestLSPProxyMessages(t *testing.T) {
+	proxy, toServer, toClient := newTestLSPProxy()
+
+	// The messages of one session, in order.
+	for _, step := range []struct {
+		handle func(context.Context, jsonrpc2.Message) error
+		msg    string
+		to     lspMessages
+		want   string
+	}{
+		{
+			proxy.handleClientMessage,
+			`{"jsonrpc":"2.0","id":1,"method":"initialize",` +
+				`"params":{"capabilities":{"workspace":{"textDocumentContent":{}}},"processId":42}}`,
+			toServer,
+			`{"jsonrpc":"2.0","id":1,"method":"initialize",` +
+				`"params":{"capabilities":{"workspace":{"textDocumentContent":{}}},"processId":null}}`,
+		},
+		{
+			proxy.handleServerMessage,
+			`{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}`,
+			toClient,
+			`{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentContentProvider":{"schemes":["graft"]},` +
+				`"workspace":{"textDocumentContent":{"schemes":["graft"]}}}}}`,
+		},
+		{
+			// The server cancels its request by the ID that the client saw.
+			proxy.handleServerMessage,
+			`{"jsonrpc":"2.0","id":"s7","method":"workspace/workspaceFolders"}`,
+			toClient,
+			`{"jsonrpc":"2.0","id":"s7","method":"workspace/workspaceFolders"}`,
+		},
+		{
+			proxy.handleClientMessage,
+			`{"jsonrpc":"2.0","id":"s7","result":[{"uri":"file:///Users/eric/proj"}]}`,
+			toServer,
+			`{"jsonrpc":"2.0","id":"s7","result":[{"uri":"file:///home/user/proj"}]}`,
+		},
+		{
+			proxy.handleClientMessage,
+			`{"jsonrpc":"2.0","id":2,"method":"workspace/textDocumentContent","params":{"uri":"graft://myconn/lib/x@myconn.rs"}}`,
+			toClient,
+			`{"jsonrpc":"2.0","id":2,"result":{"text":"content of /lib/x.rs"}}`,
+		},
+		{
+			proxy.handleClientMessage,
+			`{"jsonrpc":"2.0","id":3,"method":"textDocument/willSaveWaitUntil",` +
+				`"params":{"textDocument":{"uri":"graft://myconn/lib/x@myconn.rs"}}}`,
+			toClient,
+			`{"jsonrpc":"2.0","id":3,"result":null}`,
+		},
+		{
+			// Only the initialize response advertises the server's capabilities.
+			proxy.handleServerMessage,
+			`{"jsonrpc":"2.0","id":6,"result":{"capabilities":{}}}`,
+			toClient,
+			`{"jsonrpc":"2.0","id":6,"result":{"capabilities":{}}}`,
+		},
+		{
+			proxy.handleServerMessage,
+			`{"jsonrpc":"2.0","id":4,"error":{"code":-32801,"message":"content modified"}}`,
+			toClient,
+			`{"jsonrpc":"2.0","id":4,"error":{"code":-32801,"message":"content modified"}}`,
+		},
+		{
+			proxy.handleClientMessage,
+			`{"jsonrpc":"2.0","id":5,"method":"shutdown"}`,
+			toServer,
+			`{"jsonrpc":"2.0","id":5,"method":"shutdown"}`,
+		},
+	} {
+		msg, err := jsonrpc2.DecodeMessage([]byte(step.msg))
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, step.handle(t.Context(), msg), test.ShouldBeNil)
+		test.That(t, <-step.to, test.ShouldEqual, step.want)
+	}
+
+	test.That(t, len(toServer), test.ShouldEqual, 0)
+	test.That(t, len(toClient), test.ShouldEqual, 0)
+}
+
+func TestLSPProxyLifetime(t *testing.T) {
+	const message = `{"jsonrpc":"2.0","method":"hello"}`
+
+	// Every server that outlives its client says hello once it is ready for that.
+	hello := fmt.Sprintf(`printf 'Content-Length: %d\r\n\r\n%%s' '%s'; `, len(message), message)
+
+	for name, tc := range map[string]struct {
+		script        string
+		clientStays   bool
+		shutdownGrace time.Duration
+		wantFile      bool
+		wantErr       string
+	}{
+		"client leaves": {
+			script: hello + `cat; touch "$0"`, shutdownGrace: time.Minute, wantFile: true,
+		},
+		"client leaves and server ignores it": {
+			script:        `trap 'touch "$0"; exit' TERM; ` + hello + `while :; do sleep 0.01; done`,
+			shutdownGrace: time.Second, wantFile: true,
+		},
+		"client leaves and server ignores SIGTERM": {
+			script: `trap "" TERM; ` + hello + `exec sleep 600`, shutdownGrace: 10 * time.Millisecond,
+		},
+		"server exits": {
+			script: hello, clientStays: true, shutdownGrace: time.Minute,
+		},
+		"server fails": {
+			script: hello + `exit 3`, clientStays: true, shutdownGrace: time.Minute, wantErr: "exit status 3",
+		},
+		"server writes something else": {
+			script:      hello + `echo oops; exec sleep 600`,
+			clientStays: true, shutdownGrace: 10 * time.Millisecond, wantErr: "invalid header line",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxy, _, toClient := newTestLSPProxy()
+
+			fromClient, clientOut := io.Pipe()
+			defer clientOut.Close()
+
+			received := make(chan string, 1)
+
+			go func() {
+				received <- <-toClient
+
+				if !tc.clientStays {
+					clientOut.Close()
+				}
+			}()
+
+			file := filepath.Join(t.TempDir(), "file")
+			err := proxy.serve(t.Context(), []string{"sh", "-c", tc.script, file}, fromClient, tc.shutdownGrace)
+
+			if tc.wantErr == "" {
+				test.That(t, err, test.ShouldBeNil)
+			} else {
+				test.That(t, err, test.ShouldNotBeNil)
+				test.That(t, err.Error(), test.ShouldContainSubstring, tc.wantErr)
+			}
+
+			test.That(t, <-received, test.ShouldEqual, message)
+			test.That(t, localPathExists(file), test.ShouldEqual, tc.wantFile)
+		})
+	}
 }
