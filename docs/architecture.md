@@ -318,6 +318,37 @@ sequenceDiagram
 
 If a local port is already in use, the forward is marked as a conflict and reported in `graft status`.
 
+## Detached commands
+
+The remote daemon owns the commands it runs (see `pkg/command_registry.go`) and clients come and go. A kept command, which is one started with `graft run -d` or an interactive one, runs under its own small `graft command-holder` process. The holder drains the output and outlives the daemon, and the next daemon adopts it.
+
+```mermaid
+sequenceDiagram
+    participant CLI as graft wait
+    participant Local as Local Daemon
+    participant Remote as Remote Daemon
+    participant Holder as Command holder
+
+    CLI->>Local: WaitCommand (id or name)
+    Local->>Remote: WaitCommand
+    Remote-->>CLI: waiting (id, connection)
+    Note over Local,Remote: While the connection is down, the local daemon sends "unreachable" and asks again
+    Holder->>Remote: exit
+    Remote->>Remote: Save the finished command
+    Remote->>Holder: exit received (the holder ends)
+    Remote-->>CLI: exited (status, last lines, dropped bytes)
+```
+
+**Waiting.** `WaitCommand` is separate from the attach of `RunCommand`: it takes no input, does not become the attached client, and does not end the attachment of another. Nothing polls the command, the remote daemon answers when it exits. The CLI repeats the request with the id and connection from `waiting` when the local daemon restarts.
+
+**Finished commands.** A command that ran without its client stays listed after it ends. The remote daemon saves it with its output in `commands-finished/<id>.json` before it lets the holder go, and loads these files when it starts. It removes the oldest once there are more than 100, and each one 7 days after it ended. Every stream keeps its last 1 MiB, so they take up to a few hundred MiB of memory and 270 MB of disk. A command whose client got its exit status and was there all along is forgotten at once. One whose holder is gone when the daemon starts, usually because the host or container restarted, is saved as finished with an unknown exit status.
+
+**Ids and names.** Without `--to`, the local daemon asks every remote for its commands. It refuses if several have the id or name, or if a remote that does not answer could have the name too. An id is 8 hexadecimal digits, and a remote that claims another one is not believed.
+
+**Missing output.** Output has absolute offsets, so a client that attaches learns where the replay starts, and says how much is missing before it. `exited` carries the same count.
+
+**Older daemons.** A remote daemon without `WaitCommand` or `RemoveCommand` answers "unimplemented", which the local daemon turns into an error that says to update it. A remote daemon that does not know names starts the command without one, and `graft run -d --name` says so.
+
 ## Security model
 
 ### Local and remote daemon sockets
@@ -388,6 +419,9 @@ A known_hosts file or `~/.ssh/config` that exists but cannot be read stops the c
 | `~/.local/state/graft/local/graftd.pid` | Local daemon PID file |
 | `~/.local/state/graft/local/sessions/` | Per-session shim directories and state (see [Session folders](#session-folders)) |
 | `~/.local/state/graft/local/connection_roots` | CWD-to-connection mapping (used internally by the daemon) |
+| `~/.local/state/graft/remote/commands.json` | On the remote: running process groups, for cleanup after a crash |
+| `~/.local/state/graft/remote/commands/` | On the remote: files of running command holders |
+| `~/.local/state/graft/remote/commands-finished/` | On the remote: finished commands with the end of their output, readable by their owner only |
 | `~/.local/state/graft/local/logs/` | Local daemon logs. Each is moved to a `.1` file, replacing the last one, once it passes 2 MiB |
 | `~/.cache/graft/binaries/` | Cached cross-compiled remote daemon binaries |
 

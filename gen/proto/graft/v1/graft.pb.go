@@ -3468,8 +3468,11 @@ type StartCommand struct {
 	// Distinct from connection_name (field 2), which the LOCAL daemon instead
 	// uses to select which Connection should handle an incoming request.
 	OriginConnectionName string `protobuf:"bytes,14,opt,name=origin_connection_name,json=originConnectionName,proto3" json:"origin_connection_name,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// name that identifies the command like its id does; optional. The daemon refuses a name that a running
+	// command has. Of several commands with one name, the name means the running one, or else the newest.
+	Name          string `protobuf:"bytes,15,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartCommand) Reset() {
@@ -3600,11 +3603,18 @@ func (x *StartCommand) GetOriginConnectionName() string {
 	return ""
 }
 
+func (x *StartCommand) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
 // AttachCommand re-attaches a client to a managed command, replaying buffered
 // output from the given absolute offsets.
 type AttachCommand struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
-	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
+	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"` // id or name
 	// connection to route to; optional; searched across connections if unset.
 	// Only meaningful on a local daemon.
 	ConnectionName string `protobuf:"bytes,2,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
@@ -4061,7 +4071,8 @@ type CommandStarted struct {
 	Persistence CommandPersistence `protobuf:"varint,3,opt,name=persistence,proto3,enum=graft.v1.CommandPersistence" json:"persistence,omitempty"`
 	// whether the daemon sending this accepts StdinEOF; clients of one that does
 	// not end stdin by half-closing the stream.
-	AcceptsStdinEof bool `protobuf:"varint,4,opt,name=accepts_stdin_eof,json=acceptsStdinEof,proto3" json:"accepts_stdin_eof,omitempty"`
+	AcceptsStdinEof bool   `protobuf:"varint,4,opt,name=accepts_stdin_eof,json=acceptsStdinEof,proto3" json:"accepts_stdin_eof,omitempty"`
+	Name            string `protobuf:"bytes,5,opt,name=name,proto3" json:"name,omitempty"` // the requested name; empty from a daemon that does not support names
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -4124,6 +4135,13 @@ func (x *CommandStarted) GetAcceptsStdinEof() bool {
 	return false
 }
 
+func (x *CommandStarted) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
 // CommandAttached confirms an attach and reports where output replay begins.
 // Replay offsets may be greater than requested when older output has been
 // evicted from the bounded replay buffer.
@@ -4136,6 +4154,7 @@ type CommandAttached struct {
 	Running            bool                   `protobuf:"varint,5,opt,name=running,proto3" json:"running,omitempty"`                                          // false when the command already exited (replay and exit status follow)
 	Persistence        CommandPersistence     `protobuf:"varint,6,opt,name=persistence,proto3,enum=graft.v1.CommandPersistence" json:"persistence,omitempty"` // see CommandStarted.persistence
 	AcceptsStdinEof    bool                   `protobuf:"varint,7,opt,name=accepts_stdin_eof,json=acceptsStdinEof,proto3" json:"accepts_stdin_eof,omitempty"` // see CommandStarted.accepts_stdin_eof
+	ConnectionName     string                 `protobuf:"bytes,8,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`       // filled in by the local daemon with the resolved connection
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -4217,6 +4236,13 @@ func (x *CommandAttached) GetAcceptsStdinEof() bool {
 		return x.AcceptsStdinEof
 	}
 	return false
+}
+
+func (x *CommandAttached) GetConnectionName() string {
+	if x != nil {
+		return x.ConnectionName
+	}
+	return ""
 }
 
 type RunCommandResponse struct {
@@ -4362,6 +4388,7 @@ type CommandInfo struct {
 	StartedAtUnix  int64                  `protobuf:"varint,8,opt,name=started_at_unix,json=startedAtUnix,proto3" json:"started_at_unix,omitempty"`
 	Attached       bool                   `protobuf:"varint,9,opt,name=attached,proto3" json:"attached,omitempty"`
 	Persistence    CommandPersistence     `protobuf:"varint,10,opt,name=persistence,proto3,enum=graft.v1.CommandPersistence" json:"persistence,omitempty"`
+	Name           string                 `protobuf:"bytes,11,opt,name=name,proto3" json:"name,omitempty"` // see StartCommand.name
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -4466,6 +4493,13 @@ func (x *CommandInfo) GetPersistence() CommandPersistence {
 	return CommandPersistence_COMMAND_PERSISTENCE_UNKNOWN
 }
 
+func (x *CommandInfo) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
 type ListCommandsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// connection to list from; optional; all connections if unset.
@@ -4558,7 +4592,7 @@ func (x *ListCommandsResponse) GetCommands() []*CommandInfo {
 
 type KillCommandRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
-	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
+	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"` // id or name
 	// connection to route to; optional; searched across connections if unset.
 	// Only meaningful on a local daemon.
 	ConnectionName string `protobuf:"bytes,2,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
@@ -4630,8 +4664,7 @@ func (x *KillCommandRequest) GetEscalate() bool {
 
 type KillCommandResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The command had already exited: nothing was signaled and the (now
-	// delivered) record was removed.
+	// The command had already exited, so nothing was signaled.
 	WasExited     bool  `protobuf:"varint,1,opt,name=was_exited,json=wasExited,proto3" json:"was_exited,omitempty"`
 	ExitStatus    int64 `protobuf:"varint,2,opt,name=exit_status,json=exitStatus,proto3" json:"exit_status,omitempty"` // meaningful only when was_exited is true
 	unknownFields protoimpl.UnknownFields
@@ -4684,7 +4717,7 @@ func (x *KillCommandResponse) GetExitStatus() int64 {
 
 type DetachCommandRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
-	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
+	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"` // id or name
 	// connection to route to; optional; searched across connections if unset.
 	// Only meaningful on a local daemon.
 	ConnectionName string `protobuf:"bytes,2,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
@@ -4780,6 +4813,447 @@ func (x *DetachCommandResponse) GetWasAttached() bool {
 	return false
 }
 
+type WaitCommandRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"` // id or name
+	// connection to route to; optional; searched across connections if unset.
+	// Only meaningful on a local daemon.
+	ConnectionName string `protobuf:"bytes,2,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
+	TailLines      int64  `protobuf:"varint,3,opt,name=tail_lines,json=tailLines,proto3" json:"tail_lines,omitempty"` // how many of the last lines of stdout and of stderr to return
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *WaitCommandRequest) Reset() {
+	*x = WaitCommandRequest{}
+	mi := &file_graft_v1_graft_proto_msgTypes[79]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WaitCommandRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WaitCommandRequest) ProtoMessage() {}
+
+func (x *WaitCommandRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_graft_v1_graft_proto_msgTypes[79]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WaitCommandRequest.ProtoReflect.Descriptor instead.
+func (*WaitCommandRequest) Descriptor() ([]byte, []int) {
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{79}
+}
+
+func (x *WaitCommandRequest) GetCommandId() string {
+	if x != nil {
+		return x.CommandId
+	}
+	return ""
+}
+
+func (x *WaitCommandRequest) GetConnectionName() string {
+	if x != nil {
+		return x.ConnectionName
+	}
+	return ""
+}
+
+func (x *WaitCommandRequest) GetTailLines() int64 {
+	if x != nil {
+		return x.TailLines
+	}
+	return 0
+}
+
+type WaitCommandResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Data:
+	//
+	//	*WaitCommandResponse_Waiting
+	//	*WaitCommandResponse_Unreachable
+	//	*WaitCommandResponse_Exited
+	Data          isWaitCommandResponse_Data `protobuf_oneof:"data"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WaitCommandResponse) Reset() {
+	*x = WaitCommandResponse{}
+	mi := &file_graft_v1_graft_proto_msgTypes[80]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WaitCommandResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WaitCommandResponse) ProtoMessage() {}
+
+func (x *WaitCommandResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_graft_v1_graft_proto_msgTypes[80]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WaitCommandResponse.ProtoReflect.Descriptor instead.
+func (*WaitCommandResponse) Descriptor() ([]byte, []int) {
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{80}
+}
+
+func (x *WaitCommandResponse) GetData() isWaitCommandResponse_Data {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *WaitCommandResponse) GetWaiting() *CommandWaiting {
+	if x != nil {
+		if x, ok := x.Data.(*WaitCommandResponse_Waiting); ok {
+			return x.Waiting
+		}
+	}
+	return nil
+}
+
+func (x *WaitCommandResponse) GetUnreachable() *CommandUnreachable {
+	if x != nil {
+		if x, ok := x.Data.(*WaitCommandResponse_Unreachable); ok {
+			return x.Unreachable
+		}
+	}
+	return nil
+}
+
+func (x *WaitCommandResponse) GetExited() *CommandExited {
+	if x != nil {
+		if x, ok := x.Data.(*WaitCommandResponse_Exited); ok {
+			return x.Exited
+		}
+	}
+	return nil
+}
+
+type isWaitCommandResponse_Data interface {
+	isWaitCommandResponse_Data()
+}
+
+type WaitCommandResponse_Waiting struct {
+	Waiting *CommandWaiting `protobuf:"bytes,1,opt,name=waiting,proto3,oneof"`
+}
+
+type WaitCommandResponse_Unreachable struct {
+	Unreachable *CommandUnreachable `protobuf:"bytes,2,opt,name=unreachable,proto3,oneof"`
+}
+
+type WaitCommandResponse_Exited struct {
+	Exited *CommandExited `protobuf:"bytes,3,opt,name=exited,proto3,oneof"` // the last message
+}
+
+func (*WaitCommandResponse_Waiting) isWaitCommandResponse_Data() {}
+
+func (*WaitCommandResponse_Unreachable) isWaitCommandResponse_Data() {}
+
+func (*WaitCommandResponse_Exited) isWaitCommandResponse_Data() {}
+
+// CommandWaiting says the command was found, and is sent again when it was found after CommandUnreachable.
+type CommandWaiting struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	CommandId      string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`                // the id, also when the request had a name
+	ConnectionName string                 `protobuf:"bytes,2,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"` // filled in by the local daemon
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *CommandWaiting) Reset() {
+	*x = CommandWaiting{}
+	mi := &file_graft_v1_graft_proto_msgTypes[81]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommandWaiting) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommandWaiting) ProtoMessage() {}
+
+func (x *CommandWaiting) ProtoReflect() protoreflect.Message {
+	mi := &file_graft_v1_graft_proto_msgTypes[81]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommandWaiting.ProtoReflect.Descriptor instead.
+func (*CommandWaiting) Descriptor() ([]byte, []int) {
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{81}
+}
+
+func (x *CommandWaiting) GetCommandId() string {
+	if x != nil {
+		return x.CommandId
+	}
+	return ""
+}
+
+func (x *CommandWaiting) GetConnectionName() string {
+	if x != nil {
+		return x.ConnectionName
+	}
+	return ""
+}
+
+// CommandUnreachable says that a local daemon cannot reach the remote daemon now and keeps trying.
+type CommandUnreachable struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ConnectionName string                 `protobuf:"bytes,1,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
+	Reason         string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *CommandUnreachable) Reset() {
+	*x = CommandUnreachable{}
+	mi := &file_graft_v1_graft_proto_msgTypes[82]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommandUnreachable) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommandUnreachable) ProtoMessage() {}
+
+func (x *CommandUnreachable) ProtoReflect() protoreflect.Message {
+	mi := &file_graft_v1_graft_proto_msgTypes[82]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommandUnreachable.ProtoReflect.Descriptor instead.
+func (*CommandUnreachable) Descriptor() ([]byte, []int) {
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{82}
+}
+
+func (x *CommandUnreachable) GetConnectionName() string {
+	if x != nil {
+		return x.ConnectionName
+	}
+	return ""
+}
+
+func (x *CommandUnreachable) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type CommandExited struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ExitStatus int64                  `protobuf:"varint,1,opt,name=exit_status,json=exitStatus,proto3" json:"exit_status,omitempty"` // meaningful only when error is empty
+	Error      string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`                              // why the exit status is not known
+	StdoutTail []byte                 `protobuf:"bytes,3,opt,name=stdout_tail,json=stdoutTail,proto3" json:"stdout_tail,omitempty"`
+	StderrTail []byte                 `protobuf:"bytes,4,opt,name=stderr_tail,json=stderrTail,proto3" json:"stderr_tail,omitempty"`
+	// bytes missing from the start of the output, because the daemon keeps only the end of it
+	StdoutDropped uint64 `protobuf:"varint,5,opt,name=stdout_dropped,json=stdoutDropped,proto3" json:"stdout_dropped,omitempty"`
+	StderrDropped uint64 `protobuf:"varint,6,opt,name=stderr_dropped,json=stderrDropped,proto3" json:"stderr_dropped,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CommandExited) Reset() {
+	*x = CommandExited{}
+	mi := &file_graft_v1_graft_proto_msgTypes[83]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommandExited) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommandExited) ProtoMessage() {}
+
+func (x *CommandExited) ProtoReflect() protoreflect.Message {
+	mi := &file_graft_v1_graft_proto_msgTypes[83]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommandExited.ProtoReflect.Descriptor instead.
+func (*CommandExited) Descriptor() ([]byte, []int) {
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{83}
+}
+
+func (x *CommandExited) GetExitStatus() int64 {
+	if x != nil {
+		return x.ExitStatus
+	}
+	return 0
+}
+
+func (x *CommandExited) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *CommandExited) GetStdoutTail() []byte {
+	if x != nil {
+		return x.StdoutTail
+	}
+	return nil
+}
+
+func (x *CommandExited) GetStderrTail() []byte {
+	if x != nil {
+		return x.StderrTail
+	}
+	return nil
+}
+
+func (x *CommandExited) GetStdoutDropped() uint64 {
+	if x != nil {
+		return x.StdoutDropped
+	}
+	return 0
+}
+
+func (x *CommandExited) GetStderrDropped() uint64 {
+	if x != nil {
+		return x.StderrDropped
+	}
+	return 0
+}
+
+type RemoveCommandRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	CommandId string                 `protobuf:"bytes,1,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"` // id or name
+	// connection to route to; optional; searched across connections if unset.
+	// Only meaningful on a local daemon.
+	ConnectionName string `protobuf:"bytes,2,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *RemoveCommandRequest) Reset() {
+	*x = RemoveCommandRequest{}
+	mi := &file_graft_v1_graft_proto_msgTypes[84]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveCommandRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveCommandRequest) ProtoMessage() {}
+
+func (x *RemoveCommandRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_graft_v1_graft_proto_msgTypes[84]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveCommandRequest.ProtoReflect.Descriptor instead.
+func (*RemoveCommandRequest) Descriptor() ([]byte, []int) {
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{84}
+}
+
+func (x *RemoveCommandRequest) GetCommandId() string {
+	if x != nil {
+		return x.CommandId
+	}
+	return ""
+}
+
+func (x *RemoveCommandRequest) GetConnectionName() string {
+	if x != nil {
+		return x.ConnectionName
+	}
+	return ""
+}
+
+type RemoveCommandResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveCommandResponse) Reset() {
+	*x = RemoveCommandResponse{}
+	mi := &file_graft_v1_graft_proto_msgTypes[85]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveCommandResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveCommandResponse) ProtoMessage() {}
+
+func (x *RemoveCommandResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_graft_v1_graft_proto_msgTypes[85]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveCommandResponse.ProtoReflect.Descriptor instead.
+func (*RemoveCommandResponse) Descriptor() ([]byte, []int) {
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{85}
+}
+
 // PortInfo describes a single listening port detected on the remote.
 type PortInfo struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -4792,7 +5266,7 @@ type PortInfo struct {
 
 func (x *PortInfo) Reset() {
 	*x = PortInfo{}
-	mi := &file_graft_v1_graft_proto_msgTypes[79]
+	mi := &file_graft_v1_graft_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4804,7 +5278,7 @@ func (x *PortInfo) String() string {
 func (*PortInfo) ProtoMessage() {}
 
 func (x *PortInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[79]
+	mi := &file_graft_v1_graft_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4817,7 +5291,7 @@ func (x *PortInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PortInfo.ProtoReflect.Descriptor instead.
 func (*PortInfo) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{79}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *PortInfo) GetPort() uint32 {
@@ -4849,7 +5323,7 @@ type WatchPortsRequest struct {
 
 func (x *WatchPortsRequest) Reset() {
 	*x = WatchPortsRequest{}
-	mi := &file_graft_v1_graft_proto_msgTypes[80]
+	mi := &file_graft_v1_graft_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4861,7 +5335,7 @@ func (x *WatchPortsRequest) String() string {
 func (*WatchPortsRequest) ProtoMessage() {}
 
 func (x *WatchPortsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[80]
+	mi := &file_graft_v1_graft_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4874,7 +5348,7 @@ func (x *WatchPortsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchPortsRequest.ProtoReflect.Descriptor instead.
 func (*WatchPortsRequest) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{80}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{87}
 }
 
 // WatchPortsResponse carries a full snapshot of all listening ports each time
@@ -4888,7 +5362,7 @@ type WatchPortsResponse struct {
 
 func (x *WatchPortsResponse) Reset() {
 	*x = WatchPortsResponse{}
-	mi := &file_graft_v1_graft_proto_msgTypes[81]
+	mi := &file_graft_v1_graft_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4900,7 +5374,7 @@ func (x *WatchPortsResponse) String() string {
 func (*WatchPortsResponse) ProtoMessage() {}
 
 func (x *WatchPortsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[81]
+	mi := &file_graft_v1_graft_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4913,7 +5387,7 @@ func (x *WatchPortsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchPortsResponse.ProtoReflect.Descriptor instead.
 func (*WatchPortsResponse) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{81}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *WatchPortsResponse) GetPorts() []*PortInfo {
@@ -4939,7 +5413,7 @@ type ForwardPortRequest struct {
 
 func (x *ForwardPortRequest) Reset() {
 	*x = ForwardPortRequest{}
-	mi := &file_graft_v1_graft_proto_msgTypes[82]
+	mi := &file_graft_v1_graft_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4951,7 +5425,7 @@ func (x *ForwardPortRequest) String() string {
 func (*ForwardPortRequest) ProtoMessage() {}
 
 func (x *ForwardPortRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[82]
+	mi := &file_graft_v1_graft_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4964,7 +5438,7 @@ func (x *ForwardPortRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardPortRequest.ProtoReflect.Descriptor instead.
 func (*ForwardPortRequest) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{82}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *ForwardPortRequest) GetData() isForwardPortRequest_Data {
@@ -5020,7 +5494,7 @@ type ForwardPortStart struct {
 
 func (x *ForwardPortStart) Reset() {
 	*x = ForwardPortStart{}
-	mi := &file_graft_v1_graft_proto_msgTypes[83]
+	mi := &file_graft_v1_graft_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5032,7 +5506,7 @@ func (x *ForwardPortStart) String() string {
 func (*ForwardPortStart) ProtoMessage() {}
 
 func (x *ForwardPortStart) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[83]
+	mi := &file_graft_v1_graft_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5045,7 +5519,7 @@ func (x *ForwardPortStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardPortStart.ProtoReflect.Descriptor instead.
 func (*ForwardPortStart) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{83}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *ForwardPortStart) GetPort() uint32 {
@@ -5079,7 +5553,7 @@ type ForwardPortResponse struct {
 
 func (x *ForwardPortResponse) Reset() {
 	*x = ForwardPortResponse{}
-	mi := &file_graft_v1_graft_proto_msgTypes[84]
+	mi := &file_graft_v1_graft_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5091,7 +5565,7 @@ func (x *ForwardPortResponse) String() string {
 func (*ForwardPortResponse) ProtoMessage() {}
 
 func (x *ForwardPortResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[84]
+	mi := &file_graft_v1_graft_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5104,7 +5578,7 @@ func (x *ForwardPortResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardPortResponse.ProtoReflect.Descriptor instead.
 func (*ForwardPortResponse) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{84}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *ForwardPortResponse) GetPayload() []byte {
@@ -5124,7 +5598,7 @@ type SessionPinConnectionRequest struct {
 
 func (x *SessionPinConnectionRequest) Reset() {
 	*x = SessionPinConnectionRequest{}
-	mi := &file_graft_v1_graft_proto_msgTypes[85]
+	mi := &file_graft_v1_graft_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5136,7 +5610,7 @@ func (x *SessionPinConnectionRequest) String() string {
 func (*SessionPinConnectionRequest) ProtoMessage() {}
 
 func (x *SessionPinConnectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[85]
+	mi := &file_graft_v1_graft_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5149,7 +5623,7 @@ func (x *SessionPinConnectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionPinConnectionRequest.ProtoReflect.Descriptor instead.
 func (*SessionPinConnectionRequest) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{85}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *SessionPinConnectionRequest) GetPid() uint64 {
@@ -5175,7 +5649,7 @@ type SessionPinConnectionResponse struct {
 
 func (x *SessionPinConnectionResponse) Reset() {
 	*x = SessionPinConnectionResponse{}
-	mi := &file_graft_v1_graft_proto_msgTypes[86]
+	mi := &file_graft_v1_graft_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5187,7 +5661,7 @@ func (x *SessionPinConnectionResponse) String() string {
 func (*SessionPinConnectionResponse) ProtoMessage() {}
 
 func (x *SessionPinConnectionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[86]
+	mi := &file_graft_v1_graft_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5200,7 +5674,7 @@ func (x *SessionPinConnectionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionPinConnectionResponse.ProtoReflect.Descriptor instead.
 func (*SessionPinConnectionResponse) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{86}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *SessionPinConnectionResponse) GetConnectionName() string {
@@ -5222,7 +5696,7 @@ type ExplicitPortForwardSpec struct {
 
 func (x *ExplicitPortForwardSpec) Reset() {
 	*x = ExplicitPortForwardSpec{}
-	mi := &file_graft_v1_graft_proto_msgTypes[87]
+	mi := &file_graft_v1_graft_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5234,7 +5708,7 @@ func (x *ExplicitPortForwardSpec) String() string {
 func (*ExplicitPortForwardSpec) ProtoMessage() {}
 
 func (x *ExplicitPortForwardSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[87]
+	mi := &file_graft_v1_graft_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5247,7 +5721,7 @@ func (x *ExplicitPortForwardSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExplicitPortForwardSpec.ProtoReflect.Descriptor instead.
 func (*ExplicitPortForwardSpec) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{87}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *ExplicitPortForwardSpec) GetRemotePort() uint32 {
@@ -5281,7 +5755,7 @@ type AddPortForwardsRequest struct {
 
 func (x *AddPortForwardsRequest) Reset() {
 	*x = AddPortForwardsRequest{}
-	mi := &file_graft_v1_graft_proto_msgTypes[88]
+	mi := &file_graft_v1_graft_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5293,7 +5767,7 @@ func (x *AddPortForwardsRequest) String() string {
 func (*AddPortForwardsRequest) ProtoMessage() {}
 
 func (x *AddPortForwardsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[88]
+	mi := &file_graft_v1_graft_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5306,7 +5780,7 @@ func (x *AddPortForwardsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddPortForwardsRequest.ProtoReflect.Descriptor instead.
 func (*AddPortForwardsRequest) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{88}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *AddPortForwardsRequest) GetConnectionName() string {
@@ -5331,7 +5805,7 @@ type AddPortForwardsResponse struct {
 
 func (x *AddPortForwardsResponse) Reset() {
 	*x = AddPortForwardsResponse{}
-	mi := &file_graft_v1_graft_proto_msgTypes[89]
+	mi := &file_graft_v1_graft_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5343,7 +5817,7 @@ func (x *AddPortForwardsResponse) String() string {
 func (*AddPortForwardsResponse) ProtoMessage() {}
 
 func (x *AddPortForwardsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[89]
+	mi := &file_graft_v1_graft_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5356,7 +5830,7 @@ func (x *AddPortForwardsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddPortForwardsResponse.ProtoReflect.Descriptor instead.
 func (*AddPortForwardsResponse) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{89}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{96}
 }
 
 type RemovePortForwardsRequest struct {
@@ -5369,7 +5843,7 @@ type RemovePortForwardsRequest struct {
 
 func (x *RemovePortForwardsRequest) Reset() {
 	*x = RemovePortForwardsRequest{}
-	mi := &file_graft_v1_graft_proto_msgTypes[90]
+	mi := &file_graft_v1_graft_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5381,7 +5855,7 @@ func (x *RemovePortForwardsRequest) String() string {
 func (*RemovePortForwardsRequest) ProtoMessage() {}
 
 func (x *RemovePortForwardsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[90]
+	mi := &file_graft_v1_graft_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5394,7 +5868,7 @@ func (x *RemovePortForwardsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemovePortForwardsRequest.ProtoReflect.Descriptor instead.
 func (*RemovePortForwardsRequest) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{90}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *RemovePortForwardsRequest) GetConnectionName() string {
@@ -5421,7 +5895,7 @@ type RemovePortForwardsResponse struct {
 
 func (x *RemovePortForwardsResponse) Reset() {
 	*x = RemovePortForwardsResponse{}
-	mi := &file_graft_v1_graft_proto_msgTypes[91]
+	mi := &file_graft_v1_graft_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5433,7 +5907,7 @@ func (x *RemovePortForwardsResponse) String() string {
 func (*RemovePortForwardsResponse) ProtoMessage() {}
 
 func (x *RemovePortForwardsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[91]
+	mi := &file_graft_v1_graft_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5446,7 +5920,7 @@ func (x *RemovePortForwardsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemovePortForwardsResponse.ProtoReflect.Descriptor instead.
 func (*RemovePortForwardsResponse) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{91}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *RemovePortForwardsResponse) GetAutoDetectedPorts() []*ExplicitPortForwardSpec {
@@ -5471,7 +5945,7 @@ type PortForwardStatus struct {
 
 func (x *PortForwardStatus) Reset() {
 	*x = PortForwardStatus{}
-	mi := &file_graft_v1_graft_proto_msgTypes[92]
+	mi := &file_graft_v1_graft_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5483,7 +5957,7 @@ func (x *PortForwardStatus) String() string {
 func (*PortForwardStatus) ProtoMessage() {}
 
 func (x *PortForwardStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_graft_v1_graft_proto_msgTypes[92]
+	mi := &file_graft_v1_graft_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5496,7 +5970,7 @@ func (x *PortForwardStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PortForwardStatus.ProtoReflect.Descriptor instead.
 func (*PortForwardStatus) Descriptor() ([]byte, []int) {
-	return file_graft_v1_graft_proto_rawDescGZIP(), []int{92}
+	return file_graft_v1_graft_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *PortForwardStatus) GetRemotePort() uint32 {
@@ -5779,7 +6253,7 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x14destination_commands\x18\x01 \x03(\v2A.graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntryR\x13destinationCommands\x1ad\n" +
 	"\x18DestinationCommandsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x122\n" +
-	"\x05value\x18\x02 \x01(\v2\x1c.graft.v1.CommandForwardingsR\x05value:\x028\x01\"\xea\x03\n" +
+	"\x05value\x18\x02 \x01(\v2\x1c.graft.v1.CommandForwardingsR\x05value:\x028\x01\"\xfe\x03\n" +
 	"\fStartCommand\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\x04R\x03pid\x12'\n" +
 	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\x12\x10\n" +
@@ -5795,7 +6269,8 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x0fredirect_stdout\x18\v \x01(\bR\x0eredirectStdout\x12'\n" +
 	"\x0fredirect_stderr\x18\f \x01(\bR\x0eredirectStderr\x12>\n" +
 	"\vpersistence\x18\r \x01(\x0e2\x1c.graft.v1.CommandPersistenceR\vpersistence\x124\n" +
-	"\x16origin_connection_name\x18\x0e \x01(\tR\x14originConnectionName\"\xa1\x01\n" +
+	"\x16origin_connection_name\x18\x0e \x01(\tR\x14originConnectionName\x12\x12\n" +
+	"\x04name\x18\x0f \x01(\tR\x04name\"\xa1\x01\n" +
 	"\rAttachCommand\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
@@ -5823,13 +6298,14 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\tstdin_eof\x18\b \x01(\v2\x12.graft.v1.StdinEOFH\x00R\bstdinEofB\x06\n" +
 	"\x04data\"\n" +
 	"\n" +
-	"\bStdinEOF\"\xc4\x01\n" +
+	"\bStdinEOF\"\xd8\x01\n" +
 	"\x0eCommandStarted\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
 	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\x12>\n" +
 	"\vpersistence\x18\x03 \x01(\x0e2\x1c.graft.v1.CommandPersistenceR\vpersistence\x12*\n" +
-	"\x11accepts_stdin_eof\x18\x04 \x01(\bR\x0facceptsStdinEof\"\xac\x02\n" +
+	"\x11accepts_stdin_eof\x18\x04 \x01(\bR\x0facceptsStdinEof\x12\x12\n" +
+	"\x04name\x18\x05 \x01(\tR\x04name\"\xd5\x02\n" +
 	"\x0fCommandAttached\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12\x10\n" +
@@ -5838,7 +6314,8 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x14stderr_replay_offset\x18\x04 \x01(\x04R\x12stderrReplayOffset\x12\x18\n" +
 	"\arunning\x18\x05 \x01(\bR\arunning\x12>\n" +
 	"\vpersistence\x18\x06 \x01(\x0e2\x1c.graft.v1.CommandPersistenceR\vpersistence\x12*\n" +
-	"\x11accepts_stdin_eof\x18\a \x01(\bR\x0facceptsStdinEof\"\xe2\x01\n" +
+	"\x11accepts_stdin_eof\x18\a \x01(\bR\x0facceptsStdinEof\x12'\n" +
+	"\x0fconnection_name\x18\b \x01(\tR\x0econnectionName\"\xe2\x01\n" +
 	"\x12RunCommandResponse\x12\x18\n" +
 	"\x06stdout\x18\x01 \x01(\fH\x00R\x06stdout\x12\x18\n" +
 	"\x06stderr\x18\x02 \x01(\fH\x00R\x06stderr\x12!\n" +
@@ -5846,7 +6323,7 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"exitStatus\x124\n" +
 	"\astarted\x18\x04 \x01(\v2\x18.graft.v1.CommandStartedH\x00R\astarted\x127\n" +
 	"\battached\x18\x05 \x01(\v2\x19.graft.v1.CommandAttachedH\x00R\battachedB\x06\n" +
-	"\x04data\"\xd2\x02\n" +
+	"\x04data\"\xe6\x02\n" +
 	"\vCommandInfo\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
@@ -5860,7 +6337,8 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x0fstarted_at_unix\x18\b \x01(\x03R\rstartedAtUnix\x12\x1a\n" +
 	"\battached\x18\t \x01(\bR\battached\x12>\n" +
 	"\vpersistence\x18\n" +
-	" \x01(\x0e2\x1c.graft.v1.CommandPersistenceR\vpersistence\">\n" +
+	" \x01(\x0e2\x1c.graft.v1.CommandPersistenceR\vpersistence\x12\x12\n" +
+	"\x04name\x18\v \x01(\tR\x04name\">\n" +
 	"\x13ListCommandsRequest\x12'\n" +
 	"\x0fconnection_name\x18\x01 \x01(\tR\x0econnectionName\"I\n" +
 	"\x14ListCommandsResponse\x121\n" +
@@ -5881,7 +6359,40 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
 	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\":\n" +
 	"\x15DetachCommandResponse\x12!\n" +
-	"\fwas_attached\x18\x01 \x01(\bR\vwasAttached\"N\n" +
+	"\fwas_attached\x18\x01 \x01(\bR\vwasAttached\"{\n" +
+	"\x12WaitCommandRequest\x12\x1d\n" +
+	"\n" +
+	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
+	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\x12\x1d\n" +
+	"\n" +
+	"tail_lines\x18\x03 \x01(\x03R\ttailLines\"\xc8\x01\n" +
+	"\x13WaitCommandResponse\x124\n" +
+	"\awaiting\x18\x01 \x01(\v2\x18.graft.v1.CommandWaitingH\x00R\awaiting\x12@\n" +
+	"\vunreachable\x18\x02 \x01(\v2\x1c.graft.v1.CommandUnreachableH\x00R\vunreachable\x121\n" +
+	"\x06exited\x18\x03 \x01(\v2\x17.graft.v1.CommandExitedH\x00R\x06exitedB\x06\n" +
+	"\x04data\"X\n" +
+	"\x0eCommandWaiting\x12\x1d\n" +
+	"\n" +
+	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
+	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\"U\n" +
+	"\x12CommandUnreachable\x12'\n" +
+	"\x0fconnection_name\x18\x01 \x01(\tR\x0econnectionName\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xd6\x01\n" +
+	"\rCommandExited\x12\x1f\n" +
+	"\vexit_status\x18\x01 \x01(\x03R\n" +
+	"exitStatus\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x1f\n" +
+	"\vstdout_tail\x18\x03 \x01(\fR\n" +
+	"stdoutTail\x12\x1f\n" +
+	"\vstderr_tail\x18\x04 \x01(\fR\n" +
+	"stderrTail\x12%\n" +
+	"\x0estdout_dropped\x18\x05 \x01(\x04R\rstdoutDropped\x12%\n" +
+	"\x0estderr_dropped\x18\x06 \x01(\x04R\rstderrDropped\"^\n" +
+	"\x14RemoveCommandRequest\x12\x1d\n" +
+	"\n" +
+	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
+	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\"\x17\n" +
+	"\x15RemoveCommandResponse\"N\n" +
 	"\bPortInfo\x12\x12\n" +
 	"\x04port\x18\x01 \x01(\rR\x04port\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x1a\n" +
@@ -5938,7 +6449,7 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x12CommandPersistence\x12\x1f\n" +
 	"\x1bCOMMAND_PERSISTENCE_UNKNOWN\x10\x00\x12\x1c\n" +
 	"\x18COMMAND_PERSISTENCE_KEEP\x10\x01\x12\x1c\n" +
-	"\x18COMMAND_PERSISTENCE_KILL\x10\x022\x82\x1b\n" +
+	"\x18COMMAND_PERSISTENCE_KILL\x10\x022\xa6\x1c\n" +
 	"\fGraftService\x12=\n" +
 	"\x06Status\x12\x17.graft.v1.StatusRequest\x1a\x18.graft.v1.StatusResponse\"\x00\x127\n" +
 	"\x04Ping\x12\x15.graft.v1.PingRequest\x1a\x16.graft.v1.PingResponse\"\x00\x12C\n" +
@@ -5976,7 +6487,9 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"RunCommand\x12\x1b.graft.v1.RunCommandRequest\x1a\x1c.graft.v1.RunCommandResponse\"\x00(\x010\x01\x12O\n" +
 	"\fListCommands\x12\x1d.graft.v1.ListCommandsRequest\x1a\x1e.graft.v1.ListCommandsResponse\"\x00\x12L\n" +
 	"\vKillCommand\x12\x1c.graft.v1.KillCommandRequest\x1a\x1d.graft.v1.KillCommandResponse\"\x00\x12R\n" +
-	"\rDetachCommand\x12\x1e.graft.v1.DetachCommandRequest\x1a\x1f.graft.v1.DetachCommandResponse\"\x00B\x88\x01\n" +
+	"\rDetachCommand\x12\x1e.graft.v1.DetachCommandRequest\x1a\x1f.graft.v1.DetachCommandResponse\"\x00\x12N\n" +
+	"\vWaitCommand\x12\x1c.graft.v1.WaitCommandRequest\x1a\x1d.graft.v1.WaitCommandResponse\"\x000\x01\x12R\n" +
+	"\rRemoveCommand\x12\x1e.graft.v1.RemoveCommandRequest\x1a\x1f.graft.v1.RemoveCommandResponse\"\x00B\x88\x01\n" +
 	"\fcom.graft.v1B\n" +
 	"GraftProtoP\x01Z+github.com/edaniels/graft/gen/proto/graftv1\xa2\x02\x03GXX\xaa\x02\bGraft.V1\xca\x02\bGraft\\V1\xe2\x02\x14Graft\\V1\\GPBMetadata\xea\x02\tGraft::V1b\x06proto3"
 
@@ -5993,7 +6506,7 @@ func file_graft_v1_graft_proto_rawDescGZIP() []byte {
 }
 
 var file_graft_v1_graft_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_graft_v1_graft_proto_msgTypes = make([]protoimpl.MessageInfo, 96)
+var file_graft_v1_graft_proto_msgTypes = make([]protoimpl.MessageInfo, 103)
 var file_graft_v1_graft_proto_goTypes = []any{
 	(ConnectionState)(0),                            // 0: graft.v1.ConnectionState
 	(CommandPersistence)(0),                         // 1: graft.v1.CommandPersistence
@@ -6076,135 +6589,149 @@ var file_graft_v1_graft_proto_goTypes = []any{
 	(*KillCommandResponse)(nil),                     // 78: graft.v1.KillCommandResponse
 	(*DetachCommandRequest)(nil),                    // 79: graft.v1.DetachCommandRequest
 	(*DetachCommandResponse)(nil),                   // 80: graft.v1.DetachCommandResponse
-	(*PortInfo)(nil),                                // 81: graft.v1.PortInfo
-	(*WatchPortsRequest)(nil),                       // 82: graft.v1.WatchPortsRequest
-	(*WatchPortsResponse)(nil),                      // 83: graft.v1.WatchPortsResponse
-	(*ForwardPortRequest)(nil),                      // 84: graft.v1.ForwardPortRequest
-	(*ForwardPortStart)(nil),                        // 85: graft.v1.ForwardPortStart
-	(*ForwardPortResponse)(nil),                     // 86: graft.v1.ForwardPortResponse
-	(*SessionPinConnectionRequest)(nil),             // 87: graft.v1.SessionPinConnectionRequest
-	(*SessionPinConnectionResponse)(nil),            // 88: graft.v1.SessionPinConnectionResponse
-	(*ExplicitPortForwardSpec)(nil),                 // 89: graft.v1.ExplicitPortForwardSpec
-	(*AddPortForwardsRequest)(nil),                  // 90: graft.v1.AddPortForwardsRequest
-	(*AddPortForwardsResponse)(nil),                 // 91: graft.v1.AddPortForwardsResponse
-	(*RemovePortForwardsRequest)(nil),               // 92: graft.v1.RemovePortForwardsRequest
-	(*RemovePortForwardsResponse)(nil),              // 93: graft.v1.RemovePortForwardsResponse
-	(*PortForwardStatus)(nil),                       // 94: graft.v1.PortForwardStatus
-	nil,                                             // 95: graft.v1.ListConnectionsResponse.ConnectionsEntry
-	nil,                                             // 96: graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry
-	nil,                                             // 97: graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry
-	(*durationpb.Duration)(nil),                     // 98: google.protobuf.Duration
+	(*WaitCommandRequest)(nil),                      // 81: graft.v1.WaitCommandRequest
+	(*WaitCommandResponse)(nil),                     // 82: graft.v1.WaitCommandResponse
+	(*CommandWaiting)(nil),                          // 83: graft.v1.CommandWaiting
+	(*CommandUnreachable)(nil),                      // 84: graft.v1.CommandUnreachable
+	(*CommandExited)(nil),                           // 85: graft.v1.CommandExited
+	(*RemoveCommandRequest)(nil),                    // 86: graft.v1.RemoveCommandRequest
+	(*RemoveCommandResponse)(nil),                   // 87: graft.v1.RemoveCommandResponse
+	(*PortInfo)(nil),                                // 88: graft.v1.PortInfo
+	(*WatchPortsRequest)(nil),                       // 89: graft.v1.WatchPortsRequest
+	(*WatchPortsResponse)(nil),                      // 90: graft.v1.WatchPortsResponse
+	(*ForwardPortRequest)(nil),                      // 91: graft.v1.ForwardPortRequest
+	(*ForwardPortStart)(nil),                        // 92: graft.v1.ForwardPortStart
+	(*ForwardPortResponse)(nil),                     // 93: graft.v1.ForwardPortResponse
+	(*SessionPinConnectionRequest)(nil),             // 94: graft.v1.SessionPinConnectionRequest
+	(*SessionPinConnectionResponse)(nil),            // 95: graft.v1.SessionPinConnectionResponse
+	(*ExplicitPortForwardSpec)(nil),                 // 96: graft.v1.ExplicitPortForwardSpec
+	(*AddPortForwardsRequest)(nil),                  // 97: graft.v1.AddPortForwardsRequest
+	(*AddPortForwardsResponse)(nil),                 // 98: graft.v1.AddPortForwardsResponse
+	(*RemovePortForwardsRequest)(nil),               // 99: graft.v1.RemovePortForwardsRequest
+	(*RemovePortForwardsResponse)(nil),              // 100: graft.v1.RemovePortForwardsResponse
+	(*PortForwardStatus)(nil),                       // 101: graft.v1.PortForwardStatus
+	nil,                                             // 102: graft.v1.ListConnectionsResponse.ConnectionsEntry
+	nil,                                             // 103: graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry
+	nil,                                             // 104: graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry
+	(*durationpb.Duration)(nil),                     // 105: google.protobuf.Duration
 }
 var file_graft_v1_graft_proto_depIdxs = []int32{
-	2,  // 0: graft.v1.StatusResponse.version_info:type_name -> graft.v1.VersionInfo
-	98, // 1: graft.v1.StatusResponse.uptime:type_name -> google.protobuf.Duration
-	14, // 2: graft.v1.SyncStatus.conflicts:type_name -> graft.v1.SyncConflict
-	15, // 3: graft.v1.SyncStatus.problems:type_name -> graft.v1.SyncProblem
-	13, // 4: graft.v1.SyncStatus.staging_progress:type_name -> graft.v1.SyncStagingProgress
-	0,  // 5: graft.v1.ConnectionStatus.state:type_name -> graft.v1.ConnectionState
-	16, // 6: graft.v1.ConnectionStatus.sync_statuses:type_name -> graft.v1.SyncStatus
-	94, // 7: graft.v1.ConnectionStatus.port_forward_statuses:type_name -> graft.v1.PortForwardStatus
-	95, // 8: graft.v1.ListConnectionsResponse.connections:type_name -> graft.v1.ListConnectionsResponse.ConnectionsEntry
-	96, // 9: graft.v1.DiscoverCommandsResponse.commands_by_directory:type_name -> graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry
-	58, // 10: graft.v1.SessionSelectConnectionResponse.path_remappings:type_name -> graft.v1.PathRemapping
-	60, // 11: graft.v1.CommandForwardings.commands:type_name -> graft.v1.CommandForwarding
-	97, // 12: graft.v1.SessionShimmedCommandsResponse.destination_commands:type_name -> graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry
-	1,  // 13: graft.v1.StartCommand.persistence:type_name -> graft.v1.CommandPersistence
-	64, // 14: graft.v1.RunCommandRequest.start:type_name -> graft.v1.StartCommand
-	66, // 15: graft.v1.RunCommandRequest.env_var:type_name -> graft.v1.SetEnvVar
-	67, // 16: graft.v1.RunCommandRequest.window_change:type_name -> graft.v1.WindowChange
-	65, // 17: graft.v1.RunCommandRequest.attach:type_name -> graft.v1.AttachCommand
-	68, // 18: graft.v1.RunCommandRequest.ack:type_name -> graft.v1.CommandAck
-	70, // 19: graft.v1.RunCommandRequest.stdin_eof:type_name -> graft.v1.StdinEOF
-	1,  // 20: graft.v1.CommandStarted.persistence:type_name -> graft.v1.CommandPersistence
-	1,  // 21: graft.v1.CommandAttached.persistence:type_name -> graft.v1.CommandPersistence
-	71, // 22: graft.v1.RunCommandResponse.started:type_name -> graft.v1.CommandStarted
-	72, // 23: graft.v1.RunCommandResponse.attached:type_name -> graft.v1.CommandAttached
-	1,  // 24: graft.v1.CommandInfo.persistence:type_name -> graft.v1.CommandPersistence
-	74, // 25: graft.v1.ListCommandsResponse.commands:type_name -> graft.v1.CommandInfo
-	81, // 26: graft.v1.WatchPortsResponse.ports:type_name -> graft.v1.PortInfo
-	85, // 27: graft.v1.ForwardPortRequest.start:type_name -> graft.v1.ForwardPortStart
-	89, // 28: graft.v1.AddPortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
-	89, // 29: graft.v1.RemovePortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
-	89, // 30: graft.v1.RemovePortForwardsResponse.auto_detected_ports:type_name -> graft.v1.ExplicitPortForwardSpec
-	17, // 31: graft.v1.ListConnectionsResponse.ConnectionsEntry.value:type_name -> graft.v1.ConnectionStatus
-	27, // 32: graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry.value:type_name -> graft.v1.DiscoveredCommands
-	61, // 33: graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry.value:type_name -> graft.v1.CommandForwardings
-	3,  // 34: graft.v1.GraftService.Status:input_type -> graft.v1.StatusRequest
-	5,  // 35: graft.v1.GraftService.Ping:input_type -> graft.v1.PingRequest
-	7,  // 36: graft.v1.GraftService.Shutdown:input_type -> graft.v1.ShutdownRequest
-	9,  // 37: graft.v1.GraftService.Restart:input_type -> graft.v1.RestartRequest
-	11, // 38: graft.v1.GraftService.OOBMessages:input_type -> graft.v1.OOBMessagesRequest
-	18, // 39: graft.v1.GraftService.ListConnections:input_type -> graft.v1.ListConnectionsRequest
-	20, // 40: graft.v1.GraftService.InitializeSSHConnection:input_type -> graft.v1.InitializeSSHConnectionRequest
-	22, // 41: graft.v1.GraftService.InitializeContainerConnection:input_type -> graft.v1.InitializeContainerConnectionRequest
-	24, // 42: graft.v1.GraftService.RemoveConnection:input_type -> graft.v1.RemoveConnectionRequest
-	26, // 43: graft.v1.GraftService.DiscoverCommands:input_type -> graft.v1.DiscoverCommandsRequest
-	29, // 44: graft.v1.GraftService.UpdateConnectionRoots:input_type -> graft.v1.UpdateConnectionRootsRequest
-	31, // 45: graft.v1.GraftService.GetConnectionAvailableCommands:input_type -> graft.v1.GetConnectionAvailableCommandsRequest
-	33, // 46: graft.v1.GraftService.UpdateConnectionForwardCommands:input_type -> graft.v1.UpdateConnectionForwardCommandsRequest
-	35, // 47: graft.v1.GraftService.RemoveConnectionForwardCommands:input_type -> graft.v1.RemoveConnectionForwardCommandsRequest
-	37, // 48: graft.v1.GraftService.UpdateConnectionEnvForward:input_type -> graft.v1.UpdateConnectionEnvForwardRequest
-	39, // 49: graft.v1.GraftService.RemoveConnectionEnvForward:input_type -> graft.v1.RemoveConnectionEnvForwardRequest
-	41, // 50: graft.v1.GraftService.GetConnectionEnvForward:input_type -> graft.v1.GetConnectionEnvForwardRequest
-	43, // 51: graft.v1.GraftService.SetConnectionForwardAgent:input_type -> graft.v1.SetConnectionForwardAgentRequest
-	45, // 52: graft.v1.GraftService.SyncFilesToConnection:input_type -> graft.v1.SyncFilesToConnectionRequest
-	49, // 53: graft.v1.GraftService.DumpLogs:input_type -> graft.v1.DumpLogsRequest
-	47, // 54: graft.v1.GraftService.SyncFilesToConnectionProtocol:input_type -> graft.v1.SyncFilesToConnectionProtocolRequest
-	51, // 55: graft.v1.GraftService.ForwardSSHAgent:input_type -> graft.v1.ForwardSSHAgentRequest
-	82, // 56: graft.v1.GraftService.WatchPorts:input_type -> graft.v1.WatchPortsRequest
-	84, // 57: graft.v1.GraftService.ForwardPort:input_type -> graft.v1.ForwardPortRequest
-	90, // 58: graft.v1.GraftService.AddPortForwards:input_type -> graft.v1.AddPortForwardsRequest
-	92, // 59: graft.v1.GraftService.RemovePortForwards:input_type -> graft.v1.RemovePortForwardsRequest
-	53, // 60: graft.v1.GraftService.SessionReportCWD:input_type -> graft.v1.SessionReportCWDRequest
-	55, // 61: graft.v1.GraftService.SessionWhich:input_type -> graft.v1.SessionWhichRequest
-	62, // 62: graft.v1.GraftService.SessionShimmedCommands:input_type -> graft.v1.SessionShimmedCommandsRequest
-	57, // 63: graft.v1.GraftService.SessionSelectConnection:input_type -> graft.v1.SessionSelectConnectionRequest
-	87, // 64: graft.v1.GraftService.SessionPinConnection:input_type -> graft.v1.SessionPinConnectionRequest
-	69, // 65: graft.v1.GraftService.RunCommand:input_type -> graft.v1.RunCommandRequest
-	75, // 66: graft.v1.GraftService.ListCommands:input_type -> graft.v1.ListCommandsRequest
-	77, // 67: graft.v1.GraftService.KillCommand:input_type -> graft.v1.KillCommandRequest
-	79, // 68: graft.v1.GraftService.DetachCommand:input_type -> graft.v1.DetachCommandRequest
-	4,  // 69: graft.v1.GraftService.Status:output_type -> graft.v1.StatusResponse
-	6,  // 70: graft.v1.GraftService.Ping:output_type -> graft.v1.PingResponse
-	8,  // 71: graft.v1.GraftService.Shutdown:output_type -> graft.v1.ShutdownResponse
-	10, // 72: graft.v1.GraftService.Restart:output_type -> graft.v1.RestartResponse
-	12, // 73: graft.v1.GraftService.OOBMessages:output_type -> graft.v1.OOBMessagesResponse
-	19, // 74: graft.v1.GraftService.ListConnections:output_type -> graft.v1.ListConnectionsResponse
-	21, // 75: graft.v1.GraftService.InitializeSSHConnection:output_type -> graft.v1.InitializeSSHConnectionResponse
-	23, // 76: graft.v1.GraftService.InitializeContainerConnection:output_type -> graft.v1.InitializeContainerConnectionResponse
-	25, // 77: graft.v1.GraftService.RemoveConnection:output_type -> graft.v1.RemoveConnectionResponse
-	28, // 78: graft.v1.GraftService.DiscoverCommands:output_type -> graft.v1.DiscoverCommandsResponse
-	30, // 79: graft.v1.GraftService.UpdateConnectionRoots:output_type -> graft.v1.UpdateConnectionRootsResponse
-	32, // 80: graft.v1.GraftService.GetConnectionAvailableCommands:output_type -> graft.v1.GetConnectionAvailableCommandsResponse
-	34, // 81: graft.v1.GraftService.UpdateConnectionForwardCommands:output_type -> graft.v1.UpdateConnectionForwardCommandsResponse
-	36, // 82: graft.v1.GraftService.RemoveConnectionForwardCommands:output_type -> graft.v1.RemoveConnectionForwardCommandsResponse
-	38, // 83: graft.v1.GraftService.UpdateConnectionEnvForward:output_type -> graft.v1.UpdateConnectionEnvForwardResponse
-	40, // 84: graft.v1.GraftService.RemoveConnectionEnvForward:output_type -> graft.v1.RemoveConnectionEnvForwardResponse
-	42, // 85: graft.v1.GraftService.GetConnectionEnvForward:output_type -> graft.v1.GetConnectionEnvForwardResponse
-	44, // 86: graft.v1.GraftService.SetConnectionForwardAgent:output_type -> graft.v1.SetConnectionForwardAgentResponse
-	46, // 87: graft.v1.GraftService.SyncFilesToConnection:output_type -> graft.v1.SyncFilesToConnectionResponse
-	50, // 88: graft.v1.GraftService.DumpLogs:output_type -> graft.v1.DumpLogsResponse
-	48, // 89: graft.v1.GraftService.SyncFilesToConnectionProtocol:output_type -> graft.v1.SyncFilesToConnectionProtocolResponse
-	52, // 90: graft.v1.GraftService.ForwardSSHAgent:output_type -> graft.v1.ForwardSSHAgentResponse
-	83, // 91: graft.v1.GraftService.WatchPorts:output_type -> graft.v1.WatchPortsResponse
-	86, // 92: graft.v1.GraftService.ForwardPort:output_type -> graft.v1.ForwardPortResponse
-	91, // 93: graft.v1.GraftService.AddPortForwards:output_type -> graft.v1.AddPortForwardsResponse
-	93, // 94: graft.v1.GraftService.RemovePortForwards:output_type -> graft.v1.RemovePortForwardsResponse
-	54, // 95: graft.v1.GraftService.SessionReportCWD:output_type -> graft.v1.SessionReportCWDResponse
-	56, // 96: graft.v1.GraftService.SessionWhich:output_type -> graft.v1.SessionWhichResponse
-	63, // 97: graft.v1.GraftService.SessionShimmedCommands:output_type -> graft.v1.SessionShimmedCommandsResponse
-	59, // 98: graft.v1.GraftService.SessionSelectConnection:output_type -> graft.v1.SessionSelectConnectionResponse
-	88, // 99: graft.v1.GraftService.SessionPinConnection:output_type -> graft.v1.SessionPinConnectionResponse
-	73, // 100: graft.v1.GraftService.RunCommand:output_type -> graft.v1.RunCommandResponse
-	76, // 101: graft.v1.GraftService.ListCommands:output_type -> graft.v1.ListCommandsResponse
-	78, // 102: graft.v1.GraftService.KillCommand:output_type -> graft.v1.KillCommandResponse
-	80, // 103: graft.v1.GraftService.DetachCommand:output_type -> graft.v1.DetachCommandResponse
-	69, // [69:104] is the sub-list for method output_type
-	34, // [34:69] is the sub-list for method input_type
-	34, // [34:34] is the sub-list for extension type_name
-	34, // [34:34] is the sub-list for extension extendee
-	0,  // [0:34] is the sub-list for field type_name
+	2,   // 0: graft.v1.StatusResponse.version_info:type_name -> graft.v1.VersionInfo
+	105, // 1: graft.v1.StatusResponse.uptime:type_name -> google.protobuf.Duration
+	14,  // 2: graft.v1.SyncStatus.conflicts:type_name -> graft.v1.SyncConflict
+	15,  // 3: graft.v1.SyncStatus.problems:type_name -> graft.v1.SyncProblem
+	13,  // 4: graft.v1.SyncStatus.staging_progress:type_name -> graft.v1.SyncStagingProgress
+	0,   // 5: graft.v1.ConnectionStatus.state:type_name -> graft.v1.ConnectionState
+	16,  // 6: graft.v1.ConnectionStatus.sync_statuses:type_name -> graft.v1.SyncStatus
+	101, // 7: graft.v1.ConnectionStatus.port_forward_statuses:type_name -> graft.v1.PortForwardStatus
+	102, // 8: graft.v1.ListConnectionsResponse.connections:type_name -> graft.v1.ListConnectionsResponse.ConnectionsEntry
+	103, // 9: graft.v1.DiscoverCommandsResponse.commands_by_directory:type_name -> graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry
+	58,  // 10: graft.v1.SessionSelectConnectionResponse.path_remappings:type_name -> graft.v1.PathRemapping
+	60,  // 11: graft.v1.CommandForwardings.commands:type_name -> graft.v1.CommandForwarding
+	104, // 12: graft.v1.SessionShimmedCommandsResponse.destination_commands:type_name -> graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry
+	1,   // 13: graft.v1.StartCommand.persistence:type_name -> graft.v1.CommandPersistence
+	64,  // 14: graft.v1.RunCommandRequest.start:type_name -> graft.v1.StartCommand
+	66,  // 15: graft.v1.RunCommandRequest.env_var:type_name -> graft.v1.SetEnvVar
+	67,  // 16: graft.v1.RunCommandRequest.window_change:type_name -> graft.v1.WindowChange
+	65,  // 17: graft.v1.RunCommandRequest.attach:type_name -> graft.v1.AttachCommand
+	68,  // 18: graft.v1.RunCommandRequest.ack:type_name -> graft.v1.CommandAck
+	70,  // 19: graft.v1.RunCommandRequest.stdin_eof:type_name -> graft.v1.StdinEOF
+	1,   // 20: graft.v1.CommandStarted.persistence:type_name -> graft.v1.CommandPersistence
+	1,   // 21: graft.v1.CommandAttached.persistence:type_name -> graft.v1.CommandPersistence
+	71,  // 22: graft.v1.RunCommandResponse.started:type_name -> graft.v1.CommandStarted
+	72,  // 23: graft.v1.RunCommandResponse.attached:type_name -> graft.v1.CommandAttached
+	1,   // 24: graft.v1.CommandInfo.persistence:type_name -> graft.v1.CommandPersistence
+	74,  // 25: graft.v1.ListCommandsResponse.commands:type_name -> graft.v1.CommandInfo
+	83,  // 26: graft.v1.WaitCommandResponse.waiting:type_name -> graft.v1.CommandWaiting
+	84,  // 27: graft.v1.WaitCommandResponse.unreachable:type_name -> graft.v1.CommandUnreachable
+	85,  // 28: graft.v1.WaitCommandResponse.exited:type_name -> graft.v1.CommandExited
+	88,  // 29: graft.v1.WatchPortsResponse.ports:type_name -> graft.v1.PortInfo
+	92,  // 30: graft.v1.ForwardPortRequest.start:type_name -> graft.v1.ForwardPortStart
+	96,  // 31: graft.v1.AddPortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
+	96,  // 32: graft.v1.RemovePortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
+	96,  // 33: graft.v1.RemovePortForwardsResponse.auto_detected_ports:type_name -> graft.v1.ExplicitPortForwardSpec
+	17,  // 34: graft.v1.ListConnectionsResponse.ConnectionsEntry.value:type_name -> graft.v1.ConnectionStatus
+	27,  // 35: graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry.value:type_name -> graft.v1.DiscoveredCommands
+	61,  // 36: graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry.value:type_name -> graft.v1.CommandForwardings
+	3,   // 37: graft.v1.GraftService.Status:input_type -> graft.v1.StatusRequest
+	5,   // 38: graft.v1.GraftService.Ping:input_type -> graft.v1.PingRequest
+	7,   // 39: graft.v1.GraftService.Shutdown:input_type -> graft.v1.ShutdownRequest
+	9,   // 40: graft.v1.GraftService.Restart:input_type -> graft.v1.RestartRequest
+	11,  // 41: graft.v1.GraftService.OOBMessages:input_type -> graft.v1.OOBMessagesRequest
+	18,  // 42: graft.v1.GraftService.ListConnections:input_type -> graft.v1.ListConnectionsRequest
+	20,  // 43: graft.v1.GraftService.InitializeSSHConnection:input_type -> graft.v1.InitializeSSHConnectionRequest
+	22,  // 44: graft.v1.GraftService.InitializeContainerConnection:input_type -> graft.v1.InitializeContainerConnectionRequest
+	24,  // 45: graft.v1.GraftService.RemoveConnection:input_type -> graft.v1.RemoveConnectionRequest
+	26,  // 46: graft.v1.GraftService.DiscoverCommands:input_type -> graft.v1.DiscoverCommandsRequest
+	29,  // 47: graft.v1.GraftService.UpdateConnectionRoots:input_type -> graft.v1.UpdateConnectionRootsRequest
+	31,  // 48: graft.v1.GraftService.GetConnectionAvailableCommands:input_type -> graft.v1.GetConnectionAvailableCommandsRequest
+	33,  // 49: graft.v1.GraftService.UpdateConnectionForwardCommands:input_type -> graft.v1.UpdateConnectionForwardCommandsRequest
+	35,  // 50: graft.v1.GraftService.RemoveConnectionForwardCommands:input_type -> graft.v1.RemoveConnectionForwardCommandsRequest
+	37,  // 51: graft.v1.GraftService.UpdateConnectionEnvForward:input_type -> graft.v1.UpdateConnectionEnvForwardRequest
+	39,  // 52: graft.v1.GraftService.RemoveConnectionEnvForward:input_type -> graft.v1.RemoveConnectionEnvForwardRequest
+	41,  // 53: graft.v1.GraftService.GetConnectionEnvForward:input_type -> graft.v1.GetConnectionEnvForwardRequest
+	43,  // 54: graft.v1.GraftService.SetConnectionForwardAgent:input_type -> graft.v1.SetConnectionForwardAgentRequest
+	45,  // 55: graft.v1.GraftService.SyncFilesToConnection:input_type -> graft.v1.SyncFilesToConnectionRequest
+	49,  // 56: graft.v1.GraftService.DumpLogs:input_type -> graft.v1.DumpLogsRequest
+	47,  // 57: graft.v1.GraftService.SyncFilesToConnectionProtocol:input_type -> graft.v1.SyncFilesToConnectionProtocolRequest
+	51,  // 58: graft.v1.GraftService.ForwardSSHAgent:input_type -> graft.v1.ForwardSSHAgentRequest
+	89,  // 59: graft.v1.GraftService.WatchPorts:input_type -> graft.v1.WatchPortsRequest
+	91,  // 60: graft.v1.GraftService.ForwardPort:input_type -> graft.v1.ForwardPortRequest
+	97,  // 61: graft.v1.GraftService.AddPortForwards:input_type -> graft.v1.AddPortForwardsRequest
+	99,  // 62: graft.v1.GraftService.RemovePortForwards:input_type -> graft.v1.RemovePortForwardsRequest
+	53,  // 63: graft.v1.GraftService.SessionReportCWD:input_type -> graft.v1.SessionReportCWDRequest
+	55,  // 64: graft.v1.GraftService.SessionWhich:input_type -> graft.v1.SessionWhichRequest
+	62,  // 65: graft.v1.GraftService.SessionShimmedCommands:input_type -> graft.v1.SessionShimmedCommandsRequest
+	57,  // 66: graft.v1.GraftService.SessionSelectConnection:input_type -> graft.v1.SessionSelectConnectionRequest
+	94,  // 67: graft.v1.GraftService.SessionPinConnection:input_type -> graft.v1.SessionPinConnectionRequest
+	69,  // 68: graft.v1.GraftService.RunCommand:input_type -> graft.v1.RunCommandRequest
+	75,  // 69: graft.v1.GraftService.ListCommands:input_type -> graft.v1.ListCommandsRequest
+	77,  // 70: graft.v1.GraftService.KillCommand:input_type -> graft.v1.KillCommandRequest
+	79,  // 71: graft.v1.GraftService.DetachCommand:input_type -> graft.v1.DetachCommandRequest
+	81,  // 72: graft.v1.GraftService.WaitCommand:input_type -> graft.v1.WaitCommandRequest
+	86,  // 73: graft.v1.GraftService.RemoveCommand:input_type -> graft.v1.RemoveCommandRequest
+	4,   // 74: graft.v1.GraftService.Status:output_type -> graft.v1.StatusResponse
+	6,   // 75: graft.v1.GraftService.Ping:output_type -> graft.v1.PingResponse
+	8,   // 76: graft.v1.GraftService.Shutdown:output_type -> graft.v1.ShutdownResponse
+	10,  // 77: graft.v1.GraftService.Restart:output_type -> graft.v1.RestartResponse
+	12,  // 78: graft.v1.GraftService.OOBMessages:output_type -> graft.v1.OOBMessagesResponse
+	19,  // 79: graft.v1.GraftService.ListConnections:output_type -> graft.v1.ListConnectionsResponse
+	21,  // 80: graft.v1.GraftService.InitializeSSHConnection:output_type -> graft.v1.InitializeSSHConnectionResponse
+	23,  // 81: graft.v1.GraftService.InitializeContainerConnection:output_type -> graft.v1.InitializeContainerConnectionResponse
+	25,  // 82: graft.v1.GraftService.RemoveConnection:output_type -> graft.v1.RemoveConnectionResponse
+	28,  // 83: graft.v1.GraftService.DiscoverCommands:output_type -> graft.v1.DiscoverCommandsResponse
+	30,  // 84: graft.v1.GraftService.UpdateConnectionRoots:output_type -> graft.v1.UpdateConnectionRootsResponse
+	32,  // 85: graft.v1.GraftService.GetConnectionAvailableCommands:output_type -> graft.v1.GetConnectionAvailableCommandsResponse
+	34,  // 86: graft.v1.GraftService.UpdateConnectionForwardCommands:output_type -> graft.v1.UpdateConnectionForwardCommandsResponse
+	36,  // 87: graft.v1.GraftService.RemoveConnectionForwardCommands:output_type -> graft.v1.RemoveConnectionForwardCommandsResponse
+	38,  // 88: graft.v1.GraftService.UpdateConnectionEnvForward:output_type -> graft.v1.UpdateConnectionEnvForwardResponse
+	40,  // 89: graft.v1.GraftService.RemoveConnectionEnvForward:output_type -> graft.v1.RemoveConnectionEnvForwardResponse
+	42,  // 90: graft.v1.GraftService.GetConnectionEnvForward:output_type -> graft.v1.GetConnectionEnvForwardResponse
+	44,  // 91: graft.v1.GraftService.SetConnectionForwardAgent:output_type -> graft.v1.SetConnectionForwardAgentResponse
+	46,  // 92: graft.v1.GraftService.SyncFilesToConnection:output_type -> graft.v1.SyncFilesToConnectionResponse
+	50,  // 93: graft.v1.GraftService.DumpLogs:output_type -> graft.v1.DumpLogsResponse
+	48,  // 94: graft.v1.GraftService.SyncFilesToConnectionProtocol:output_type -> graft.v1.SyncFilesToConnectionProtocolResponse
+	52,  // 95: graft.v1.GraftService.ForwardSSHAgent:output_type -> graft.v1.ForwardSSHAgentResponse
+	90,  // 96: graft.v1.GraftService.WatchPorts:output_type -> graft.v1.WatchPortsResponse
+	93,  // 97: graft.v1.GraftService.ForwardPort:output_type -> graft.v1.ForwardPortResponse
+	98,  // 98: graft.v1.GraftService.AddPortForwards:output_type -> graft.v1.AddPortForwardsResponse
+	100, // 99: graft.v1.GraftService.RemovePortForwards:output_type -> graft.v1.RemovePortForwardsResponse
+	54,  // 100: graft.v1.GraftService.SessionReportCWD:output_type -> graft.v1.SessionReportCWDResponse
+	56,  // 101: graft.v1.GraftService.SessionWhich:output_type -> graft.v1.SessionWhichResponse
+	63,  // 102: graft.v1.GraftService.SessionShimmedCommands:output_type -> graft.v1.SessionShimmedCommandsResponse
+	59,  // 103: graft.v1.GraftService.SessionSelectConnection:output_type -> graft.v1.SessionSelectConnectionResponse
+	95,  // 104: graft.v1.GraftService.SessionPinConnection:output_type -> graft.v1.SessionPinConnectionResponse
+	73,  // 105: graft.v1.GraftService.RunCommand:output_type -> graft.v1.RunCommandResponse
+	76,  // 106: graft.v1.GraftService.ListCommands:output_type -> graft.v1.ListCommandsResponse
+	78,  // 107: graft.v1.GraftService.KillCommand:output_type -> graft.v1.KillCommandResponse
+	80,  // 108: graft.v1.GraftService.DetachCommand:output_type -> graft.v1.DetachCommandResponse
+	82,  // 109: graft.v1.GraftService.WaitCommand:output_type -> graft.v1.WaitCommandResponse
+	87,  // 110: graft.v1.GraftService.RemoveCommand:output_type -> graft.v1.RemoveCommandResponse
+	74,  // [74:111] is the sub-list for method output_type
+	37,  // [37:74] is the sub-list for method input_type
+	37,  // [37:37] is the sub-list for extension type_name
+	37,  // [37:37] is the sub-list for extension extendee
+	0,   // [0:37] is the sub-list for field type_name
 }
 
 func init() { file_graft_v1_graft_proto_init() }
@@ -6232,7 +6759,12 @@ func file_graft_v1_graft_proto_init() {
 		(*RunCommandResponse_Started)(nil),
 		(*RunCommandResponse_Attached)(nil),
 	}
-	file_graft_v1_graft_proto_msgTypes[82].OneofWrappers = []any{
+	file_graft_v1_graft_proto_msgTypes[80].OneofWrappers = []any{
+		(*WaitCommandResponse_Waiting)(nil),
+		(*WaitCommandResponse_Unreachable)(nil),
+		(*WaitCommandResponse_Exited)(nil),
+	}
+	file_graft_v1_graft_proto_msgTypes[89].OneofWrappers = []any{
 		(*ForwardPortRequest_Start)(nil),
 		(*ForwardPortRequest_Payload)(nil),
 	}
@@ -6242,7 +6774,7 @@ func file_graft_v1_graft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_graft_v1_graft_proto_rawDesc), len(file_graft_v1_graft_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   96,
+			NumMessages:   103,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -49,6 +49,7 @@ type Server struct {
 	activeWorkers          sync.WaitGroup
 	serverMu               sync.Mutex
 	oobListenersMu         sync.Mutex
+	namedStartMu           sync.Mutex // held while a command with a name starts
 	closed                 bool
 	restartRequested       atomic.Bool
 	buffLineWriter         *BufferedLineWriter
@@ -224,11 +225,13 @@ func NewServer(
 	// Remote daemons own the commands they spawn; commands.json records the
 	// running set so a fresh daemon can clean up after a crashed predecessor.
 	// Kept commands run under command holders in commands/ instead, which
-	// outlive the daemon and are adopted by the next one.
+	// outlive the daemon and are adopted by the next one. Those that exited
+	// are saved in commands-finished/.
 	var cmdRegistry *CommandRegistry
 	if role == ServerRoleRemote {
 		cmdRegistry = NewCommandRegistry(filepath.Join(sockDir, "commands.json"))
 		cmdRegistry.holderDir = filepath.Join(sockDir, "commands")
+		cmdRegistry.finishedDir = filepath.Join(sockDir, "commands-finished")
 	}
 
 	server := &Server{
@@ -289,10 +292,11 @@ func (srv *Server) Run(runCtx context.Context) error {
 
 	if srv.role == ServerRoleRemote {
 		// Clean up command groups a previous daemon incarnation left behind,
-		// adopt the held commands it left running, then periodically forget
-		// exited commands nobody re-attached to.
+		// adopt the held commands it left running, load the ones that exited,
+		// then periodically forget those that exited long ago.
 		srv.cmdRegistry.ReconcileStale()
 		srv.cmdRegistry.AdoptHolders()
+		srv.cmdRegistry.LoadFinished()
 		srv.activeWorkers.Go(func() {
 			srv.commandReapLoop(runCtx)
 		})
@@ -327,18 +331,10 @@ func (srv *Server) Run(runCtx context.Context) error {
 	return nil
 }
 
-const (
-	// commandReapInterval is how often exited, unattached managed commands
-	// are considered for forgetting.
-	commandReapInterval = time.Minute
-	// commandRetainBudget bounds the output retained across all managed
-	// commands. Exited, unattached commands stay listed for a late attach
-	// until it is exceeded, then the oldest are forgotten first.
-	commandRetainBudget = 1 << 30
-)
+// commandReapInterval is how often commands that exited are checked for their age.
+const commandReapInterval = time.Minute
 
-// commandReapLoop periodically forgets exited managed commands nobody
-// re-attached to.
+// commandReapLoop periodically forgets managed commands that exited long ago.
 func (srv *Server) commandReapLoop(runCtx context.Context) {
 	ticker := time.NewTicker(commandReapInterval)
 	defer ticker.Stop()
@@ -348,7 +344,7 @@ func (srv *Server) commandReapLoop(runCtx context.Context) {
 		case <-runCtx.Done():
 			return
 		case <-ticker.C:
-			srv.cmdRegistry.ReapExited(commandRetainBudget)
+			srv.cmdRegistry.ReapExited()
 		}
 	}
 }

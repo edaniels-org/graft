@@ -342,6 +342,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 		// setup creates holder files in dir and returns the command id.
 		setup     func(t *testing.T, dir string) string
 		adopted   bool
+		cutOff    bool // whether the command is listed as one that exited with an unknown status
 		filesKept bool
 	}{
 		{
@@ -395,8 +396,22 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 
 				return "gone0001"
 			},
-			adopted:   false,
-			filesKept: false,
+			cutOff: true,
+		},
+		{
+			name: "holder process gone, its process ID reused",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+
+				socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: commandHolderFiles(dir, "gone0002").socket})
+				test.That(t, err, test.ShouldBeNil)
+				socket.SetUnlinkOnClose(false)
+				test.That(t, socket.Close(), test.ShouldBeNil)
+				writeTestHolderState(t, dir, "gone0002", os.Getpid(), 0)
+
+				return "gone0002"
+			},
+			cutOff: true,
 		},
 		{
 			name: "holder process alive but not answering",
@@ -455,10 +470,34 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 
 			reg := NewCommandRegistry("")
 			reg.holderDir = dir
+			reg.finishedDir = filepath.Join(dir, "finished")
 			reg.AdoptHolders()
 
-			_, adopted := reg.Get(commandID)
-			test.That(t, adopted, test.ShouldEqual, tc.adopted)
+			// The next daemon has only the saved command.
+			restarted := NewCommandRegistry("")
+			restarted.finishedDir = reg.finishedDir
+			restarted.LoadFinished()
+
+			managed, listed := reg.Get(commandID)
+			test.That(t, listed, test.ShouldEqual, tc.adopted || tc.cutOff)
+
+			saved, isSaved := restarted.Get(commandID)
+			test.That(t, isSaved, test.ShouldEqual, tc.cutOff)
+
+			if tc.cutOff {
+				// A saved exit is not replaced.
+				restarted.addUnseenExit(commandID, holderState{})
+
+				again, _ := restarted.Get(commandID)
+				test.That(t, again, test.ShouldEqual, saved)
+
+				for _, command := range []*ManagedCommand{managed, saved} {
+					exitStatus, exited, err := command.ExitStatus()
+					test.That(t, exited, test.ShouldBeTrue)
+					test.That(t, exitStatus, test.ShouldEqual, -1)
+					test.That(t, err, test.ShouldNotBeNil)
+				}
+			}
 
 			_, statErr := os.Stat(commandHolderFiles(dir, commandID).state)
 			test.That(t, statErr == nil, test.ShouldEqual, tc.filesKept)

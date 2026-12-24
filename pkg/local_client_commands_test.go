@@ -190,6 +190,7 @@ func TestPrintManagedCommandsReturnsUntypedNil(t *testing.T) {
 		commands: []*graftv1.CommandInfo{
 			{CommandId: "abcd1234", ConnectionName: "dev", Command: "npm run dev", Running: true},
 			{CommandId: "ffff0000", ConnectionName: "dev", Command: "make", ExitStatus: 2},
+			{CommandId: "ffff0001", ConnectionName: "dev", Command: "cut off", ExitStatus: -1},
 		},
 	})
 
@@ -204,6 +205,7 @@ func TestPrintManagedCommandsReturnsUntypedNil(t *testing.T) {
 	test.That(t, out, test.ShouldContainSubstring, "abcd1234")
 	test.That(t, out, test.ShouldContainSubstring, "detached")
 	test.That(t, out, test.ShouldContainSubstring, "exited(2)")
+	test.That(t, out, test.ShouldContainSubstring, "exited(unknown)")
 }
 
 type fakeSignalCommand struct {
@@ -392,4 +394,37 @@ func TestMergeEnvKeepFirst(t *testing.T) {
 		got := mergeEnvKeepFirst(nil, []string{"malformed"})
 		test.That(t, got, test.ShouldBeEmpty)
 	})
+}
+
+// oldRunServer starts commands without names, as a daemon does that does not know them.
+type oldRunServer struct {
+	graftv1.UnimplementedGraftServiceServer
+}
+
+func (oldRunServer) GetConnectionEnvForward(
+	context.Context, *graftv1.GetConnectionEnvForwardRequest,
+) (*graftv1.GetConnectionEnvForwardResponse, error) {
+	return &graftv1.GetConnectionEnvForwardResponse{}, nil
+}
+
+func (oldRunServer) RunCommand(stream graftv1.GraftService_RunCommandServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err //nolint:wrapcheck // test fake
+	}
+
+	return stream.Send(&graftv1.RunCommandResponse{ //nolint:wrapcheck // test fake
+		Data: &graftv1.RunCommandResponse_Started{Started: &graftv1.CommandStarted{CommandId: "abcd1234"}},
+	})
+}
+
+func TestRunCommandDetachedSaysThatNameIsMissing(t *testing.T) {
+	client, stdout := newTestLocalClient(t, oldRunServer{})
+
+	var stderr bytes.Buffer
+
+	client.errWriter = nopWriteCloser{&stderr}
+
+	test.That(t, client.RunCommandDetached(t.Context(), "make", nil, "box", false, "build"), test.ShouldBeNil)
+	test.That(t, stdout.String(), test.ShouldEqual, "abcd1234\n")
+	test.That(t, stderr.String(), test.ShouldContainSubstring, "runs without the name build")
 }

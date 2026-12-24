@@ -2,11 +2,13 @@ package graft
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -47,6 +49,7 @@ const (
 // the daemon reports the command gone.
 type RemoteRunningCommand struct {
 	commandID string
+	name      string // the name the daemon gave the command, if any
 	connName  string
 	reattach  reattachFunc
 
@@ -533,9 +536,13 @@ func (rc *RemoteRunningCommand) cancelAttachStream() {
 
 // noteReplayGap warns when the daemon can only replay from a later offset
 // than the consumer has seen: that many bytes were evicted from the bounded
-// replay buffer during the disconnect.
+// replay buffer during the disconnect. The consumer gets the warning on the
+// command's stderr.
 func (rc *RemoteRunningCommand) noteReplayGap(stream string, replayOffset, seenOffset uint64) {
 	if replayOffset > seenOffset {
+		// The carriage return is for a terminal in raw mode. A consumer that is gone needs no warning.
+		errors.UncheckedValue(fmt.Fprintf(rc.stderrPipeW, "\r\ngraft: %s of %s missing here\r\n",
+			humanize.IBytes(replayOffset-seenOffset), stream))
 		slog.WarnContext(rc.streamCtx, "output lost during disconnect (evicted from replay buffer)",
 			"command_id", rc.commandID, "stream", stream, "bytes", replayOffset-seenOffset)
 	}

@@ -155,6 +155,7 @@ func (conn *Connection) RunCommand(
 	allocatePty bool,
 	redirectStdout, redirectStderr bool,
 	persistence graftv1.CommandPersistence,
+	name string,
 ) (RunningCommand, error) {
 	remClient, err := conn.remoteServiceClient()
 	if err != nil {
@@ -181,6 +182,7 @@ func (conn *Connection) RunCommand(
 				RedirectStderr:       redirectStderr,
 				Persistence:          persistence,
 				OriginConnectionName: conn.Name(),
+				Name:                 name,
 			},
 		},
 	})
@@ -203,10 +205,13 @@ func (conn *Connection) RunCommand(
 
 	commandID := started.Started.GetCommandId()
 
-	return newResumableRemoteRunningCommand(
+	runningCmd := newResumableRemoteRunningCommand(
 		ctx, runClient, started.Started.GetAcceptsStdinEof(), commandID, conn.Name(), conn.reattachFunc(commandID), 0, 0,
 		conn.deliberateDetachFunc(commandID, started.Started.GetPersistence()),
-	), nil
+	)
+	runningCmd.name = started.Started.GetName()
+
+	return runningCmd, nil
 }
 
 // deliberateDetachFunc returns a hook (nil unless the command is
@@ -297,13 +302,16 @@ func (conn *Connection) reattachFunc(commandID string) reattachFunc {
 // across transport breaks like a freshly started one.
 func (conn *Connection) AttachCommand(
 	ctx context.Context,
-	commandID string,
+	idOrName string,
 	stdoutOffset, stderrOffset uint64,
 ) (RunningCommand, *graftv1.CommandAttached, error) {
-	runClient, attached, err := conn.reattachFunc(commandID)(ctx, stdoutOffset, stderrOffset)
+	runClient, attached, err := conn.reattachFunc(idOrName)(ctx, stdoutOffset, stderrOffset)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// A later command can take over the name.
+	commandID := attached.GetCommandId()
 
 	runningCmd := newResumableRemoteRunningCommand(
 		ctx, runClient, attached.GetAcceptsStdinEof(), commandID, conn.Name(), conn.reattachFunc(commandID),

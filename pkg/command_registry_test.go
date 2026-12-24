@@ -308,9 +308,12 @@ func TestCommandRegistryReconcileStaleKillsLeftovers(t *testing.T) {
 	leftover, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "read line"}, false, false, false)
 	test.That(t, err, test.ShouldBeNil)
 
-	entries := []commandStateEntry{{
-		ID: "deadbeef", PID: leftover.PID(), StartedAtUnix: time.Now().Unix(), Display: "read line",
-	}}
+	startedAt := time.Now().Unix()
+	entries := []commandStateEntry{{ID: "deadbeef", PID: leftover.PID(), StartedAtUnix: startedAt, Display: "read line"}}
+
+	// On Linux the environment of a process is empty for a moment after it has started.
+	test.That(t, waitFor(t, func() bool { return processLooksGraftSpawned(leftover.PID(), startedAt) }), test.ShouldBeNil)
+
 	entriesJSON, err := json.Marshal(entries)
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, os.WriteFile(statePath, entriesJSON, 0o600), test.ShouldBeNil)
@@ -628,22 +631,16 @@ func TestCommandRegistryDetachAndKeep(t *testing.T) {
 	test.That(t, managed.DetachAndKeep(), test.ShouldBeFalse)
 }
 
-func TestCommandRegistryReapExitedKeepsWithinBudget(t *testing.T) {
+func TestCommandRegistryReapExitedKeepsWithinLimits(t *testing.T) {
 	reg := NewCommandRegistry("")
+	reg.maxExited = 2
 
-	start := func(display string) *ManagedCommand {
-		managed := startManagedCommand(t, reg, []string{"head", "-c", "100", "/dev/zero"}, ManagedCommandSpec{
-			Display:     display,
+	start := func(script string) *ManagedCommand {
+		return startManagedCommand(t, reg, []string{"sh", "-c", script}, ManagedCommandSpec{
+			Name:        script,
 			Persistence: persistenceKeep,
 		})
-		waitDone(t, managed)
-
-		return managed
 	}
-
-	oldest := start("oldest")
-	middle := start("middle")
-	newest := start("newest")
 
 	listed := func(managed *ManagedCommand) bool {
 		_, ok := reg.Get(managed.ID())
@@ -651,23 +648,45 @@ func TestCommandRegistryReapExitedKeepsWithinBudget(t *testing.T) {
 		return ok
 	}
 
-	// Exited output is retained regardless of age while under budget.
-	reg.ReapExited(300)
-	test.That(t, listed(oldest), test.ShouldBeTrue)
-	test.That(t, listed(middle), test.ShouldBeTrue)
-	test.That(t, listed(newest), test.ShouldBeTrue)
+	running := start("read line")
+	attached := start("exit 0")
+	handle := attached.attach()
 
-	// Over budget: the oldest exited command goes first.
-	reg.ReapExited(250)
+	waitDone(t, attached)
+
+	oldest := start("exit 0")
+	waitDone(t, oldest)
+
+	middle := start("exit 0")
+	waitDone(t, middle)
+	test.That(t, listed(oldest), test.ShouldBeTrue)
+
+	// One more exit is one too many, and the oldest goes. The attached one does not count.
+	newest := start("exit 0")
+	waitDone(t, newest)
 	test.That(t, listed(oldest), test.ShouldBeFalse)
 	test.That(t, listed(middle), test.ShouldBeTrue)
 	test.That(t, listed(newest), test.ShouldBeTrue)
 
-	// Attached commands are never reaped, even when over budget.
-	handle := middle.attach()
-	defer middle.ClientGone(handle)
+	named, _ := reg.Get("exit 0")
+	test.That(t, named, test.ShouldEqual, newest)
 
-	reg.ReapExited(50)
-	test.That(t, listed(middle), test.ShouldBeTrue)
+	// Another process group can have the id of one that is gone.
+	err := newest.Signal(SignalTerminate)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "command has exited")
+
+	reg.mu.Lock()
+	reg.reapExitedLocked(time.Now().Add(maxExitedAge + time.Minute))
+	reg.mu.Unlock()
+	test.That(t, listed(middle), test.ShouldBeFalse)
 	test.That(t, listed(newest), test.ShouldBeFalse)
+	test.That(t, listed(attached), test.ShouldBeTrue)
+	test.That(t, listed(running), test.ShouldBeTrue)
+
+	attached.ClientGone(handle)
+
+	_, err = running.Stdin().Write([]byte("\n"))
+	test.That(t, err, test.ShouldBeNil)
+	waitDone(t, running)
 }

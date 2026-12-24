@@ -165,8 +165,9 @@ func TestRemoteRunningCommandResumeReplaysFromOffsets(t *testing.T) {
 	) {
 		reattachOffsets <- [2]uint64{stdoutOffset, stderrOffset}
 
+		// The daemon no longer has 3 bytes that were written in between.
 		return stream2, &graftv1.CommandAttached{
-			StdoutReplayOffset: stdoutOffset,
+			StdoutReplayOffset: stdoutOffset + 3,
 			StderrReplayOffset: stderrOffset,
 			Running:            true,
 		}, nil
@@ -174,6 +175,12 @@ func TestRemoteRunningCommandResumeReplaysFromOffsets(t *testing.T) {
 
 	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
 	stdout := collectStdout(rc)
+	stderr := make(chan string, 1)
+
+	go func() {
+		data, _ := io.ReadAll(rc.Stderr()) //nolint:errcheck // checked by its content
+		stderr <- string(data)
+	}()
 
 	stream1.recvCh <- stdoutResp("AB")
 
@@ -195,6 +202,7 @@ func TestRemoteRunningCommandResumeReplaysFromOffsets(t *testing.T) {
 	test.That(t, waitErr, test.ShouldBeNil)
 	test.That(t, waitStatus, test.ShouldEqual, 7)
 	test.That(t, stdout(), test.ShouldEqual, "ABCD")
+	test.That(t, <-stderr, test.ShouldContainSubstring, "graft: 3 B of stdout missing here")
 }
 
 func TestRemoteRunningCommandNotFoundEndsCommand(t *testing.T) {

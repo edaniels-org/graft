@@ -1,16 +1,21 @@
 package graft
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"golang.org/x/term"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -60,26 +65,35 @@ func (client *LocalClient) PrintManagedCommands(ctx context.Context, connectionN
 	})
 
 	writer := tabwriter.NewWriter(client.outWriter, 2, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "ID\tCONNECTION\tSTATE\tSTARTED\tCOMMAND")
+	fmt.Fprintln(writer, "ID\tNAME\tCONNECTION\tSTATE\tSTARTED\tCOMMAND")
 
 	for _, info := range commands {
 		state := "detached"
 
 		switch {
 		case !info.GetRunning():
-			state = fmt.Sprintf("exited(%d)", info.GetExitStatus())
+			state = "exited(" + exitStatusText(info.GetExitStatus()) + ")"
 		case info.GetAttached():
 			state = "attached"
 		}
 
 		started := time.Unix(info.GetStartedAtUnix(), 0).Format(time.DateTime)
 
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
-			PrintableLine(info.GetCommandId()), info.GetConnectionName(), state, started,
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			PrintableLine(info.GetCommandId()), PrintableLine(cmp.Or(info.GetName(), "-")), info.GetConnectionName(), state, started,
 			PrintableLine(info.GetCommand()))
 	}
 
 	return errors.Wrap(writer.Flush())
+}
+
+// exitStatusText returns the exit status of a command, or "unknown" for one that graft did not see end.
+func exitStatusText(exitStatus int64) string {
+	if exitStatus < 0 {
+		return "unknown"
+	}
+
+	return strconv.FormatInt(exitStatus, 10)
 }
 
 // KillManagedCommand signals a managed command's process group. An empty
@@ -95,7 +109,7 @@ func (client *LocalClient) KillManagedCommand(ctx context.Context, commandID, co
 	}
 
 	if resp.GetWasExited() {
-		fmt.Fprintf(client.outWriter, "already exited (status %d)\n", resp.GetExitStatus())
+		fmt.Fprintf(client.outWriter, "already exited (status %s)\n", exitStatusText(resp.GetExitStatus()))
 	}
 
 	return nil
@@ -138,6 +152,10 @@ func (client *LocalClient) AttachManagedCommand(
 		return 0, errors.New("expected CommandAttached response from server")
 	}
 
+	client.reportDroppedOutput(attached.Attached.GetStdoutReplayOffset(), attached.Attached.GetStderrReplayOffset())
+
+	// Signals go to the connection that was attached to. The remote chose the id, which could be of a command elsewhere.
+	connectionName = cmp.Or(attached.Attached.GetConnectionName(), connectionName)
 	runningCmd := NewRemoteRunningCommand(runClient, attached.Attached.GetAcceptsStdinEof())
 
 	interactive := attached.Attached.GetPty() && term.IsTerminal(int(os.Stdin.Fd()))
@@ -162,7 +180,7 @@ func (client *LocalClient) AttachManagedCommand(
 		stderr:        os.Stderr,
 		runningCmd:    runningCmd,
 		detachKey:     interactive,
-		signalCommand: client.commandSignaler(commandID, connectionName, runningCmd),
+		signalCommand: client.commandSignaler(attached.Attached.GetCommandId(), connectionName, runningCmd),
 	}
 
 	code, handleErr := handler.Handle(ctx)
@@ -191,6 +209,171 @@ func (client *LocalClient) DetachManagedCommand(ctx context.Context, commandID, 
 
 	if !resp.GetWasAttached() {
 		fmt.Fprintln(client.errWriter, "no client attached")
+	}
+
+	return nil
+}
+
+const (
+	// WaitTimeoutExitCode is what `graft wait` exits with at its timeout, like timeout(1).
+	WaitTimeoutExitCode = 124
+	// WaitFailedExitCode is what `graft wait` exits with when it fails itself, like timeout(1).
+	WaitFailedExitCode = 125
+)
+
+// WaitManagedCommand watches a managed command until it exits, prints the last lines of its output, and
+// returns its exit status. After the timeout, unless it is zero, it returns WaitTimeoutExitCode. The last line
+// on stderr says which of the two it was. It keeps waiting while the connection or the local daemon is down.
+func (client *LocalClient) WaitManagedCommand(
+	ctx context.Context,
+	commandID, connectionName string,
+	timeout time.Duration,
+	lines int,
+) (int, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	req := &graftv1.WaitCommandRequest{
+		CommandId:      commandID,
+		ConnectionName: connectionName,
+		TailLines:      int64(lines),
+	}
+
+	// Why the state of the command is not known now, empty while a daemon watches it.
+	unknown := "not found yet"
+
+	setUnknown := func(reason string) {
+		if unknown != reason {
+			fmt.Fprintf(client.errWriter, "graft: %s; still waiting for %s\n", reason, PrintableLine(req.GetCommandId()))
+		}
+
+		unknown = reason
+	}
+
+	for {
+		exited, err := client.waitUntilExited(ctx, req, func(waiting *graftv1.CommandWaiting) {
+			// A local daemon that restarted needs both, and a later command can take over the name.
+			req.CommandId, req.ConnectionName = waiting.GetCommandId(), waiting.GetConnectionName()
+			unknown = ""
+		}, setUnknown)
+
+		switch code := status.Code(err); {
+		case err == nil:
+			return client.reportExited(PrintableLine(req.GetCommandId()), exited)
+		case timeout > 0 && (ctx.Err() != nil || code == codes.DeadlineExceeded):
+			state := "is still running"
+			if unknown != "" {
+				state = "has no known exit status (" + unknown + ")"
+			}
+
+			fmt.Fprintf(client.errWriter, "graft: %s %s after %s\n", PrintableLine(req.GetCommandId()), state, timeout)
+
+			return WaitTimeoutExitCode, nil
+		case code == codes.Unimplemented:
+			return 0, errors.New("the local daemon needs an update for this; run 'graft daemon restart'")
+		case ctx.Err() != nil || (code != codes.Unavailable && code != codes.Canceled):
+			return 0, err
+		}
+
+		setUnknown("lost connection to the local daemon")
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(reattachInitialBackoff):
+		}
+	}
+}
+
+// waitUntilExited makes one WaitCommand request and returns how the command exited. The request itself waits
+// for the local daemon to run.
+func (client *LocalClient) waitUntilExited(
+	ctx context.Context,
+	req *graftv1.WaitCommandRequest,
+	onWaiting func(*graftv1.CommandWaiting),
+	onUnreachable func(reason string),
+) (*graftv1.CommandExited, error) {
+	stream, err := client.WaitCommand(ctx, req, grpc.WaitForReady(true))
+	if err != nil {
+		return nil, errors.Wrap(err)
+	}
+
+	for {
+		resp, err := stream.Recv()
+		if err != nil {
+			return nil, errors.Wrap(err)
+		}
+
+		switch data := resp.GetData().(type) {
+		case *graftv1.WaitCommandResponse_Exited:
+			return data.Exited, nil
+		case *graftv1.WaitCommandResponse_Waiting:
+			onWaiting(data.Waiting)
+		case *graftv1.WaitCommandResponse_Unreachable:
+			onUnreachable(fmt.Sprintf("connection %s is down (%s)",
+				data.Unreachable.GetConnectionName(), PrintableLine(data.Unreachable.GetReason())))
+		}
+	}
+}
+
+// reportExited prints the end of a command's output and returns its exit status.
+func (client *LocalClient) reportExited(commandID string, exited *graftv1.CommandExited) (int, error) {
+	client.reportDroppedOutput(exited.GetStdoutDropped(), exited.GetStderrDropped())
+
+	if _, err := client.outWriter.Write(exited.GetStdoutTail()); err != nil {
+		return 0, errors.Wrap(err)
+	}
+
+	if _, err := client.errWriter.Write(exited.GetStderrTail()); err != nil {
+		return 0, errors.Wrap(err)
+	}
+
+	// The line about the exit starts on a line of its own, also on a terminal that shows both streams.
+	lastOutput := exited.GetStderrTail()
+	if len(lastOutput) == 0 {
+		lastOutput = exited.GetStdoutTail()
+	}
+
+	if len(lastOutput) > 0 && !bytes.HasSuffix(lastOutput, []byte("\n")) {
+		fmt.Fprintln(client.errWriter)
+	}
+
+	if exited.GetError() != "" {
+		return 0, errors.Errorf("the exit status of %s is not known: %s", commandID, PrintableLine(exited.GetError()))
+	}
+
+	fmt.Fprintf(client.errWriter, "graft: %s exited with status %d\n", commandID, exited.GetExitStatus())
+
+	return int(exited.GetExitStatus()), nil
+}
+
+// reportDroppedOutput says on stderr how much of the start of a command's output is missing, if any is.
+func (client *LocalClient) reportDroppedOutput(stdoutDropped, stderrDropped uint64) {
+	report := func(stream string, dropped uint64) {
+		if dropped > 0 {
+			fmt.Fprintf(client.errWriter, "graft: the first %s of %s are missing; graft keeps the last %s\n",
+				humanize.IBytes(dropped), stream, humanize.IBytes(defaultOutputRingCapacity))
+		}
+	}
+
+	report("stdout", stdoutDropped)
+	report("stderr", stderrDropped)
+}
+
+// RemoveManagedCommand forgets a managed command that has exited, with its output.
+func (client *LocalClient) RemoveManagedCommand(ctx context.Context, commandID, connectionName string) error {
+	if _, err := client.RemoveCommand(ctx, &graftv1.RemoveCommandRequest{
+		CommandId:      commandID,
+		ConnectionName: connectionName,
+	}); err != nil {
+		if status.Code(err) == codes.Unimplemented {
+			return errors.New("the local daemon needs an update for this; run 'graft daemon restart'")
+		}
+
+		return client.handleError(err)
 	}
 
 	return nil

@@ -46,7 +46,7 @@ availability and figuring out what's safe to add to `--forward`.
 
 ## Running things on the remote
 
-### `graft run [-t/--to <connection>] [-m/--match <pattern>] <command> [args...]`
+### `graft run [-t/--to <connection>] [-m/--match <pattern>] [-d [--name <name>]] <command> [args...]`
 
 Run a command on a remote connection. Connection selection follows the
 hierarchy (explicit `--to` -> session pin -> CWD-based).
@@ -60,6 +60,54 @@ hierarchy (explicit `--to` -> session pin -> CWD-based).
   maximum exit code from any target.
 - Use `--` to separate graft's flags from the command if there is any
   ambiguity.
+
+- `-d, --detach` starts the command, prints its id and returns. The command
+  keeps running without a client. `--name <name>` gives it a name that works
+  wherever an id does. `--pty` gives it a terminal for a later attach.
+
+### `graft wait [--timeout <duration>] [-n/--lines <N>] [--to <connection>] <id or name>`
+
+Wait for a detached command to end. Prints the last N lines (default 20) of
+its stdout and of its stderr, then exits with its exit status. Returns at once
+if the command has already ended, and can be repeated.
+
+- It only watches. Killing `graft wait` never affects the command.
+- `--timeout` takes a duration with a unit (`90s`, `10m`). Without it there is
+  no limit.
+- It keeps waiting while the connection is down, and says so on stderr. To
+  start waiting while it is down, pass `--to`. Without it the error is `no
+  connection has command: <id> (no answer from: <connection>)`.
+- Exit status 124: the timeout passed first. 125: `graft wait` itself failed
+  (no such command, daemon too old, bad flag). Everything else is the
+  command's. Since a command can exit with 124 or 125 too, the last line on
+  stderr settles it: `graft: <id> exited with status N`, or `graft: <id> is
+  still running after ...`, or `graft: <id> has no known exit status (...)` if
+  the connection was down when the timeout passed.
+
+### `graft ps [--to <connection>]`
+
+List the commands the remote daemons manage, running and finished, with id,
+name, state (`attached`, `detached`, `exited(N)`), start time and command.
+Finished commands stay for 7 days, and at most 100 of them per remote.
+
+### `graft attach [--to <connection>] <id or name>`
+
+Re-attach the terminal to a command, or replay the output of a finished one,
+and exit with its status. It forwards signals to the command, so never run it
+under `timeout`, which ends the command. Use `graft wait` to wait.
+
+### `graft detach [--to <connection>] <id or name>`
+
+Disconnect the client attached to a command. The command keeps running.
+
+### `graft kill [--to <connection>] [-s/--signal <name>] <id or name>`
+
+Signal a command's process group (default SIGTERM). A finished command is
+left as it is.
+
+### `graft rm [--to <connection>] <id or name>...`
+
+Remove finished commands and their output. Fails for a running one.
 
 ### `graft shell [--to <connection>]`
 

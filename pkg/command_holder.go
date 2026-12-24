@@ -118,6 +118,7 @@ type holderLaunch struct {
 	Display        string   `json:"display"`
 	CWD            string   `json:"cwd"`
 	StartedAtUnix  int64    `json:"startedAtUnix"` // the start time the daemon lists
+	Name           string   `json:"name,omitempty"`
 }
 
 // holderState is a holder's <id>.json file, which a daemon reads to find and
@@ -131,6 +132,7 @@ type holderState struct {
 	CWD           string `json:"cwd"`
 	Pty           bool   `json:"pty"`
 	StartedAtUnix int64  `json:"startedAtUnix"`
+	Name          string `json:"name,omitempty"`
 }
 
 // holderFiles are the paths of one holder's files.
@@ -309,6 +311,7 @@ func startCommandHolder(dir, id string, launchReader io.Reader) (*commandHolder,
 		CWD:           launch.CWD,
 		Pty:           launch.Pty,
 		StartedAtUnix: launch.StartedAtUnix,
+		Name:          launch.Name,
 	}
 
 	if err := writeHolderState(files.state, state); err != nil {
@@ -328,13 +331,18 @@ func startCommandHolder(dir, id string, launchReader io.Reader) (*commandHolder,
 
 // writeHolderState writes a holder state file atomically.
 func writeHolderState(path string, state holderState) error {
-	stateJSON, err := json.Marshal(state)
+	return writeJSONFile(path, state)
+}
+
+// writeJSONFile atomically writes value as JSON to a file that only its owner can read.
+func writeJSONFile(path string, value any) error {
+	valueJSON, err := json.Marshal(value)
 	if err != nil {
 		return errors.Wrap(err)
 	}
 
 	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, stateJSON, 0o600); err != nil {
+	if err := os.WriteFile(tmpPath, valueJSON, 0o600); err != nil {
 		return errors.Wrap(err)
 	}
 

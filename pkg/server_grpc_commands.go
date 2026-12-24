@@ -3,6 +3,7 @@ package graft
 import (
 	"context"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -151,8 +152,8 @@ func (srv *Server) KillCommand(
 		}
 
 		if exitStatus, exited, _ := managed.ExitStatus(); exited { //nolint:errcheck // liveness peek only
-			// Nothing left to signal; report the exit and forget the entry.
-			srv.cmdRegistry.Remove(req.GetCommandId())
+			// Nothing left to signal, and nobody left to deliver a kill-policy command's exit to.
+			srv.removeDelivered(managed)
 
 			return &graftv1.KillCommandResponse{WasExited: true, ExitStatus: int64(exitStatus)}, nil
 		}
@@ -192,15 +193,31 @@ func (srv *Server) KillCommand(
 	return resp, nil
 }
 
-// findCommandConnection resolves which connection owns a command: directly by
-// name when given, otherwise by asking every connected connection.
+// commandIDPattern is what newCommandID returns. A remote can claim any id, so other text is never taken for one.
+var commandIDPattern = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+// IsCommandID returns whether text looks like the id of a command.
+func IsCommandID(text string) bool {
+	return commandIDPattern.MatchString(text)
+}
+
+// findCommandConnection resolves which connection owns a command, given by id or name: directly by
+// connection name when given, otherwise by asking every connection. It returns FailedPrecondition if several remotes
+// have such a command, or if only the name matches and a remote that did not answer could have the name too.
 func (srv *Server) findCommandConnection(
 	ctx context.Context,
-	connectionName, commandID string,
+	connectionName, idOrName string,
 ) (*Connection, error) {
 	if connectionName != "" {
 		return srv.connMgr.Connection(connectionName)
 	}
+
+	var (
+		found   *Connection
+		foundID bool     // whether the id matches, and not only the name
+		owners  []string // the remotes with such a command
+		silent  []string // the remotes that could not be asked
+	)
 
 	for _, g := range groupConnectionsByDaemon(srv.connMgr.Connections(), "") {
 		label := strings.Join(g.names, ", ")
@@ -209,17 +226,37 @@ func (srv *Server) findCommandConnection(
 		if err != nil {
 			slog.DebugContext(ctx, "error listing commands for connection", "connection", label, "error", err)
 
+			silent = append(silent, label)
+
 			continue
 		}
 
-		for _, info := range commands {
-			if info.GetCommandId() == commandID {
-				return g.conn, nil
-			}
+		hasID := IsCommandID(idOrName) && slices.ContainsFunc(commands, func(info *graftv1.CommandInfo) bool {
+			return info.GetCommandId() == idOrName
+		})
+
+		if hasID || slices.ContainsFunc(commands, func(info *graftv1.CommandInfo) bool { return info.GetName() == idOrName }) {
+			owners = append(owners, label)
+			found, foundID = g.conn, hasID
 		}
 	}
 
-	return nil, errors.Wrap(status.Error(codes.NotFound, "no connection has command: "+commandID))
+	switch {
+	case len(owners) > 1:
+		return nil, errors.Wrap(status.Errorf(codes.FailedPrecondition,
+			"several connections have a command %s: %s; choose one with --to", idOrName, strings.Join(owners, "; ")))
+	case found != nil && !foundID && len(silent) > 0:
+		return nil, errors.Wrap(status.Errorf(codes.FailedPrecondition,
+			"%s has a command named %s, but there is no answer from %s, which could have one too; choose one with --to",
+			owners[0], idOrName, strings.Join(silent, "; ")))
+	case found != nil:
+		return found, nil
+	case len(silent) > 0:
+		return nil, errors.Wrap(status.Errorf(codes.NotFound,
+			"no connection has command: %s (no answer from: %s)", idOrName, strings.Join(silent, "; ")))
+	default:
+		return nil, errors.Wrap(status.Error(codes.NotFound, "no connection has command: "+idOrName))
+	}
 }
 
 // DetachCommand disconnects a managed command's attached client, leaving the

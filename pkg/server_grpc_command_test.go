@@ -169,10 +169,36 @@ func TestRunCommandKeepPolicySurvivesDetachAndReattaches(t *testing.T) {
 		}
 	}
 
-	// Delivered exit status removes the command from the list.
-	waitForCommandState(t, client, func(infos []*graftv1.CommandInfo) bool {
-		return len(infos) == 0
+	// A command that ran without its client stays listed.
+	infos := listCommandsOnDaemon(t, client)
+	test.That(t, len(infos), test.ShouldEqual, 1)
+	test.That(t, infos[0].GetRunning(), test.ShouldBeFalse)
+	test.That(t, infos[0].GetExitStatus(), test.ShouldEqual, 5)
+}
+
+// TestRunCommandForgetsDeliveredExit covers what is not to pile up in graft ps, a command whose client stayed.
+// One started detached stays even if it exits before its client has left.
+func TestRunCommandForgetsDeliveredExit(t *testing.T) {
+	sockPath := startTestRemoteDaemon(t)
+	client := graftv1.NewGraftServiceClient(connectToTestDaemon(t, sockPath).ClientConn())
+
+	runClient, _, _ := startCommandRequestOnDaemon(t, client, &graftv1.StartCommand{
+		Command: "true", AllocatePty: true, // kept, like any interactive command
 	})
+	test.That(t, recvExitStatus(t, runClient), test.ShouldEqual, 0)
+
+	detachedClient, detachedID, _ := startCommandOnDaemon(t, client, "exit 3", graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP)
+	test.That(t, recvExitStatus(t, detachedClient), test.ShouldEqual, 3)
+
+	// The stream ends after the daemon has decided what to forget.
+	for _, stream := range []graftv1.GraftService_RunCommandClient{runClient, detachedClient} {
+		_, err := stream.Recv()
+		test.That(t, err, test.ShouldEqual, io.EOF)
+	}
+
+	infos := listCommandsOnDaemon(t, client)
+	test.That(t, len(infos), test.ShouldEqual, 1)
+	test.That(t, infos[0].GetCommandId(), test.ShouldEqual, detachedID)
 }
 
 func TestRunCommandKillPolicyDiesOnDetach(t *testing.T) {
@@ -240,15 +266,13 @@ func TestKillCommandRPC(t *testing.T) {
 		return len(infos) == 1 && !infos[0].GetRunning()
 	})
 
-	// ...and killing an exited command forgets it.
-	_, err = client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
+	// ...and killing it again only says so.
+	resp, err := client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
 	test.That(t, err, test.ShouldBeNil)
+	test.That(t, resp.GetWasExited(), test.ShouldBeTrue)
+	test.That(t, len(listCommandsOnDaemon(t, client)), test.ShouldEqual, 1)
 
-	waitForCommandState(t, client, func(infos []*graftv1.CommandInfo) bool {
-		return len(infos) == 0
-	})
-
-	_, err = client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
+	_, err = client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: "nope"})
 	test.That(t, status.Code(err), test.ShouldEqual, codes.NotFound)
 }
 

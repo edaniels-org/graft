@@ -1,7 +1,16 @@
 package main
 
 import (
+	"context"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
 	"github.com/spf13/cobra"
+
+	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
+	graft "github.com/edaniels/graft/pkg"
 )
 
 var psTo string
@@ -24,16 +33,20 @@ var psCmd = &cobra.Command{
 var attachTo string
 
 var attachCmd = &cobra.Command{
-	Use:   "attach <command-id>",
+	Use:   "attach <id or name>",
 	Short: "Re-attach to a managed command, replaying recent output",
-	Long: "Re-attach to a managed command, replaying recent output.\n\n" +
+	Long: "Re-attach to a managed command, replaying recent output. A command that\n" +
+		"has exited can be attached to any number of times.\n\n" +
+		"To only wait for a command, use `graft wait`. `timeout 60 graft attach`\n" +
+		"ends the command, because the SIGTERM is forwarded.\n\n" +
 		"Signals sent to graft while attached (Ctrl-C, SIGTERM, SIGQUIT,\n" +
 		"SIGUSR1/2) are forwarded to the command, like a local foreground\n" +
 		"process. Ctrl-] leaves the attachment the way closing the terminal\n" +
 		"does: a kept command keeps running. `graft detach <command-id>` from\n" +
 		"another terminal detaches and keeps the command alive regardless of\n" +
 		"its previous policy.",
-	Args: cobra.ExactArgs(1),
+	Args:              cobra.ExactArgs(1),
+	ValidArgsFunction: completeCommandIDs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx := newClient(cmd.Context(), cmd, args, false)
 		defer client.Close()
@@ -50,12 +63,13 @@ var attachCmd = &cobra.Command{
 var detachTo string
 
 var detachCmd = &cobra.Command{
-	Use:   "detach <command-id>",
+	Use:   "detach <id or name>",
 	Short: "Disconnect a command's attached client, leaving it running",
 	Long: "Disconnect whatever client is attached to a managed command. The\n" +
 		"command keeps running (it is flipped to keep-alive) and can be\n" +
 		"re-attached with `graft attach`.",
-	Args: cobra.ExactArgs(1),
+	Args:              cobra.ExactArgs(1),
+	ValidArgsFunction: completeCommandIDs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx := newClient(cmd.Context(), cmd, args, false)
 		defer client.Close()
@@ -74,9 +88,10 @@ var (
 )
 
 var killCmd = &cobra.Command{
-	Use:   "kill <command-id>",
-	Short: "Signal a managed command's process group",
-	Args:  cobra.ExactArgs(1),
+	Use:               "kill <id or name>",
+	Short:             "Signal a managed command's process group",
+	Args:              cobra.ExactArgs(1),
+	ValidArgsFunction: completeCommandIDs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx := newClient(cmd.Context(), cmd, args, false)
 		defer client.Close()
@@ -87,6 +102,118 @@ var killCmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+const waitDefaultLines = 20
+
+var (
+	waitTo      string
+	waitTimeout time.Duration
+	waitLines   int
+)
+
+var waitCmd = &cobra.Command{
+	Use:   "wait <id or name>",
+	Short: "Wait for a managed command to exit and return its exit status",
+	Long: "Wait for a managed command to exit, print the last lines of its output, and\n" +
+		"exit with its exit status.\n\n" +
+		"It only watches: it does not attach, and signals that end `graft wait` do\n" +
+		"not reach the command. It returns at once for a command that has already\n" +
+		"exited, and keeps waiting while the connection is down.\n\n" +
+		"Exit status:\n" +
+		"  124  the timeout passed first\n" +
+		"  125  graft wait failed, for example because there is no such command\n" +
+		"  any other is the command's own\n\n" +
+		"A command can exit with 124 or 125 too. The last line on stderr says which\n" +
+		"it was, \"exited with status 124\" or \"is still running\". It says \"has no\n" +
+		"known exit status\" if the connection was down when the timeout passed.",
+	Args: func(cmd *cobra.Command, args []string) error {
+		if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+			return cliExit(cmd, args, err, graft.WaitFailedExitCode)
+		}
+
+		return nil
+	},
+	ValidArgsFunction: completeCommandIDs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		// There is nothing to clean up or forward, so signals end this process as they do any other.
+		signal.Reset(syscall.SIGINT, syscall.SIGTERM)
+
+		client, ctx, err := graft.NewLocalClient(cmd.Context(), os.Stdout, os.Stderr, nil, false, logger)
+		if err != nil {
+			return cliExit(cmd, args, err, graft.WaitFailedExitCode)
+		}
+		defer client.Close()
+
+		exitCode, err := client.WaitManagedCommand(ctx, args[0], waitTo, waitTimeout, waitLines)
+		if err != nil {
+			return cliExit(cmd, args, err, graft.WaitFailedExitCode)
+		}
+
+		return cliExit(cmd, args, "", exitCode)
+	},
+}
+
+var rmTo string
+
+var rmCmd = &cobra.Command{
+	Use:   "rm <id or name>...",
+	Short: "Remove managed commands that have exited, with their output",
+	Long: "Remove managed commands that have exited, with their output. Without it, they\n" +
+		"stay for 7 days, and at most 100 of them on each remote.",
+	Args:              cobra.MinimumNArgs(1),
+	ValidArgsFunction: completeCommandIDs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		client, ctx := newClient(cmd.Context(), cmd, args, false)
+		defer client.Close()
+
+		for _, commandID := range args {
+			if err := client.RemoveManagedCommand(ctx, commandID, rmTo); err != nil {
+				return cliExit(cmd, args, err, 1)
+			}
+		}
+
+		return nil
+	},
+}
+
+// completeCommandIDs completes the ids of managed commands, each described by its name and command line.
+func completeCommandIDs(cmd *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	client, ctx, err := graft.NewLocalClient(ctx, os.Stdout, os.Stderr, nil, false, logger)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	defer client.Close()
+
+	commands, err := client.ListManagedCommands(ctx, cmd.Flag("to").Value.String())
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	return commandCompletions(commands), cobra.ShellCompDirectiveNoFileComp
+}
+
+// commandCompletions returns the completions for the commands. The remotes chose all the text, and a shell can put a
+// candidate on the command line without quotes, such as the start that several have in common. So a candidate starts
+// with an id that no other one has, which leaves out ids that two remotes claim.
+func commandCompletions(commands []*graftv1.CommandInfo) []string {
+	count := map[string]int{}
+	for _, info := range commands {
+		count[info.GetCommandId()]++
+	}
+
+	ids := make([]string, 0, len(commands))
+
+	for _, info := range commands {
+		if id := info.GetCommandId(); graft.IsCommandID(id) && count[id] == 1 {
+			ids = append(ids, cobra.CompletionWithDesc(id, graft.PrintableLine(info.GetName()+" "+info.GetCommand())))
+		}
+	}
+
+	return ids
 }
 
 func init() {
@@ -103,6 +230,19 @@ func init() {
 	killCmd.RegisterFlagCompletionFunc("to", completeConnectionNames) //nolint:errcheck
 	killCmd.Flags().StringVarP(&killSignal, "signal", "s", "", "Signal name to send (default SIGTERM)")
 
+	waitCmd.Flags().StringVarP(&waitTo, "to", "t", "", "Connection the command runs on (searched if unset)")
+	waitCmd.RegisterFlagCompletionFunc("to", completeConnectionNames) //nolint:errcheck
+	waitCmd.Flags().DurationVar(&waitTimeout, "timeout", 0, "Give up after this long, such as 90s or 10m (default no limit)")
+	waitCmd.Flags().IntVarP(&waitLines, "lines", "n", waitDefaultLines, "How many of the last lines of stdout and of stderr to print")
+	waitCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return cliExit(cmd, nil, err, graft.WaitFailedExitCode)
+	})
+
+	rmCmd.Flags().StringVarP(&rmTo, "to", "t", "", "Connection the command ran on (searched if unset)")
+	rmCmd.RegisterFlagCompletionFunc("to", completeConnectionNames) //nolint:errcheck
+
+	rootCmd.AddCommand(waitCmd)
+	rootCmd.AddCommand(rmCmd)
 	rootCmd.AddCommand(psCmd)
 	rootCmd.AddCommand(attachCmd)
 	rootCmd.AddCommand(detachCmd)

@@ -363,6 +363,13 @@ func (w holderStdin) Write(p []byte) (int, error) {
 // Close does nothing.
 func (holderStdin) Close() error { return nil }
 
+// holderRuns reports whether the holder process of the command id is running.
+func (reg *CommandRegistry) holderRuns(id string) bool {
+	state, err := readHolderState(commandHolderFiles(reg.holderDir, id).state)
+
+	return err == nil && processExists(state.HolderPID)
+}
+
 // processExists reports whether a process with the pid exists.
 func processExists(pid int) bool {
 	if pid <= 0 {
