@@ -87,6 +87,18 @@ func TestResolveProjectConnectParams(t *testing.T) {
 		test.That(t, params.ForwardPrefix, test.ShouldBeFalse)
 	})
 
+	t.Run("workspace sync without a remote directory leaves the remote root to the sync", func(t *testing.T) {
+		params := resolveProjectConnectParams(resolveProjectConnectInput{
+			projectDir:    "/home/user/arc/infra",
+			destConfig:    ProjectDestinationConfig{Host: "anvil-host"},
+			workspaceDir:  "/home/user/arc",
+			syncWorkspace: true,
+		})
+
+		test.That(t, params.RemoteRoot, test.ShouldBeEmpty)
+		test.That(t, params.SyncSource, test.ShouldEqual, "/home/user/arc")
+	})
+
 	t.Run("with workspace sync and prefix", func(t *testing.T) {
 		params := resolveProjectConnectParams(resolveProjectConnectInput{
 			projectDir:    "/home/user/arc/infra/anvil/cluster",

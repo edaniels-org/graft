@@ -3,6 +3,7 @@ package graft
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -20,9 +21,7 @@ type RootConfig struct {
 	configMu    sync.Mutex
 }
 
-// Validate ensures the configuration is valid, which is useful before/after (de)serialization.
-//
-// TODO(erd): Consider integrating validation into YAML unmarshaling.
+// Validate ensures the configuration is valid. Reload and Persist validate on their own.
 func (conf *RootConfig) Validate() error {
 	conf.configMu.Lock()
 	defer conf.configMu.Unlock()
@@ -50,7 +49,8 @@ func (conf *RootConfig) validate() error {
 	return nil
 }
 
-// Reload refreshes the config from the given path.
+// Reload refreshes the config from the given path. Repeated forwards in the file count once. The config
+// keeps its previous content if the file is invalid.
 func (conf *RootConfig) Reload(fromPath string) error {
 	conf.configMu.Lock()
 	defer conf.configMu.Unlock()
@@ -66,9 +66,31 @@ func (conf *RootConfig) Reload(fromPath string) error {
 		return errors.Wrap(err)
 	}
 
+	for idx := range newConfig.Connections {
+		conn := &newConfig.Connections[idx]
+		conn.Forward = appendMissing(nil, conn.Forward...)
+		conn.PrefixForward = appendMissing(nil, conn.PrefixForward...)
+		conn.EnvForward = appendMissing(nil, conn.EnvForward...)
+	}
+
+	if err := newConfig.validate(); err != nil {
+		return err
+	}
+
 	conf.cloneFrom(&newConfig)
 
-	return conf.validate()
+	return nil
+}
+
+// appendMissing appends each of items that list does not have yet.
+func appendMissing[T comparable](list []T, items ...T) []T {
+	for _, item := range items {
+		if !slices.Contains(list, item) {
+			list = append(list, item)
+		}
+	}
+
+	return list
 }
 
 // Persist saves the config to the given path.
@@ -195,7 +217,8 @@ type SynchronizationIntentConfig struct {
 type ConnectionConfig struct {
 	// The user-accessible name of the connection.
 	Name string `yaml:"name"`
-	// The fully qualified destination URI (e.g. an ssh:// or docker:// target).
+	// The destination URI (e.g. an ssh:// or docker:// target). The host of an ssh:// target is the one the user
+	// asked for, which can be an ssh config alias, so that the options of that alias apply after a restart.
 	Destination string `yaml:"destination"`
 	// The local filesystem root of the connection used for forwarding (+cwd/sync?) detection.
 	LocalRoot string `yaml:"localRoot"`

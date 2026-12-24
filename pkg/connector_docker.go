@@ -279,13 +279,15 @@ func newDockerConnector(
 		containerName = imageTag
 	}
 
+	ownURL := *destURL
+
 	return &dockerConnector{
 		identity:      identity,
 		engine:        engine,
 		containerName: containerName,
 		imageTag:      imageTag,
 		containerID:   destURL.Host,
-		destURL:       destURL,
+		destURL:       &ownURL,
 	}, nil
 }
 

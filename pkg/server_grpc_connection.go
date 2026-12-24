@@ -222,7 +222,7 @@ func formatSyncStatusDescription(ss *graftv1.SyncStatus) string {
 
 		if sp.GetCurrentPath() != "" {
 			b.WriteString(fmt.Sprintf("\n  Current file: %s (%s / %s)",
-				sp.GetCurrentPath(),
+				PrintableLine(sp.GetCurrentPath()),
 				humanize.Bytes(sp.GetCurrentReceivedSize()), humanize.Bytes(sp.GetCurrentExpectedSize())))
 		}
 	} else {
@@ -234,21 +234,21 @@ func formatSyncStatusDescription(ss *graftv1.SyncStatus) string {
 		b.WriteString(color.YellowString("\n\nConflicts:"))
 
 		for _, c := range ss.GetConflicts() {
-			b.WriteString("\n  " + c.GetPath())
+			b.WriteString("\n  " + PrintableLine(c.GetPath()))
 
 			for _, lc := range c.GetLocalChanges() {
-				b.WriteString("\n    Local:  " + lc)
+				b.WriteString("\n    Local:  " + PrintableLine(lc))
 			}
 
 			for _, rc := range c.GetRemoteChanges() {
-				b.WriteString("\n    Remote: " + rc)
+				b.WriteString("\n    Remote: " + PrintableLine(rc))
 			}
 		}
 	}
 
 	// Last error.
 	if ss.GetLastError() != "" {
-		b.WriteString(color.RedString("\n\nLast error: ") + ss.GetLastError())
+		b.WriteString(color.RedString("\n\nLast error: ") + Printable(ss.GetLastError()))
 	}
 
 	// Problems.
@@ -256,7 +256,7 @@ func formatSyncStatusDescription(ss *graftv1.SyncStatus) string {
 		b.WriteString(color.RedString("\n\nProblems:"))
 
 		for _, p := range ss.GetProblems() {
-			b.WriteString(fmt.Sprintf("\n  %s: %s", p.GetPath(), p.GetError()))
+			b.WriteString(fmt.Sprintf("\n  %s: %s", PrintableLine(p.GetPath()), PrintableLine(p.GetError())))
 		}
 	}
 
@@ -311,46 +311,43 @@ func (srv *Server) InitializeSSHConnection(
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
-	// TODO(erd): Add validation for destination, user, and name parameters.
-	dest := req.GetDestination()
-	user := req.GetUserName()
-	name := req.GetName()
+	ctx, done := srv.contextUntilStopped(ctx)
+	defer done()
 
-	destURL, err := ParseDestination(dest)
-	if err != nil {
-		return nil, err
-	}
-
-	destURL.Scheme = sshSchemeName
-	if user != "" && destURL.User == nil {
-		destURL.User = url.User(user)
-	}
-
-	slog.InfoContext(ctx, "InitializeSSHConnection",
-		"request", req,
-		"dest", destURL.String(),
-	)
 	localRoot := req.GetLocalRoot()
 	remoteRoot := req.GetRemoteRoot()
 
-	background := req.GetBackground()
-
-	conn, err := srv.connMgr.Initialize(ctx, name, destURL, localRoot, remoteRoot, srv.identity, background, req.GetWillSync())
+	destURL, err := ParseSSHConnectionRequest(req.GetName(), req.GetDestination(), req.GetUserName(), remoteRoot)
 	if err != nil {
 		return nil, err
 	}
 
-	// TODO(erd): Make the code for this the same path as docker to have no bugs
-	srv.rootConfig.Connections = append(srv.rootConfig.Connections, ConnectionConfig{
+	requestedDestination := destURL.String()
+
+	slog.InfoContext(ctx, "InitializeSSHConnection",
+		"request", req,
+		"dest", requestedDestination,
+	)
+
+	background := req.GetBackground()
+
+	conn, err := srv.connMgr.Initialize(ctx, req.GetName(), destURL, localRoot, remoteRoot, srv.identity, background,
+		announcedSyncFromRequest(req.GetWillSync(), localRoot, req.GetSyncSourceDir()))
+	if err != nil {
+		return nil, err
+	}
+
+	srv.saveNewConnection(ConnectionConfig{
 		Name:        conn.Name(),
-		Destination: conn.lockedDaemon().Destination(),
+		Destination: requestedDestination,
 		LocalRoot:   localRoot,
 		RemoteRoot:  conn.RemoteRoot(),
 		Background:  background,
 	})
-	srv.persistConfig()
 
-	return &graftv1.InitializeSSHConnectionResponse{Name: conn.Name()}, nil
+	return &graftv1.InitializeSSHConnectionResponse{
+		Name: conn.Name(), Note: srv.connMgr.unusedSettingsNote(ctx, conn, requestedDestination, srv.identity),
+	}, nil
 }
 
 // InitializeContainerConnection initializations a docker based connection.
@@ -361,8 +358,13 @@ func (srv *Server) InitializeContainerConnection(
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
-	// TODO(erd): better name... fix it up too for illegal term chars
+	ctx, done := srv.contextUntilStopped(ctx)
+	defer done()
+
 	name := ResolveConnectionName(req.GetName(), req.GetOperatingSystem())
+	if err := checkConnectionName(name); err != nil {
+		return nil, err
+	}
 
 	// Host is the container id, to be filled in later
 	var destURL url.URL
@@ -383,19 +385,20 @@ func (srv *Server) InitializeContainerConnection(
 
 	background := req.GetBackground()
 
-	conn, err := srv.connMgr.Initialize(ctx, name, &destURL, localRoot, remoteRoot, srv.identity, background, req.GetWillSync())
+	conn, err := srv.connMgr.Initialize(ctx, name, &destURL, localRoot, remoteRoot, srv.identity, background,
+		announcedSyncFromRequest(req.GetWillSync(), localRoot, req.GetSyncSourceDir()))
 	if err != nil {
 		return nil, err
 	}
 
-	srv.rootConfig.Connections = append(srv.rootConfig.Connections, ConnectionConfig{
+	// The destination has the id of the new container by now.
+	srv.saveNewConnection(ConnectionConfig{
 		Name:        conn.Name(),
 		Destination: conn.lockedDaemon().Destination(),
 		LocalRoot:   localRoot,
 		RemoteRoot:  conn.RemoteRoot(),
 		Background:  background,
 	})
-	srv.persistConfig()
 
 	return &graftv1.InitializeContainerConnectionResponse{Name: conn.Name()}, nil
 }
@@ -436,8 +439,8 @@ func (srv *Server) startRemovingConnection(ctx context.Context, name string) (<-
 	return remoteDone, nil
 }
 
-// DiscoverCommands streams all commands a daemon thinks it can allow a client to forward.
-// TODO(erd): the user and some kind of session probably matters, but avoid for now.
+// DiscoverCommands streams the commands that the user this daemon runs as can execute, and that the request's
+// allow list has, if there is one.
 func (srv *Server) DiscoverCommands(req *graftv1.DiscoverCommandsRequest, server graftv1.GraftService_DiscoverCommandsServer) error {
 	var (
 		knownCommands            []string
@@ -447,12 +450,6 @@ func (srv *Server) DiscoverCommands(req *graftv1.DiscoverCommandsRequest, server
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
-	// TODO(erd): Filter discovered commands using the allow list constructed above.
-	allowList := make(map[string]bool, len(req.GetAllowList()))
-	for _, allowed := range req.GetAllowList() {
-		allowList[allowed] = true
-	}
-
 	for {
 		// Periodic refresh for known directories via env providers.
 		var pathsFromEnvProviders map[string][]string
@@ -461,6 +458,14 @@ func (srv *Server) DiscoverCommands(req *graftv1.DiscoverCommandsRequest, server
 		}
 
 		commands, commandsByDirectory := collectCommandsFromPATH(pathsFromEnvProviders)
+
+		if allowList := req.GetAllowList(); len(allowList) > 0 {
+			commands = filterAllowedCommands(commands, allowList)
+			for dir, dirCommands := range commandsByDirectory {
+				commandsByDirectory[dir] = filterAllowedCommands(dirCommands, allowList)
+			}
+		}
+
 		if !slices.Equal(knownCommands, commands) || !reflect.DeepEqual(knownCommandsByDirectory, commandsByDirectory) {
 			knownCommands = commands
 			knownCommandsByDirectory = commandsByDirectory
@@ -491,6 +496,28 @@ func (srv *Server) DiscoverCommands(req *graftv1.DiscoverCommandsRequest, server
 			return nil
 		}
 	}
+}
+
+// filterAllowedCommands returns the command paths whose command name is in allowList.
+func filterAllowedCommands(commands, allowList []string) []string {
+	return slices.DeleteFunc(commands, func(command string) bool {
+		return !slices.Contains(allowList, filepath.Base(command))
+	})
+}
+
+// announcedSyncFromRequest returns the synchronization that follows a request to connect, or nil if none does.
+func announcedSyncFromRequest(willSync bool, localRoot, sourceDir string) *announcedSync {
+	if !willSync {
+		return nil
+	}
+
+	// Establishing the synchronization reports a directory that is not valid.
+	fromLocal, err := canonicalizeSyncFromLocal(localRoot, sourceDir)
+	if err != nil {
+		return &announcedSync{}
+	}
+
+	return &announcedSync{fromLocal: fromLocal}
 }
 
 // UpdateConnectionRoots updates the local and/or remote root directories for a connection.
@@ -560,8 +587,7 @@ func (srv *Server) GetConnectionAvailableCommands(
 }
 
 // UpdateConnectionForwardCommands adds the specified commands to be forwarded for a connection.
-//
-// TODO(erd): should this be replace or insert?
+// Commands that are already forwarded stay forwarded.
 func (srv *Server) UpdateConnectionForwardCommands(
 	_ context.Context,
 	req *graftv1.UpdateConnectionForwardCommandsRequest,
@@ -737,7 +763,11 @@ func (srv *Server) SyncFilesToConnection(
 		return nil, syncErr
 	}
 
-	if err := srv.UpdateSynchronizations(req.GetToConnectionName()); err != nil {
+	if conn.adoptSyncRoot(sourceDir) {
+		srv.connMgr.refreshDaemonRemoteRoots(conn.lockedDaemon())
+	}
+
+	if err := srv.UpdateSynchronization(req.GetToConnectionName(), sourceDir); err != nil {
 		return nil, err
 	}
 
@@ -781,7 +811,7 @@ func defaultSyncRemotePath(homeDir, identity, sourceDir string) string {
 // - allows us to move away from mutagen if needed
 //
 // The protocol is binary/opaque to us. It's a protobuf based protocol but not gRPC. We could actually
-// implement the idea of local/remote endpoints but it's a lot easier to just pass it through for now.
+// implement the idea of local/remote endpoints but it's a lot easier to just pass it through.
 func (srv *Server) SyncFilesToConnectionProtocol(server graftv1.GraftService_SyncFilesToConnectionProtocolServer) error {
 	stream := newMutagenSyncStreamServerWrapper(server)
 
@@ -881,7 +911,6 @@ func (srv *Server) ForwardSSHAgent(server graftv1.GraftService_ForwardSSHAgentSe
 	if err != nil {
 		srv.serverMu.Unlock()
 
-		// TODO(erd): Listen failure may leave restore goroutine blocked indefinitely.
 		return errors.Wrap(err)
 	}
 
@@ -932,6 +961,7 @@ func (srv *Server) ForwardSSHAgent(server graftv1.GraftService_ForwardSSHAgentSe
 
 		go func() {
 			defer func() {
+				nextConn.Close()
 				slog.Debug("done serving ssh agent connection")
 			}()
 

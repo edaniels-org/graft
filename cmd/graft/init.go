@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v2"
 
 	"github.com/edaniels/graft/errors"
+	graft "github.com/edaniels/graft/pkg"
 )
 
 var (
@@ -97,6 +98,11 @@ func runInitProject(cmd *cobra.Command, args []string, localDir, rawDestination 
 		host = destination[i+1:]
 	} else {
 		host = destination
+	}
+
+	// Refuse here what connecting with the new file would refuse.
+	if _, checkErr := graft.ParseSSHConnectionRequest(initName, host, user, remoteDir); checkErr != nil {
+		return errors.Wrap(checkErr)
 	}
 
 	cfg := buildProjectConfig(initName, host, user, remoteDir, initForward, initForwardPrefix, initSync, initSyncGit)

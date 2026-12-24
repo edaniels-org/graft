@@ -182,7 +182,7 @@ func TestRemoteRootWithVariableIsRefused(t *testing.T) {
 
 	mgr.RegisterConnectorFactory(sshSchemeName, &fakeConnectorFactory{connector: &noopConnector{}})
 
-	_, err := mgr.Initialize(t.Context(), "new", &url.URL{Scheme: sshSchemeName, Host: "h"}, "", root, "", false, true)
+	_, err := mgr.Initialize(t.Context(), "new", &url.URL{Scheme: sshSchemeName, Host: "h"}, "", root, "", false, &announcedSync{})
 	refused(err)
 
 	localRoot := t.TempDir()

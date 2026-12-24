@@ -59,9 +59,7 @@ func (srv *Server) Shutdown(_ context.Context, _ *graftv1.ShutdownRequest) (*gra
 
 // Restart initiates a restart for this daemon.
 func (srv *Server) Restart(_ context.Context, _ *graftv1.RestartRequest) (*graftv1.RestartResponse, error) {
-	srv.serverMu.Lock()
-	srv.restartRequested = true
-	srv.serverMu.Unlock()
+	srv.restartRequested.Store(true)
 
 	return &graftv1.RestartResponse{}, killSelf()
 }
@@ -69,8 +67,8 @@ func (srv *Server) Restart(_ context.Context, _ *graftv1.RestartRequest) (*graft
 // OOBMessages subscribes to a broadcast stream of out-of-band messages that this daemon
 // can use to send clients information not strictly related to forwarded commands.
 //
-// TODO(erd): Evaluate if the correlation id concept is needed. It doesn't seem like it is
-// and the demuxing could be eliminated without it.
+// Every subscriber gets the messages of all clients. A client prints only those with its own correlation id,
+// so that it does not show the progress of a command running in another terminal.
 func (srv *Server) OOBMessages(_ *graftv1.OOBMessagesRequest, server graftv1.GraftService_OOBMessagesServer) error {
 	listener, doneWithListener := srv.listenToOOB()
 	defer doneWithListener()

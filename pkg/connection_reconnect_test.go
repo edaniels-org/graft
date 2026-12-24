@@ -1,7 +1,9 @@
 package graft
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.viam.com/test"
@@ -116,6 +119,9 @@ func (m *mockReconnectConnector) RunOneShotCommand(_ context.Context, command st
 	switch command {
 	case unameOSCmd + " && " + unameArchCmd + " && " + homeDirCmd:
 		return "Linux\nx86_64\n" + m.oneShotOut + "\n", nil
+	case privatePathCheck(m.oneShotOut, "d") + " && " + privatePathCheck(filepath.Join(m.oneShotOut, daemonBinName(osLinux, "amd64")), "f"):
+		// No daemon has to be shut down before the installation then, which takes seconds.
+		return "", errors.New("no daemon binary")
 	default:
 		return "", nil
 	}
@@ -146,17 +152,14 @@ func (m *mockReconnectConnector) Close() error {
 	return nil
 }
 
-// TODO(erd): unify with newRemoteDaemon so tests exercise real construction.
+// newTestDaemon returns a daemon that is connected through connector.
 func newTestDaemon(t *testing.T, connector RemoteConnector) *remoteDaemon {
 	t.Helper()
 
 	d := newRemoteDaemon(connector, slog.LevelDebug)
 	d.runCtx = t.Context()
-	d.mu.Lock()
-	d.remoteConn = newMockRemoteDaemonConnection()
-	d.state = ConnectionStateConnected
-	d.homeDir = "/home/test"
-	d.mu.Unlock()
+	d.setConnectedState("/home/test", "", newMockRemoteDaemonConnection())
+	d.setState(ConnectionStateConnected)
 
 	return d
 }
@@ -211,6 +214,71 @@ func TestReconnectRetriesUntilSuccess(t *testing.T) {
 
 	state, _ := daemon.State()
 	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+}
+
+func TestReconnectReportsWhyItFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connector := &mockReconnectConnector{initErr: errors.New("not a known host"), connectOK: true, oneShotOut: "/home/user"}
+		daemon := newRemoteDaemon(connector, slog.LevelDebug)
+		daemon.runCtx = t.Context()
+		t.Cleanup(func() { errors.Unchecked(daemon.Close()) })
+
+		test.That(t, daemon.Initialize(t.Context(), nil), test.ShouldNotBeNil)
+
+		state, reason := daemon.State()
+		test.That(t, state, test.ShouldEqual, ConnectionStateFailed)
+		test.That(t, reason, test.ShouldEqual, "not a known host")
+
+		connector.onInit = func(count int32) {
+			switch count {
+			case 2:
+				connector.mu.Lock()
+				connector.initErr = errors.New("host key has changed")
+				connector.mu.Unlock()
+			case 3:
+				state, reason = daemon.State()
+
+				connector.mu.Lock()
+				connector.initErr = nil
+				connector.mu.Unlock()
+			}
+		}
+
+		test.That(t, daemon.Reconnect(t.Context()), test.ShouldBeTrue)
+		test.That(t, state, test.ShouldEqual, ConnectionStateReconnecting)
+		test.That(t, reason, test.ShouldEqual, "host key has changed")
+
+		state, reason = daemon.State()
+		test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+		test.That(t, reason, test.ShouldBeEmpty)
+	})
+}
+
+func TestTextFromRemoteCannotControlTerminal(t *testing.T) {
+	const text = "\x1b]0;title\a\u009b2J\u202eevil\r\nbox (Connected)"
+
+	daemon := newTestDaemon(t, &mockReconnectConnector{destination: "ssh://h"})
+	daemon.setState(ConnectionStateReconnecting)
+	daemon.setReconnectReason(text)
+	daemon.reconcilePortForwards(t.Context(), []*graftv1.PortInfo{{Protocol: text, Port: 1}})
+	test.That(t, daemon.PortForwardStatuses(), test.ShouldBeEmpty)
+
+	client, _ := newTestLocalClient(t, newTestServer(t, nil, newConnection(daemon, "c", "", "", false)))
+	statusText, err := client.GetStatus(t.Context())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, statusText, test.ShouldContainSubstring, "evil box (Connected))\n")
+
+	line, err := json.Marshal(map[string]string{"msg": text, "error": text})
+	test.That(t, err, test.ShouldBeNil)
+
+	var log bytes.Buffer
+	RenderJSONLogLine(&log, string(line))
+
+	for _, shown := range []string{statusText, log.String()} {
+		for _, control := range []string{"\x1b]", "\a", "\u009b", "\u202e", "\r"} {
+			test.That(t, shown, test.ShouldNotContainSubstring, control)
+		}
+	}
 }
 
 func TestReconnectAbortsOnClose(t *testing.T) {
@@ -313,9 +381,7 @@ func newFailedTestDaemon(t *testing.T, connector *mockReconnectConnector) *remot
 
 	d := newRemoteDaemon(connector, slog.LevelDebug)
 	d.runCtx = t.Context()
-	d.mu.Lock()
-	d.state = ConnectionStateFailed
-	d.mu.Unlock()
+	d.setState(ConnectionStateFailed)
 
 	return d
 }

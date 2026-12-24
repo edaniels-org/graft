@@ -184,6 +184,19 @@ func TestRunInitProject(t *testing.T) {
 		test.That(t, dest.Sync, test.ShouldBeTrue)
 	})
 
+	t.Run("refuses what connect refuses", func(t *testing.T) {
+		dir := t.TempDir()
+
+		resetInitFlags()
+
+		err := runInitProject(nil, nil, dir, "ubuntu@myhost:$HOME/proj")
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "use ~/")
+
+		_, err = os.Stat(filepath.Join(dir, "graft.yaml"))
+		test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
+	})
+
 	t.Run("refuses overwrite without force", func(t *testing.T) {
 		dir := t.TempDir()
 		err := os.WriteFile(filepath.Join(dir, "graft.yaml"), []byte("existing"), 0o600)

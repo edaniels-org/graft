@@ -75,23 +75,11 @@ func (client *LocalClient) PrintManagedCommands(ctx context.Context, connectionN
 		started := time.Unix(info.GetStartedAtUnix(), 0).Format(time.DateTime)
 
 		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
-			info.GetCommandId(), info.GetConnectionName(), state, started,
-			sanitizeTableCell(info.GetCommand()))
+			PrintableLine(info.GetCommandId()), info.GetConnectionName(), state, started,
+			PrintableLine(info.GetCommand()))
 	}
 
 	return errors.Wrap(writer.Flush())
-}
-
-// sanitizeTableCell keeps command lines from corrupting the tab-aligned table.
-func sanitizeTableCell(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '\t', '\n', '\r':
-			return ' '
-		default:
-			return r
-		}
-	}, s)
 }
 
 // KillManagedCommand signals a managed command's process group. An empty

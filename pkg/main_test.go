@@ -1,7 +1,11 @@
 package graft
 
 import (
+	"context"
 	"os"
+	"os/exec"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -12,5 +16,31 @@ func TestMain(m *testing.M) {
 		os.Exit(CommandHolderMain(os.Args[2:]))
 	}
 
+	keepGoCaches()
+	compileBinariesOnce()
+
 	os.Exit(m.Run())
+}
+
+// keepGoCaches makes Go use the same caches after a test changes HOME. In an empty one it would download all modules,
+// as read-only files that the test cannot delete. Without Go there is nothing to keep.
+func keepGoCaches() {
+	for _, name := range []string{"GOCACHE", "GOMODCACHE", "GOPATH"} {
+		if dir, err := exec.CommandContext(context.Background(), "go", "env", name).Output(); err == nil {
+			os.Setenv(name, strings.TrimSpace(string(dir)))
+		}
+	}
+}
+
+// compileBinariesOnce makes all tests share the daemon binaries that connections compile.
+func compileBinariesOnce() {
+	var builds sync.Map // from OS and architecture to a func that returns the path
+
+	buildLocalBinary = func(_ context.Context, osName, archName string) (string, error) {
+		build, _ := builds.LoadOrStore(osName+"/"+archName, sync.OnceValues(func() (string, error) {
+			return compileLocalBinary(context.Background(), osName, archName)
+		}))
+
+		return build.(func() (string, error))() //nolint:forcetypeassert // it has no other values
+	}
 }

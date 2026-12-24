@@ -13,17 +13,37 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
-func TestConnectionManagerConnectionsSnapshot(t *testing.T) {
+// newTestConnectionManager returns a real manager that keeps its files in a directory of the test.
+func newTestConnectionManager(t *testing.T) *ConnectionManager {
+	t.Helper()
+
+	useTestStateHome(t)
+
 	mgr := NewConnectionManager(slog.LevelDebug)
-	defer mgr.Close()
+	t.Cleanup(mgr.Close)
+	test.That(t, os.MkdirAll(filepath.Dir(mgr.connectionRootsPath), DirPerms), test.ShouldBeNil)
+
+	return mgr
+}
+
+// newTestManagedDaemon returns a connected daemon for [ConnectionManager.createConnection].
+func newTestManagedDaemon(mgr *ConnectionManager) *remoteDaemon {
+	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
+	daemon.runCtx = mgr.runCtx
+	daemon.setState(ConnectionStateConnected)
+
+	return daemon
+}
+
+func TestConnectionManagerConnectionsSnapshot(t *testing.T) {
+	mgr := newTestConnectionManager(t)
 
 	// Empty manager returns empty map.
 	conns := mgr.Connections()
 	test.That(t, conns, test.ShouldBeEmpty)
 
 	// Add a connection directly to the map (simulating createConnection).
-	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-	daemon.runCtx = mgr.runCtx
+	daemon := newTestManagedDaemon(mgr)
 	conn, err := mgr.createConnection("test-conn", "/local", "/remote", daemon, false)
 	test.That(t, err, test.ShouldBeNil)
 
@@ -57,29 +77,28 @@ func TestConnectionManagerConnectionVisibleDuringInit(t *testing.T) {
 		},
 	}
 
-	mgr := NewConnectionManager(slog.LevelDebug)
-	defer mgr.Close()
+	mgr := newTestConnectionManager(t)
 
 	mgr.RegisterConnectorFactory("ssh", &fakeConnectorFactory{connector: connector})
 
 	destURL, err := url.Parse("ssh://host")
 	test.That(t, err, test.ShouldBeNil)
 
+	// A registered connection exists before anything connects it.
+	conn, err := mgr.Register(t.Context(), "myconn", destURL, "/local", "/remote", "", false)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, mgr.Connections()["myconn"], test.ShouldEqual, conn)
+
 	initDone := make(chan error, 1)
 
 	go func() {
-		_, err := mgr.Restore(t.Context(), "myconn", destURL, "/local", "/remote", "", false)
-		initDone <- err
+		initDone <- mgr.Connect(t.Context(), conn, destURL, "")
 	}()
 
 	// Wait for transport init to start.
 	<-initStarted
 
 	// Connection should be visible in Initializing state.
-	conns := mgr.Connections()
-	test.That(t, len(conns), test.ShouldEqual, 1)
-	conn := conns["myconn"]
-	test.That(t, conn, test.ShouldNotBeNil)
 	state, _ := conn.State()
 	test.That(t, state, test.ShouldEqual, ConnectionStateInitializing)
 
@@ -95,60 +114,50 @@ func TestConnectionManagerFailedInitDestroyIfFailRemovesConnection(t *testing.T)
 		},
 	}
 
-	mgr := NewConnectionManager(slog.LevelDebug)
-	defer mgr.Close()
+	mgr := newTestConnectionManager(t)
 
 	mgr.RegisterConnectorFactory("ssh", &fakeConnectorFactory{connector: connector})
 
 	destURL, err := url.Parse("ssh://host")
 	test.That(t, err, test.ShouldBeNil)
 
-	// Initialize (destroyIfFail=true) should fail and remove connection from map.
-	_, initErr := mgr.Initialize(t.Context(), "myconn", destURL, "/local", "/remote", "", false, false)
+	// Initialize should fail and remove connection from map.
+	_, initErr := mgr.Initialize(t.Context(), "myconn", destURL, "/local", "/remote", "", false, nil)
 	test.That(t, initErr, test.ShouldNotBeNil)
 
 	conns := mgr.Connections()
 	test.That(t, conns, test.ShouldBeEmpty)
 }
 
-func TestConnectionManagerFailedInitRestoreLeavesConnection(t *testing.T) {
+func TestConnectionManagerFailedConnectLeavesConnection(t *testing.T) {
 	connector := &fakeInitConnector{
 		initFunc: func(_ context.Context) (bool, error) {
 			return false, errors.New("transport failed")
 		},
 	}
 
-	mgr := NewConnectionManager(slog.LevelDebug)
-	defer mgr.Close()
+	mgr := newTestConnectionManager(t)
 
 	mgr.RegisterConnectorFactory("ssh", &fakeConnectorFactory{connector: connector})
 
 	destURL, err := url.Parse("ssh://host")
 	test.That(t, err, test.ShouldBeNil)
 
-	// Restore (destroyIfFail=false) should fail but leave connection in map and
-	// return the conn so callers can register desired state for later reconciliation.
-	restoredConn, restoreErr := mgr.Restore(t.Context(), "myconn", destURL, "/local", "/remote", "", false)
-	test.That(t, restoreErr, test.ShouldNotBeNil)
-	test.That(t, restoredConn, test.ShouldNotBeNil)
+	// Connect should fail but leave the connection in the map, so that its desired state is reconciled later.
+	conn, err := mgr.Register(t.Context(), "myconn", destURL, "/local", "/remote", "", false)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, mgr.Connect(t.Context(), conn, destURL, ""), test.ShouldNotBeNil)
+	test.That(t, mgr.Connections()["myconn"], test.ShouldEqual, conn)
 
-	conns := mgr.Connections()
-	test.That(t, len(conns), test.ShouldEqual, 1)
-	conn := conns["myconn"]
-	test.That(t, conn, test.ShouldNotBeNil)
-	test.That(t, restoredConn, test.ShouldEqual, conn)
 	state, _ := conn.State()
 	test.That(t, state, test.ShouldEqual, ConnectionStateFailed)
 }
 
 func TestConnectionManagerRemoveForwardCommands(t *testing.T) {
 	t.Run("removes commands from an existing connection", func(t *testing.T) {
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
-		daemon.setState(ConnectionStateConnected)
+		daemon := newTestManagedDaemon(mgr)
 		conn, createErr := mgr.createConnection("test-conn", "/local", "/remote", daemon, false)
 		test.That(t, createErr, test.ShouldBeNil)
 		conn.UpdateForwardCommands([]ForwardCommandIntent{
@@ -165,8 +174,7 @@ func TestConnectionManagerRemoveForwardCommands(t *testing.T) {
 	})
 
 	t.Run("returns error for unknown connection", func(t *testing.T) {
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
 		err := mgr.RemoveForwardCommands("nonexistent", []string{"go"})
 		test.That(t, err, test.ShouldNotBeNil)
@@ -176,12 +184,9 @@ func TestConnectionManagerRemoveForwardCommands(t *testing.T) {
 
 func TestConnectionManagerEnvForward(t *testing.T) {
 	t.Run("adds and removes env forward names on an existing connection", func(t *testing.T) {
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
-		daemon.setState(ConnectionStateConnected)
+		daemon := newTestManagedDaemon(mgr)
 		conn, createErr := mgr.createConnection("test-conn", "/local", "/remote", daemon, false)
 		test.That(t, createErr, test.ShouldBeNil)
 
@@ -195,8 +200,7 @@ func TestConnectionManagerEnvForward(t *testing.T) {
 	})
 
 	t.Run("returns error for unknown connection", func(t *testing.T) {
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
 		err := mgr.UpdateEnvForward("nonexistent", []string{"FOO_API_KEY"})
 		test.That(t, err, test.ShouldNotBeNil)
@@ -217,152 +221,61 @@ func (f *fakeConnectorFactory) CreateConnector(_ context.Context, _ *url.URL, _ 
 	return f.connector, nil
 }
 
-func TestWriteConnectionRootsFile(t *testing.T) {
-	rootDir := t.TempDir()
-	mgr := &ConnectionManager{
-		connections:         map[string]*Connection{},
-		connectionRootsPath: filepath.Join(rootDir, connectionRootsFileName),
+func TestConnectionRootsFile(t *testing.T) {
+	mgr := newTestConnectionManager(t)
+	daemon := newTestManagedDaemon(mgr)
+	readRoots := func() string {
+		data, err := os.ReadFile(mgr.connectionRootsPath)
+		test.That(t, err, test.ShouldBeNil)
+
+		return string(data)
 	}
 
-	t.Run("writes nothing when no connections", func(t *testing.T) {
-		mgr.writeConnectionRootsFile()
-
-		data, err := os.ReadFile(mgr.connectionRootsPath)
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, string(data), test.ShouldEqual, "")
-	})
-
-	t.Run("writes local root and name for each connection", func(t *testing.T) {
-		mgr.connections["dev"] = &Connection{name: "dev", localRoot: "/home/user/project"}
-		mgr.writeConnectionRootsFile()
-
-		data, err := os.ReadFile(mgr.connectionRootsPath)
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, string(data), test.ShouldEqual, "/home/user/project\tdev\n")
-	})
-
-	t.Run("skips connections with no local root", func(t *testing.T) {
-		mgr.connections["no-root"] = &Connection{name: "no-root", localRoot: ""}
-		mgr.writeConnectionRootsFile()
-
-		data, err := os.ReadFile(mgr.connectionRootsPath)
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, string(data), test.ShouldEqual, "/home/user/project\tdev\n")
-	})
-
-	t.Run("skips write when content unchanged", func(t *testing.T) {
-		// Remove connection without local root to get stable state
-		delete(mgr.connections, "no-root")
-		mgr.writeConnectionRootsFile()
-
-		info1, err := os.Stat(mgr.connectionRootsPath)
-		test.That(t, err, test.ShouldBeNil)
-
-		mgr.writeConnectionRootsFile()
-
-		info2, err := os.Stat(mgr.connectionRootsPath)
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, info2.ModTime(), test.ShouldEqual, info1.ModTime())
-	})
-
-	t.Run("empty path is a no-op", func(_ *testing.T) {
-		noPathMgr := &ConnectionManager{
-			connections:         map[string]*Connection{},
-			connectionRootsPath: "",
-		}
-		noPathMgr.connections["x"] = &Connection{name: "x", localRoot: "/tmp/x"}
-		// Should not panic or error
-		noPathMgr.writeConnectionRootsFile()
-	})
-
-	t.Run("resolves symlinks in local roots", func(t *testing.T) {
-		symlinkDir := t.TempDir()
-		realDir := filepath.Join(symlinkDir, "real")
-		test.That(t, os.Mkdir(realDir, DirPerms), test.ShouldBeNil)
-
-		linkPath := filepath.Join(symlinkDir, "link")
-		test.That(t, os.Symlink(realDir, linkPath), test.ShouldBeNil)
-
-		symlinkMgr := &ConnectionManager{
-			connections:         map[string]*Connection{},
-			connectionRootsPath: filepath.Join(symlinkDir, connectionRootsFileName),
-		}
-		symlinkMgr.connections["linked"] = &Connection{name: "linked", localRoot: linkPath}
-		symlinkMgr.writeConnectionRootsFile()
-
-		data, err := os.ReadFile(symlinkMgr.connectionRootsPath)
-		test.That(t, err, test.ShouldBeNil)
-
-		// The written path should be the resolved real path, not the symlink.
-		resolved, err := filepath.EvalSymlinks(linkPath)
-		test.That(t, err, test.ShouldBeNil)
-		resolved, err = filepath.Abs(resolved)
-		test.That(t, err, test.ShouldBeNil)
-
-		test.That(t, string(data), test.ShouldEqual, resolved+"\tlinked\n")
-	})
-}
-
-func TestRefreshConnectionRootsFile(t *testing.T) {
-	rootDir := t.TempDir()
-	mgr := &ConnectionManager{
-		connections:         map[string]*Connection{},
-		connectionRootsPath: filepath.Join(rootDir, connectionRootsFileName),
-	}
-	mgr.connections["dev"] = &Connection{name: "dev", localRoot: "/home/user/project"}
 	mgr.RefreshConnectionRootsFile()
+	test.That(t, readRoots(), test.ShouldEqual, "")
 
-	data, err := os.ReadFile(mgr.connectionRootsPath)
+	// The file has the path that a symlinked local root stands for.
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "/home/user/project\tdev\n")
-}
 
-func TestRunRecreatesConnectionRootsFile(t *testing.T) {
-	rootDir := t.TempDir()
-	runCtx, runCtxCancel := context.WithCancel(context.Background())
+	linkPath := filepath.Join(t.TempDir(), "link")
+	test.That(t, os.Symlink(realDir, linkPath), test.ShouldBeNil)
 
-	mgr := &ConnectionManager{
-		connections:         map[string]*Connection{},
-		daemons:             map[string]*remoteDaemon{},
-		schemes:             map[string]ConnectorFactory{},
-		connectionRootsPath: filepath.Join(rootDir, connectionRootsFileName),
-		runCtx:              runCtx,
-		runCtxCancel:        runCtxCancel,
+	for _, conn := range []struct {
+		name, localRoot string
+		background      bool
+	}{
+		{name: "dev", localRoot: "/home/user/project"},
+		{name: "linked", localRoot: linkPath},
+		{name: "no-root"},
+		{name: "background", localRoot: "/home/user/monorepo", background: true},
+	} {
+		_, err = mgr.createConnection(conn.name, conn.localRoot, "/remote", daemon, conn.background)
+		test.That(t, err, test.ShouldBeNil)
 	}
-	defer mgr.Close()
 
-	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-	daemon.runCtx = runCtx
-	mgr.connections["dev"] = newConnection(daemon, "dev", "/home/user/project", "/remote", false)
+	want := "/home/user/project\tdev\n" + realDir + "\tlinked\n"
+	test.That(t, readRoots(), test.ShouldEqual, want)
 
-	// Write the file initially.
-	mgr.connMgrMu.Lock()
-	mgr.writeConnectionRootsFile()
-	mgr.connMgrMu.Unlock()
-
-	_, err := os.Stat(mgr.connectionRootsPath)
+	// A tick leaves an unchanged file alone and writes a removed one again.
+	before, err := os.Stat(mgr.connectionRootsPath)
 	test.That(t, err, test.ShouldBeNil)
+	mgr.tick(t.Context())
 
-	// Delete the file to simulate external removal.
+	after, err := os.Stat(mgr.connectionRootsPath)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, after.ModTime(), test.ShouldEqual, before.ModTime())
+
 	test.That(t, os.Remove(mgr.connectionRootsPath), test.ShouldBeNil)
-	_, err = os.Stat(mgr.connectionRootsPath)
-	test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
-
-	// Run one tick: the file should be recreated.
-	mgr.tick(runCtx)
-
-	data, err := os.ReadFile(mgr.connectionRootsPath)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "/home/user/project\tdev\n")
+	mgr.tick(t.Context())
+	test.That(t, readRoots(), test.ShouldEqual, want)
 }
 
 func TestUpdateDaemonRemoteRoots(t *testing.T) {
 	t.Run("populated on connection creation", func(t *testing.T) {
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 
 		_, err := mgr.createConnection("conn1", "/local", "/remote/project", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
@@ -374,11 +287,9 @@ func TestUpdateDaemonRemoteRoots(t *testing.T) {
 	})
 
 	t.Run("accumulates across multiple connections on same daemon", func(t *testing.T) {
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 
 		_, err := mgr.createConnection("conn1", "/local1", "/remote/project1", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
@@ -400,11 +311,9 @@ func TestUpdateDaemonRemoteRoots(t *testing.T) {
 	})
 
 	t.Run("skips empty remote roots", func(t *testing.T) {
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 
 		_, err := mgr.createConnection("conn1", "/local", "", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
@@ -415,30 +324,10 @@ func TestUpdateDaemonRemoteRoots(t *testing.T) {
 	})
 }
 
-func TestConnectionByCWDSkipsBackground(t *testing.T) {
-	localRoot := t.TempDir()
-	subDir := filepath.Join(localRoot, "src")
-	test.That(t, os.MkdirAll(subDir, DirPerms), test.ShouldBeNil)
-
-	mgr := &ConnectionManager{
-		connections: map[string]*Connection{},
-	}
-	mgr.connections["bg"] = &Connection{name: "bg", localRoot: localRoot, background: true}
-
-	_, ok := mgr.matchConnectionByCWD(context.Background(), subDir, false)
-	test.That(t, ok, test.ShouldBeFalse)
-
-	_, ok = mgr.matchConnectionByCWD(context.Background(), subDir, true)
-	test.That(t, ok, test.ShouldBeTrue)
-}
-
 func TestConnectionByCWDBackgroundStillExplicitlyUsable(t *testing.T) {
-	mgr := NewConnectionManager(slog.LevelDebug)
-	defer mgr.Close()
+	mgr := newTestConnectionManager(t)
 
-	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-	daemon.runCtx = mgr.runCtx
-	daemon.setState(ConnectionStateConnected)
+	daemon := newTestManagedDaemon(mgr)
 	_, createErr := mgr.createConnection("bg-conn", "/local", "/remote", daemon, true)
 	test.That(t, createErr, test.ShouldBeNil)
 
@@ -448,77 +337,52 @@ func TestConnectionByCWDBackgroundStillExplicitlyUsable(t *testing.T) {
 	test.That(t, conn.Background(), test.ShouldBeTrue)
 }
 
-func TestWriteConnectionRootsFileExcludesBackground(t *testing.T) {
-	rootDir := t.TempDir()
-	mgr := &ConnectionManager{
-		connections:         map[string]*Connection{},
-		connectionRootsPath: filepath.Join(rootDir, connectionRootsFileName),
+func TestConnectionByCWD(t *testing.T) {
+	mgr := newTestConnectionManager(t)
+	daemon := newTestManagedDaemon(mgr)
+
+	root := t.TempDir()
+	projectRoot := filepath.Join(root, "project")
+	nestedRoot := filepath.Join(projectRoot, "nested")
+	backgroundRoot := filepath.Join(root, "background")
+
+	test.That(t, os.MkdirAll(nestedRoot, DirPerms), test.ShouldBeNil)
+	test.That(t, os.MkdirAll(backgroundRoot, DirPerms), test.ShouldBeNil)
+
+	for _, conn := range []struct {
+		name, localRoot string
+		background      bool
+	}{
+		{name: "project", localRoot: projectRoot},
+		{name: "nested", localRoot: nestedRoot, background: true},
+		{name: "background", localRoot: backgroundRoot, background: true},
+	} {
+		_, err := mgr.createConnection(conn.name, conn.localRoot, "/remote", daemon, conn.background)
+		test.That(t, err, test.ShouldBeNil)
 	}
 
-	mgr.connections["fg"] = &Connection{name: "fg", localRoot: "/home/user/project"}
-	mgr.connections["bg"] = &Connection{name: "bg", localRoot: "/home/user/monorepo", background: true}
-	mgr.writeConnectionRootsFile()
+	for _, tc := range []struct {
+		name, cwd       string
+		allowBackground bool
+		want            string
+	}{
+		{name: "local root", cwd: projectRoot, allowBackground: true, want: "project"},
+		{name: "background connection is not selected", cwd: nestedRoot, want: "project"},
+		{name: "several matches select none", cwd: nestedRoot, allowBackground: true},
+		{name: "background connection alone", cwd: backgroundRoot},
+		{name: "background connection when allowed", cwd: backgroundRoot, allowBackground: true, want: "background"},
+		{name: "outside all roots", cwd: root, allowBackground: true},
+		{name: "no cwd", allowBackground: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, ok := mgr.connectionByCWD(t.Context(), tc.cwd, tc.allowBackground)
+			test.That(t, ok, test.ShouldEqual, tc.want != "")
 
-	data, err := os.ReadFile(mgr.connectionRootsPath)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "/home/user/project\tfg\n")
-}
-
-func TestConnectionByCWD(t *testing.T) {
-	t.Run("single connection matches", func(t *testing.T) {
-		localRoot := t.TempDir()
-		subDir := filepath.Join(localRoot, "src")
-		test.That(t, os.MkdirAll(subDir, DirPerms), test.ShouldBeNil)
-
-		mgr := &ConnectionManager{
-			connections: map[string]*Connection{},
-		}
-		mgr.connections["dev"] = &Connection{name: "dev", localRoot: localRoot}
-
-		conn, ok := mgr.matchConnectionByCWD(context.Background(), subDir, true)
-		test.That(t, ok, test.ShouldBeTrue)
-		test.That(t, conn.Name(), test.ShouldEqual, "dev")
-	})
-
-	t.Run("multiple matches returns false", func(t *testing.T) {
-		wsRoot := t.TempDir()
-		projRoot := filepath.Join(wsRoot, "infra", "anvil")
-		projSubDir := filepath.Join(projRoot, "src")
-		test.That(t, os.MkdirAll(projSubDir, DirPerms), test.ShouldBeNil)
-
-		mgr := &ConnectionManager{
-			connections: map[string]*Connection{},
-		}
-		mgr.connections["workspace"] = &Connection{name: "workspace", localRoot: wsRoot}
-		mgr.connections["anvil"] = &Connection{name: "anvil", localRoot: projRoot}
-
-		// Both connections match projSubDir and should refuse to auto-select.
-		_, ok := mgr.matchConnectionByCWD(context.Background(), projSubDir, true)
-		test.That(t, ok, test.ShouldBeFalse)
-	})
-
-	t.Run("no match when cwd is outside all roots", func(t *testing.T) {
-		localRoot := t.TempDir()
-		otherDir := t.TempDir()
-
-		mgr := &ConnectionManager{
-			connections: map[string]*Connection{},
-		}
-		mgr.connections["dev"] = &Connection{name: "dev", localRoot: localRoot}
-
-		_, ok := mgr.matchConnectionByCWD(context.Background(), otherDir, true)
-		test.That(t, ok, test.ShouldBeFalse)
-	})
-
-	t.Run("empty cwd returns no match", func(t *testing.T) {
-		mgr := &ConnectionManager{
-			connections: map[string]*Connection{},
-		}
-		mgr.connections["dev"] = &Connection{name: "dev", localRoot: "/some/path"}
-
-		_, ok := mgr.matchConnectionByCWD(context.Background(), "", true)
-		test.That(t, ok, test.ShouldBeFalse)
-	})
+			if ok {
+				test.That(t, conn.Name(), test.ShouldEqual, tc.want)
+			}
+		})
+	}
 }
 
 func TestCreateConnectionRejectsOverlappingRoots(t *testing.T) {
@@ -527,11 +391,9 @@ func TestCreateConnectionRejectsOverlappingRoots(t *testing.T) {
 		childRoot := filepath.Join(parentRoot, "child")
 		test.That(t, os.MkdirAll(childRoot, DirPerms), test.ShouldBeNil)
 
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 		_, err := mgr.createConnection("child-conn", childRoot, "/remote", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
 
@@ -545,11 +407,9 @@ func TestCreateConnectionRejectsOverlappingRoots(t *testing.T) {
 		childRoot := filepath.Join(parentRoot, "child")
 		test.That(t, os.MkdirAll(childRoot, DirPerms), test.ShouldBeNil)
 
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 		_, err := mgr.createConnection("parent-conn", parentRoot, "/remote", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
 
@@ -563,11 +423,9 @@ func TestCreateConnectionRejectsOverlappingRoots(t *testing.T) {
 		childRoot := filepath.Join(parentRoot, "child")
 		test.That(t, os.MkdirAll(childRoot, DirPerms), test.ShouldBeNil)
 
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 		_, err := mgr.createConnection("fg-conn", childRoot, "/remote", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
 
@@ -579,11 +437,9 @@ func TestCreateConnectionRejectsOverlappingRoots(t *testing.T) {
 		rootA := t.TempDir()
 		rootB := t.TempDir()
 
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 		_, err := mgr.createConnection("connA", rootA, "/remote", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
 
@@ -594,11 +450,9 @@ func TestCreateConnectionRejectsOverlappingRoots(t *testing.T) {
 	t.Run("empty root never conflicts", func(t *testing.T) {
 		root := t.TempDir()
 
-		mgr := NewConnectionManager(slog.LevelDebug)
-		defer mgr.Close()
+		mgr := newTestConnectionManager(t)
 
-		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-		daemon.runCtx = mgr.runCtx
+		daemon := newTestManagedDaemon(mgr)
 		_, err := mgr.createConnection("connA", root, "/remote", daemon, false)
 		test.That(t, err, test.ShouldBeNil)
 
@@ -607,31 +461,17 @@ func TestCreateConnectionRejectsOverlappingRoots(t *testing.T) {
 	})
 }
 
-func TestCreateConnection_EmptyRemoteRoot_WillSync(t *testing.T) {
-	parentRoot := t.TempDir()
-	childRoot := filepath.Join(parentRoot, "child")
-	test.That(t, os.MkdirAll(childRoot, DirPerms), test.ShouldBeNil)
+func TestInitializeRefusedForOverlapLeavesNoDaemon(t *testing.T) {
+	mgr := newTestConnectionManager(t)
+	mgr.RegisterConnectorFactory(sshSchemeName, &fakeConnectorFactory{connector: &noopConnector{}})
 
-	mgr := NewConnectionManager(slog.LevelDebug)
-	defer mgr.Close()
-
-	mgr.RegisterConnectorFactory("ssh", &fakeConnectorFactory{connector: &noopConnector{}})
-
-	destURL, err := url.Parse("ssh://host")
+	_, err := mgr.createConnection("first", "/local", "/remote", newTestManagedDaemon(mgr), false)
 	test.That(t, err, test.ShouldBeNil)
 
-	// skip creating a daemon
-	// TODO(erd): we ought to mock this out better so as to not mess with internals
-	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
-	daemon.runCtx = mgr.runCtx
-	daemon.homeDir = "/home/user"
-	daemon.setState(ConnectionStateConnected)
-	mgr.daemons[daemonKey(destURL, "ident")] = daemon
-
-	willSync := true
-	conn, initErr := mgr.Initialize(t.Context(), "myconn", destURL, "/local", "", "ident", false, willSync)
-	test.That(t, initErr, test.ShouldBeNil)
-	test.That(t, conn.RemoteRoot(), test.ShouldEqual, defaultSyncRemotePath(daemon.HomeDir(), "ident", "/local"))
+	// A daemon left behind would serve the next connection with the same key.
+	_, err = mgr.Initialize(t.Context(), "second", &url.URL{Scheme: sshSchemeName, Host: "h"}, "/local/sub", "", "", false, nil)
+	test.That(t, errors.Is(err, errOverlappingLocalRoot), test.ShouldBeTrue)
+	test.That(t, mgr.daemons, test.ShouldBeEmpty)
 }
 
 // resolvingConnector simulates SSH config alias resolution: InitializeRemote rewrites
@@ -642,6 +482,8 @@ type resolvingConnector struct {
 	target    *url.URL
 	resolveTo *url.URL
 }
+
+func (c *resolvingConnector) Destination() string { return c.target.String() }
 
 func (c *resolvingConnector) InitializeRemote(_ context.Context) (bool, error) {
 	c.target.Host = c.resolveTo.Host
@@ -661,8 +503,7 @@ func (c *resolvingConnector) InitializeRemote(_ context.Context) (bool, error) {
 // relative path (e.g. "proj" instead of "/home/user/proj"), which then makes every
 // remote command do `cd proj && ...` and fail with "No such file or directory".
 func TestConnectionManagerSupersedeResolvesRootsAgainstMergedDaemon(t *testing.T) {
-	mgr := NewConnectionManager(slog.LevelDebug)
-	defer mgr.Close()
+	mgr := newTestConnectionManager(t)
 
 	mergedURL, err := url.Parse("ssh://user@resolved-host")
 	test.That(t, err, test.ShouldBeNil)
@@ -685,7 +526,7 @@ func TestConnectionManagerSupersedeResolvesRootsAgainstMergedDaemon(t *testing.T
 	connector := &resolvingConnector{target: aliasURL, resolveTo: mergedURL}
 	mgr.RegisterConnectorFactory("ssh", &fakeConnectorFactory{connector: connector})
 
-	conn, initErr := mgr.Initialize(t.Context(), "myconn", aliasURL, "/Users/eric/proj", "~/proj", "", false, false)
+	conn, initErr := mgr.Initialize(t.Context(), "myconn", aliasURL, "/Users/eric/proj", "~/proj", "", false, nil)
 	test.That(t, initErr, test.ShouldBeNil)
 	test.That(t, conn.RemoteRoot(), test.ShouldEqual, "/home/user/proj")
 }

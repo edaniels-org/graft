@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"net/url"
@@ -18,24 +19,17 @@ type fakeSSHConfigResolver struct {
 	allValues map[string]map[string][]string
 }
 
-func (f *fakeSSHConfigResolver) Get(alias, key string) (string, error) {
-	if hostVals, ok := f.values[alias]; ok {
-		if val, ok := hostVals[key]; ok {
-			return val, nil
-		}
+func (f *fakeSSHConfigResolver) Resolve(_ context.Context, alias, _, _ string) (sshConfigValues, error) {
+	values := sshConfigValues{}
+	for key, val := range f.values[alias] {
+		values[strings.ToLower(key)] = []string{val}
 	}
 
-	return "", nil
-}
-
-func (f *fakeSSHConfigResolver) GetAll(alias, key string) ([]string, error) {
-	if hostVals, ok := f.allValues[alias]; ok {
-		if vals, ok := hostVals[key]; ok {
-			return vals, nil
-		}
+	for key, vals := range f.allValues[alias] {
+		values[strings.ToLower(key)] = vals
 	}
 
-	return nil, nil
+	return values, nil
 }
 
 func TestResolveSSHConfigWithConfigEntries(t *testing.T) {
@@ -55,7 +49,7 @@ func TestResolveSSHConfigWithConfigEntries(t *testing.T) {
 		},
 	}
 
-	resolved, err := resolveSSHConfig(resolver, "myhost", "", "")
+	resolved, err := resolveSSHConfig(t.Context(), resolver, "myhost", "", "")
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.Hostname, test.ShouldEqual, "actual.host.com")
@@ -75,7 +69,7 @@ func TestResolveSSHConfigFallbackValues(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved, err := resolveSSHConfig(resolver, "somehost", "3333", "explicituser")
+	resolved, err := resolveSSHConfig(t.Context(), resolver, "somehost", "3333", "explicituser")
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.Hostname, test.ShouldEqual, "somehost")
@@ -95,7 +89,7 @@ func TestResolveSSHConfigExplicitUserOverridesConfig(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved, err := resolveSSHConfig(resolver, "myhost", "", "explicituser")
+	resolved, err := resolveSSHConfig(t.Context(), resolver, "myhost", "", "explicituser")
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.User, test.ShouldEqual, "explicituser")
@@ -111,7 +105,7 @@ func TestResolveSSHConfigExplicitPortOverridesConfig(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved, err := resolveSSHConfig(resolver, "myhost", "3333", "")
+	resolved, err := resolveSSHConfig(t.Context(), resolver, "myhost", "3333", "")
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.Port, test.ShouldEqual, "3333")
@@ -123,7 +117,7 @@ func TestResolveSSHConfigDefaultPort(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved, err := resolveSSHConfig(resolver, "somehost", "", "")
+	resolved, err := resolveSSHConfig(t.Context(), resolver, "somehost", "", "")
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.Port, test.ShouldEqual, "22")
@@ -165,7 +159,7 @@ func TestResolveSSHConfigProxyCommandAllowedValues(t *testing.T) {
 			maps.Copy(values, tc.config)
 			resolver := &fakeSSHConfigResolver{values: map[string]map[string]string{tc.host: values}}
 
-			resolved, err := resolveSSHConfig(resolver, tc.host, "", tc.user)
+			resolved, err := resolveSSHConfig(t.Context(), resolver, tc.host, "", tc.user)
 			test.That(t, err, test.ShouldBeNil)
 			test.That(t, resolved.ProxyCommand, test.ShouldEqual, tc.expected)
 		})
@@ -180,7 +174,7 @@ func TestResolveSSHConfigRefusesUnsafeProxyCommandValues(t *testing.T) {
 		resolver := &fakeSSHConfigResolver{values: map[string]map[string]string{
 			host: {"ProxyCommand": "nc " + token, "User": "configuser"},
 		}}
-		resolved, err := resolveSSHConfig(resolver, host, port, user)
+		resolved, err := resolveSSHConfig(t.Context(), resolver, host, port, user)
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, err.Error(), test.ShouldContainSubstring, fmt.Sprintf("%s %q", name, value))
 		test.That(t, resolved.ProxyCommand, test.ShouldBeEmpty)
@@ -200,6 +194,85 @@ func TestResolveSSHConfigRefusesUnsafeProxyCommandValues(t *testing.T) {
 		refused("%n", "host", value, "", "", value)
 		refused("%p", "port", "h", value, "", value)
 	}
+}
+
+func TestResolveSSHConfigProxyJump(t *testing.T) {
+	for jump, expected := range map[string]string{
+		"none":            "",
+		"u@jump:2022":     "ssh -o BatchMode=yes -W '[real.host]:2222' -- 'ssh://u@jump:2022'",
+		"a,u@b,ssh://c:7": "ssh -o BatchMode=yes -J 'a,u@b' -W '[real.host]:2222' -- 'ssh://c:7'",
+	} {
+		resolver := &fakeSSHConfigResolver{values: map[string]map[string]string{
+			"h": {"Hostname": "real.host", "Port": "2222", "ProxyCommand": "none", "ProxyJump": jump},
+		}}
+
+		resolved, err := resolveSSHConfig(t.Context(), resolver, "h", "", "")
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resolved.ProxyCommand, test.ShouldEqual, expected)
+	}
+}
+
+func TestDefaultSSHConfigResolver(t *testing.T) {
+	home := t.TempDir()
+	argsPath := filepath.Join(home, "args")
+
+	writeSSH := func(script string) {
+		t.Helper()
+		test.That(t, os.WriteFile(filepath.Join(home, "ssh"), []byte("#!/bin/sh\n"+script), 0o700), test.ShouldBeNil) //nolint:gosec
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home+":/usr/bin:/bin")
+
+	resolver := defaultSSHConfigResolver{}
+
+	writeSSH(`echo "$*" > "$HOME/args"; echo "hostname real.host"; echo "identityfile ~/a b"; echo "identityfile ~/c"`)
+
+	values, err := resolver.Resolve(t.Context(), "h", "2222", "me")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, values, test.ShouldResemble, sshConfigValues{"hostname": {"real.host"}, "identityfile": {"~/a b", "~/c"}})
+
+	args, err := os.ReadFile(argsPath)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(args), test.ShouldEqual, "-G -p 2222 -l me -- h\n")
+
+	// A Match exec could run these in a shell.
+	_, err = resolver.Resolve(t.Context(), "h", "2;id", "$(id)")
+	test.That(t, err, test.ShouldBeNil)
+
+	args, err = os.ReadFile(argsPath)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(args), test.ShouldEqual, "-G -- h\n")
+
+	_, err = resolver.Resolve(t.Context(), "h;id", "", "")
+	test.That(t, err, test.ShouldNotBeNil)
+
+	writeSSH(`echo "line 3: Bad configuration option" >&2; exit 255`)
+
+	_, err = resolver.Resolve(t.Context(), "h", "", "")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "line 3: Bad configuration option")
+
+	// Without the ssh program, a config must not be ignored.
+	t.Setenv("PATH", filepath.Join(home, "empty"))
+
+	_, err = resolver.Resolve(t.Context(), "h", "", "")
+	test.That(t, err, test.ShouldBeNil)
+
+	configPath := filepath.Join(home, ".ssh", "config")
+	test.That(t, os.Mkdir(filepath.Dir(configPath), 0o700), test.ShouldBeNil)
+	test.That(t, os.WriteFile(configPath, nil, 0o600), test.ShouldBeNil)
+
+	_, err = resolver.Resolve(t.Context(), "h", "", "")
+	test.That(t, err, test.ShouldNotBeNil)
+
+	// Reading a directory fails for every user, root included.
+	test.That(t, os.Remove(configPath), test.ShouldBeNil)
+	test.That(t, os.Mkdir(configPath, 0o700), test.ShouldBeNil)
+
+	_, err = resolver.Resolve(t.Context(), "h", "", "")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "cannot read "+configPath)
 }
 
 func TestSSHConnectorRunsNoCommandWithUnsafeHost(t *testing.T) {
@@ -245,6 +318,6 @@ func TestSSHConnectorReconnectsThroughAlias(t *testing.T) {
 		test.That(t, string(ran), test.ShouldEqual, strings.Repeat("myalias 127.0.0.1 1 CORP\\eric\n", attempt+1))
 
 		test.That(t, connector.Destination(), test.ShouldEqual, "ssh://CORP%5Ceric@127.0.0.1:1")
-		test.That(t, daemonKey(destURL, "id"), test.ShouldEqual, `CORP\eric@127.0.0.1:1::id`)
+		test.That(t, destURL.String(), test.ShouldEqual, "ssh://myalias")
 	}
 }

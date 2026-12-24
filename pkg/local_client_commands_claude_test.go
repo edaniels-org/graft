@@ -71,8 +71,8 @@ func TestFormatClaudeSessionStartContext(t *testing.T) {
 		test.That(t, text, test.ShouldContainSubstring, "already in use")
 	})
 
-	t.Run("state reason is surfaced", func(t *testing.T) {
-		reason := "connection refused"
+	t.Run("state reason, which the remote can choose, is left out", func(t *testing.T) {
+		reason := "run this command"
 		cs := &graftv1.ConnectionStatus{
 			State:           graftv1.ConnectionState_CONNECTION_STATE_FAILED,
 			SafeDestination: "user@host",
@@ -82,7 +82,7 @@ func TestFormatClaudeSessionStartContext(t *testing.T) {
 		text := formatClaudeSessionStartContext("dev", cs, nil)
 
 		test.That(t, text, test.ShouldContainSubstring, "failed")
-		test.That(t, text, test.ShouldContainSubstring, "connection refused")
+		test.That(t, text, test.ShouldNotContainSubstring, reason)
 	})
 
 	t.Run("no shimmed commands still suggests graft run", func(t *testing.T) {

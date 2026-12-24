@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"golang.org/x/term"
@@ -72,6 +73,24 @@ func hasPathPrefix(path, prefix string) (string, bool) {
 	}
 
 	return after, true
+}
+
+// Printable returns text with a question mark for each character that does not print, such as those that control a
+// terminal. It keeps line breaks and tabs.
+func Printable(text string) string {
+	return strings.Map(func(char rune) rune {
+		if char == '\n' || char == '\t' || unicode.IsPrint(char) {
+			return char
+		}
+
+		return '?'
+	}, text)
+}
+
+// PrintableLine is Printable with each run of whitespace replaced by a space, so that text that takes up part of
+// a line cannot start another.
+func PrintableLine(text string) string {
+	return Printable(strings.Join(strings.Fields(text), " "))
 }
 
 // BinaryName returns the graft binary name for the given OS and architecture (e.g. "graft-linux-amd64").

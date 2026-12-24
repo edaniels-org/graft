@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"golang.org/x/crypto/ssh"
@@ -138,8 +139,10 @@ func CheckUpdates(ctx context.Context, client ReleaseClient, currentVersion stri
 }
 
 // ResolveSSHDetails resolves SSH configuration and returns detail lines for display.
-func ResolveSSHDetails(hostAlias, fallbackPort, fallbackUser string, resolver sshConfigResolver) []string {
-	resolved, err := resolveSSHConfig(resolver, hostAlias, fallbackPort, fallbackUser)
+func ResolveSSHDetails(
+	ctx context.Context, hostAlias, fallbackPort, fallbackUser string, resolver sshConfigResolver,
+) []string {
+	resolved, err := resolveSSHConfig(ctx, resolver, hostAlias, fallbackPort, fallbackUser)
 
 	details := []string{
 		"Hostname: " + resolved.Hostname,
@@ -158,8 +161,18 @@ func ResolveSSHDetails(hostAlias, fallbackPort, fallbackUser string, resolver ss
 		details = append(details, "Identity: "+f)
 	}
 
+	if resolved.HostKeys.Alias != "" {
+		details = append(details, "Host key: known as "+resolved.HostKeys.Alias)
+	}
+
+	for _, f := range slices.Concat(resolved.HostKeys.UserKnownHosts, resolved.HostKeys.GlobalKnownHosts) {
+		if _, statErr := os.Stat(f); !errors.Is(statErr, os.ErrNotExist) {
+			details = append(details, "Known in: "+f)
+		}
+	}
+
 	if err != nil {
-		details = append(details, "Proxy:    "+err.Error())
+		details = append(details, "Error:    "+err.Error())
 	} else if resolved.ProxyCommand != "" {
 		details = append(details, "Proxy:    "+resolved.ProxyCommand)
 	}
@@ -187,11 +200,11 @@ func CheckTransportMode(probe UDSProbeFunc) CheckResult {
 		//exhaustive:enforce
 		switch chanErr.Reason {
 		case ssh.ConnectionFailed:
-			// Socket doesn't exist but UDS is supported.
+			// OpenSSH answers the same for a missing socket and with AllowStreamLocalForwarding off.
 			return CheckResult{
 				Name:    "Transport",
 				Status:  CheckPass,
-				Message: "UDS (Unix domain socket forwarding supported)",
+				Message: "UDS, or a stdio tunnel if the server turns off Unix domain socket forwarding",
 			}
 		case ssh.Prohibited, ssh.UnknownChannelType:
 			return CheckResult{
@@ -356,9 +369,13 @@ func DefaultSSHConfigResolver() sshConfigResolver {
 	return defaultSSHConfigResolver{}
 }
 
-// NewSSHConnectorFactory returns a new SSH connector factory.
-func NewSSHConnectorFactory() ConnectorFactory {
-	return newSSHConnectorFactory()
+// NewReadOnlySSHConnectorFactory returns a new SSH connector factory that never adds to known_hosts files.
+func NewReadOnlySSHConnectorFactory() ConnectorFactory {
+	return &sshConnectorFactory{
+		sshConfigLookup:    defaultSSHConfigResolver{},
+		agentTimeout:       defaultAgentTimeout,
+		readOnlyKnownHosts: true,
+	}
 }
 
 // doctorConnectorAdapter wraps DoctorRemoteConnector to satisfy the full RemoteConnector

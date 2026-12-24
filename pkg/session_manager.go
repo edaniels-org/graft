@@ -734,11 +734,9 @@ func (mgr *SessionManager) RunCommand(
 	// not being established yet and we could choose a bad cwd.
 
 	// find the proper cwd to run from.
-	var cwd string
-
-	cwdMatch, ok := resolvedFwdCmd.conn.MatchCWD(sess.cwd)
-	if ok {
-		cwd = cwdMatch
+	cwd, err := resolvedFwdCmd.conn.RemoteCWD(sess.cwd)
+	if err != nil {
+		return nil, err
 	}
 
 	if rootErr := checkRemoteRoot(cwd); rootErr != nil {
@@ -781,4 +779,13 @@ func (mgr *SessionManager) RunCommand(
 	}
 
 	return runningCmd, nil
+}
+
+// stateWithReason returns the text of a connection state and the reason for it, if there is one.
+func stateWithReason(state ConnectionState, reason string) string {
+	if reason == "" {
+		return state.String()
+	}
+
+	return state.String() + ": " + reason
 }

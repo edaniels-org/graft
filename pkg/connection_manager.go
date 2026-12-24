@@ -69,41 +69,183 @@ func (mgr *ConnectionManager) RegisterConnectorFactory(key string, scheme Connec
 
 const connectionRootsFileName = "connection_roots"
 
-var errConflictingDestinationSameName = errors.NewBare("a different destination exists under the same name")
+var (
+	errConflictingDestinationSameName = errors.NewBare("a different destination exists under the same name")
+	errSSHSettingsDiffer              = errors.NewBare("the connection uses other ssh settings")
+	errSharedSettingsDiffer           = errors.NewBare("connections that share an SSH connection need different ssh settings")
+)
 
-// getOrCreateDaemonForConnection returns the daemon for an existing connection (if any),
-// or creates a new daemon. Returns (daemon, existingConn, error).
-func (mgr *ConnectionManager) getOrCreateDaemonForConnection(
-	ctx context.Context,
-	name string,
-	destURL *url.URL,
-	identity string,
-	scheme ConnectorFactory,
-) (*remoteDaemon, *Connection, error) {
+// checkSameDestination returns errConflictingDestinationSameName if conn does not go to destURL, and
+// errSSHSettingsDiffer if only the ssh settings are not the ones of destURL. A connection that was made for the same
+// ssh destination passes even if the ssh config changed since, see unusedSettingsNote.
+func (mgr *ConnectionManager) checkSameDestination(
+	ctx context.Context, conn *Connection, scheme ConnectorFactory, destURL *url.URL, identity string,
+) error {
+	_, resolves := scheme.(destinationResolver)
+
+	if resolves && mgr.requestedDestination(conn) == destURL.String() {
+		return nil
+	}
+
+	key, err := resolvedKey(ctx, scheme, destURL, identity)
+	if err != nil {
+		return err
+	}
+
 	mgr.connMgrMu.Lock()
+	defer mgr.connMgrMu.Unlock()
 
-	if conn, ok := mgr.connections[name]; ok {
-		mgr.connMgrMu.Unlock()
+	// A connection that has yet to resolve its destination has a daemon under the requested one.
+	daemon := conn.lockedDaemon()
+	if daemon.keyInUse() == key || daemon.mapKey == requestedKey(scheme, destURL, identity) {
+		return nil
+	}
 
-		if conn.lockedDaemon().Destination() != destURL.String() {
-			return nil, nil, errors.WrapSuffix(
-				errConflictingDestinationSameName,
-				fmt.Sprintf("other_destination='%s',name='%s'", conn.lockedDaemon().Destination(), name))
+	if resolves && keyWithoutSettings(daemon.keyInUse()) == keyWithoutSettings(key) {
+		return errors.WrapSuffix(errSSHSettingsDiffer, fmt.Sprintf(
+			"'%s' was made for %s, which reaches the same host with other settings than %s. To replace it, which "+
+				"forgets its forwards and syncs, run: graft disconnect %s, and then connect again",
+			conn.Name(), conn.requested, destURL, quoteForShell(conn.Name())))
+	}
+
+	return errors.WrapSuffix(
+		errConflictingDestinationSameName,
+		fmt.Sprintf("other_destination='%s',name='%s'", daemon.SafeDestination(), conn.Name()))
+}
+
+// requestedDestination returns the destination that conn was made for, as the user wrote it.
+func (mgr *ConnectionManager) requestedDestination(conn *Connection) string {
+	mgr.connMgrMu.Lock()
+	defer mgr.connMgrMu.Unlock()
+
+	return conn.requested
+}
+
+// unsharedMark follows the [resolvedKey] in the map key of a daemon that is not the first with that resolvedKey.
+const unsharedMark = "::unshared::"
+
+// keyInUse returns the key that the daemon last tried to connect with, or if it has not, the one it is shared under.
+// Must be called with connMgrMu held.
+func (d *remoteDaemon) keyInUse() string {
+	key, _, _ := strings.Cut(d.mapKey, unsharedMark)
+
+	return key
+}
+
+// agreeOnSettings makes the connector of d connect with the settings that the ssh config gives now to every connection
+// that shares d, and re-keys d to them, so that only connections with these settings can come to share it. It returns
+// errSharedSettingsDiffer if the connections need different settings, and errDaemonConnectionClosed if there are none.
+func (mgr *ConnectionManager) agreeOnSettings(ctx context.Context, d *remoteDaemon, scheme ConnectorFactory) error {
+	connector, ok := d.connector.(sharedConnector)
+	if !ok {
+		return nil
+	}
+
+	mgr.connMgrMu.Lock()
+	defer mgr.connMgrMu.Unlock()
+
+	keys := map[string]string{} // by requested destination
+
+	for {
+		requested := mgr.requestedDestinations(d)
+		if len(requested) == 0 || mgr.daemons[d.mapKey] != d {
+			return errors.Wrap(errDaemonConnectionClosed)
 		}
 
-		slog.DebugContext(ctx, "connection already initialized", "destination", destURL.String())
+		// Looking a destination up runs ssh, during which another connection can come to share d.
+		unknown := slices.IndexFunc(requested, func(destination string) bool { return keys[destination] == "" })
+		if unknown >= 0 {
+			mgr.connMgrMu.Unlock()
 
-		return conn.lockedDaemon(), conn, nil
+			destURL, err := url.Parse(requested[unknown])
+			if err == nil {
+				keys[requested[unknown]], err = resolvedKey(ctx, scheme, destURL, d.connector.Identity())
+			}
+
+			mgr.connMgrMu.Lock()
+
+			if err != nil {
+				return errors.Wrap(err)
+			}
+
+			continue
+		}
+
+		if !slices.Contains(requested, d.connectAs) {
+			d.connectAs = requested[0]
+		}
+
+		agreedKey := keys[d.connectAs]
+
+		if slices.ContainsFunc(requested, func(destination string) bool { return keys[destination] != agreedKey }) {
+			changed := slices.DeleteFunc(slices.Clone(requested), func(destination string) bool {
+				return keys[destination] == d.keyInUse()
+			})
+
+			return errors.WrapSuffix(errSharedSettingsDiffer, fmt.Sprintf(
+				"%s share one, and the ssh config changed for %s. To connect each with its own settings, "+
+					"run: graft daemon restart, and connect again if the connection was new",
+				strings.Join(requested, " and "), strings.Join(changed, " and ")))
+		}
+
+		if d.keyInUse() != agreedKey {
+			delete(mgr.daemons, d.mapKey)
+
+			d.mapKey = agreedKey
+			if _, taken := mgr.daemons[agreedKey]; taken {
+				d.mapKey += fmt.Sprintf("%s%p", unsharedMark, d)
+			}
+
+			mgr.daemons[d.mapKey] = d
+		}
+
+		return errors.Wrap(connector.ConnectAs(d.connectAs, agreedKey))
+	}
+}
+
+// requestedDestinations returns the different destinations of the connections that share d, as the user wrote them, in
+// alphabetical order. Must be called with connMgrMu held.
+func (mgr *ConnectionManager) requestedDestinations(d *remoteDaemon) []string {
+	var requested []string
+
+	for _, conn := range mgr.connections {
+		if conn.lockedDaemon() == d {
+			requested = append(requested, conn.requested)
+		}
 	}
 
-	mgr.connMgrMu.Unlock()
+	slices.Sort(requested)
 
-	daemon, err := mgr.getOrCreateDaemon(ctx, destURL, identity, scheme, mgr.logLevel)
+	return slices.Compact(requested)
+}
+
+// unusedSettingsNote returns a note for the user if the ssh config gives the destination of conn other settings, which
+// decide how it is reached or trusted, than the connection uses. Otherwise, or if that is not known, it returns "".
+func (mgr *ConnectionManager) unusedSettingsNote(ctx context.Context, conn *Connection, destination, identity string) string {
+	destURL, err := url.Parse(destination)
 	if err != nil {
-		return nil, nil, err
+		return ""
 	}
 
-	return daemon, nil, nil
+	scheme, err := mgr.scheme(destURL)
+	if err != nil {
+		return ""
+	}
+
+	key, err := resolvedKey(ctx, scheme, destURL, identity)
+	if err != nil {
+		return ""
+	}
+
+	mgr.connMgrMu.Lock()
+	defer mgr.connMgrMu.Unlock()
+
+	if conn.lockedDaemon().keyInUse() == key {
+		return ""
+	}
+
+	return fmt.Sprintf("the ssh config for %s changed since '%s' connected, and applies when it reconnects. "+
+		"To reconnect all connections now, run: graft daemon restart", destURL.Host, conn.Name())
 }
 
 var errOverlappingLocalRoot = errors.NewBare("local root overlaps with existing connection")
@@ -117,6 +259,14 @@ func (mgr *ConnectionManager) createConnection(
 	mgr.connMgrMu.Lock()
 	defer mgr.connMgrMu.Unlock()
 
+	return mgr.createConnectionLocked(name, "", localRoot, remoteRoot, daemon, background)
+}
+
+// createConnectionLocked is createConnection for callers that hold connMgrMu and know the destination that the user
+// requested.
+func (mgr *ConnectionManager) createConnectionLocked(
+	name, requested, localRoot, remoteRoot string, daemon *remoteDaemon, background bool,
+) (*Connection, error) {
 	if !background && localRoot != "" {
 		if err := mgr.checkOverlappingRoots(localRoot); err != nil {
 			return nil, err
@@ -124,6 +274,7 @@ func (mgr *ConnectionManager) createConnection(
 	}
 
 	conn := newConnection(daemon, name, localRoot, remoteRoot, background)
+	conn.requested = requested
 	mgr.connections[name] = conn
 	mgr.publishConnectionsLocked()
 	mgr.updateDaemonRemoteRoots(daemon)
@@ -158,19 +309,18 @@ func (mgr *ConnectionManager) checkOverlappingRoots(localRoot string) error {
 	return nil
 }
 
-// reassignDaemon re-keys a daemon after URL resolution (e.g. SSH config resolution
-// may change the host). If another daemon already exists at the resolved key, the
+// reassignDaemon re-keys a daemon once its destination is known (e.g. SSH config resolution
+// may change the host). If another daemon already exists at the new key, the
 // caller's daemon is superseded: d.supersededBy is set and the existing daemon is
-// returned. Ref counts are NOT adjusted here; each caller that follows supersededBy
-// must adjust ref counts itself (see followSupersede).
-func (mgr *ConnectionManager) reassignDaemon(d *remoteDaemon, destURL *url.URL, identity string) *remoteDaemon {
-	mgr.connMgrMu.Lock()
-	defer mgr.connMgrMu.Unlock()
+// returned. Ref counts are NOT adjusted here; each caller must follow the returned
+// daemon itself (see followReassign). Must be called with connMgrMu held.
+func (mgr *ConnectionManager) reassignDaemon(d *remoteDaemon, newKey string) *remoteDaemon {
+	if d.supersededBy != nil {
+		return d.supersededBy
+	}
 
-	newKey := daemonKey(destURL, identity)
-
-	// Already keyed correctly.
-	if d.mapKey == newKey {
+	// Already keyed correctly, or no longer in use because its last connection was removed.
+	if d.mapKey == newKey || mgr.daemons[d.mapKey] != d {
 		return d
 	}
 
@@ -198,28 +348,49 @@ func (mgr *ConnectionManager) reassignDaemon(d *remoteDaemon, destURL *url.URL, 
 	return d
 }
 
-// followSupersede transfers a single ref count from the superseded daemon to the target.
-// Must be called by each goroutine that follows a supersededBy pointer.
-func (mgr *ConnectionManager) followSupersede(from, to *remoteDaemon) {
-	mgr.connMgrMu.Lock()
-	defer mgr.connMgrMu.Unlock()
+// requestedKey returns the daemon key of a destination that has not been resolved. It never equals the key of a
+// resolved destination, since a host name can be an ssh config alias of one host and the real name of another.
+func requestedKey(scheme ConnectorFactory, destURL *url.URL, identity string) string {
+	if _, ok := scheme.(destinationResolver); ok {
+		// Port 22 counts, since the config can give the host another port if the destination has none.
+		return "requested::" + destURL.String() + "::" + identity
+	}
 
-	from.refCount--
-	to.refCount++
+	return daemonKey(destURL, identity)
 }
 
-// getOrCreateDaemon returns a shared remoteDaemon for the given host+identity,
-// creating one if it doesn't exist.
+// resolvedKey returns the daemon key shared by all destinations that reach the same place as destURL with the same
+// settings. Sharing a daemon skips connecting, and with it the checks that the settings of destURL ask for.
+func resolvedKey(ctx context.Context, scheme ConnectorFactory, destURL *url.URL, identity string) (string, error) {
+	resolver, ok := scheme.(destinationResolver)
+	if !ok {
+		return daemonKey(destURL, identity), nil
+	}
+
+	resolved, settings, err := resolver.ResolveDestination(ctx, destURL)
+	if err != nil {
+		return "", errors.WrapPrefix(err, "error resolving destination")
+	}
+
+	return daemonKey(resolved, identity) + "::" + settings, nil
+}
+
+// keyWithoutSettings returns the part of a resolvedKey that says which place it is for.
+func keyWithoutSettings(key string) string {
+	return key[:max(strings.LastIndex(key, "::"), 0)]
+}
+
+// getOrCreateDaemon returns the shared remoteDaemon for the given key,
+// creating one that connects to destURL if it doesn't exist.
 func (mgr *ConnectionManager) getOrCreateDaemon(
 	ctx context.Context,
+	key string,
 	destURL *url.URL,
 	identity string,
 	scheme ConnectorFactory,
 	logLevel slog.Level,
 ) (*remoteDaemon, error) {
 	mgr.connMgrMu.Lock()
-
-	key := daemonKey(destURL, identity)
 
 	if d, ok := mgr.daemons[key]; ok {
 		d.refCount++
@@ -239,7 +410,9 @@ func (mgr *ConnectionManager) getOrCreateDaemon(
 	d := newRemoteDaemon(connector, logLevel)
 	d.runCtx = mgr.runCtx
 	d.mapKey = key
+	d.connectAs = destURL.String()
 	d.refCount = 1
+	d.beforeConnect = func(ctx context.Context) error { return mgr.agreeOnSettings(ctx, d, scheme) }
 
 	mgr.connMgrMu.Lock()
 
@@ -320,6 +493,14 @@ func (mgr *ConnectionManager) updateDaemonRemoteRoots(d *remoteDaemon) {
 	d.remoteRoots.Store(&roots)
 }
 
+// refreshDaemonRemoteRoots calls updateDaemonRemoteRoots with connMgrMu held.
+func (mgr *ConnectionManager) refreshDaemonRemoteRoots(d *remoteDaemon) {
+	mgr.connMgrMu.Lock()
+	defer mgr.connMgrMu.Unlock()
+
+	mgr.updateDaemonRemoteRoots(d)
+}
+
 // Connections returns a snapshot of all connections, safe for concurrent iteration.
 func (mgr *ConnectionManager) Connections() map[string]*Connection {
 	mgr.connMgrMu.Lock()
@@ -365,21 +546,150 @@ func (mgr *ConnectionManager) lookupConnectionLockFree(name string) (*Connection
 	return nil, errors.WrapSuffix(errConnectionNotFound, name)
 }
 
-// initialize sets up a new connection with a daemon running at the given destination.
-// The connection is created immediately so it appears in Connections() during initialization,
-// then the daemon is initialized. On failure the connection is cleaned up or left in Failed
-// state depending on destroyIfFail.
-func (mgr *ConnectionManager) initialize(
+// Register adds a connection to destURL without connecting it, which is up to Connect. It does no I/O on the
+// destination or its config, so that at daemon start all saved connections exist before any is up. Unlike
+// Initialize it takes a remote root that is not usable. Commands that need the root return the error, so that
+// the connection can still be given another one.
+func (mgr *ConnectionManager) Register(
 	ctx context.Context,
 	name string,
 	destURL *url.URL,
-	localRoot string,
-	remoteRoot string,
-	identity string,
-	destroyIfFail bool,
+	localRoot, remoteRoot, identity string,
 	background bool,
-	willSync bool,
 ) (*Connection, error) {
+	scheme, err := mgr.scheme(destURL)
+	if err != nil {
+		return nil, err
+	}
+
+	daemon, err := mgr.getOrCreateDaemon(ctx, requestedKey(scheme, destURL, identity), destURL, identity, scheme, mgr.logLevel)
+	if err != nil {
+		return nil, err
+	}
+
+	mgr.connMgrMu.Lock()
+	conn, err := mgr.createConnectionLocked(name, destURL.String(), localRoot, remoteRoot, daemon, background)
+	mgr.connMgrMu.Unlock()
+
+	if err != nil {
+		mgr.dropUnusedDaemon(daemon)
+
+		return nil, err
+	}
+
+	return conn, nil
+}
+
+// Connect connects a registered connection to destURL and starts the daemon there. Connections that reach the
+// same place share a daemon, for which the first caller does the work and the others wait. A connection that
+// fails to connect stays registered in the Failed state, and Run retries it.
+func (mgr *ConnectionManager) Connect(ctx context.Context, conn *Connection, destURL *url.URL, identity string) error {
+	scheme, err := mgr.scheme(destURL)
+	if err != nil {
+		return err
+	}
+
+	// On an error the daemon keeps its key, and initializing it below reports the same error.
+	if key, keyErr := resolvedKey(ctx, scheme, destURL, identity); keyErr != nil {
+		slog.DebugContext(ctx, "connecting to unresolved destination", "name", conn.Name(), "error", keyErr)
+	} else {
+		// One lock covers both steps, so that agreeOnSettings sees a connection which is about to share a daemon. A
+		// daemon with a resolved key keeps it, since it may have connected with it.
+		mgr.connMgrMu.Lock()
+
+		if daemon := conn.lockedDaemon(); daemon.mapKey == requestedKey(scheme, destURL, identity) {
+			mgr.followReassign(conn, mgr.reassignDaemon(daemon, key))
+		}
+
+		mgr.connMgrMu.Unlock()
+	}
+
+	daemon := conn.lockedDaemon()
+
+	// What made the first attempt fail can be fixed by now, such as a host key that the user has approved.
+	initialize := daemon.Initialize
+	if daemon.failedToInitialize() {
+		initialize = func(ctx context.Context, _ func() error) error { return daemon.retry(ctx) }
+	}
+
+	initErr := initialize(ctx, func() error {
+		if _, ok := scheme.(destinationResolver); ok {
+			return nil
+		}
+
+		// Connecting can change a destination that was not resolved. A new container gets its id, for example.
+		connectedURL, err := ParseDestination(daemon.Destination())
+		if err != nil {
+			return err
+		}
+
+		mgr.connMgrMu.Lock()
+		defer mgr.connMgrMu.Unlock()
+
+		if mgr.reassignDaemon(daemon, daemonKey(connectedURL, identity)) != daemon {
+			return errDaemonSuperseded
+		}
+
+		return nil
+	})
+
+	if errors.Is(initErr, errDaemonSuperseded) {
+		// The superseded daemon never finished initializing, so it has no HomeDir for the root resolution
+		// below. Wait for the one that replaces it, whose initialization may still be in progress.
+		mgr.connMgrMu.Lock()
+		mgr.followReassign(conn, daemon.supersededBy)
+		mgr.connMgrMu.Unlock()
+
+		daemon = conn.lockedDaemon()
+		initErr = daemon.Initialize(ctx, nil)
+	}
+
+	if initErr != nil {
+		return errors.WrapPrefix(initErr, "error initializing connection")
+	}
+
+	if remoteRoot := conn.RemoteRoot(); daemon.HomeDir() != "" && strings.HasPrefix(remoteRoot, "~/") {
+		if err := conn.SetRoots("", filepath.Join(daemon.HomeDir(), remoteRoot[2:])); err != nil {
+			return err
+		}
+
+		mgr.refreshDaemonRemoteRoots(daemon)
+	}
+
+	return nil
+}
+
+// followReassign makes conn use the daemon that reassignDaemon returned for its current one, and transfers its
+// ref count. It leaves a connection alone that was removed meanwhile, since that gave its ref count back. Must be called
+// with connMgrMu held.
+func (mgr *ConnectionManager) followReassign(conn *Connection, to *remoteDaemon) {
+	from := conn.lockedDaemon()
+	if from == to || mgr.connections[conn.Name()] != conn {
+		return
+	}
+
+	from.refCount--
+	to.refCount++
+
+	conn.updateDaemon(to)
+	mgr.updateDaemonRemoteRoots(to)
+}
+
+// Initialize registers a new connection and connects it, and removes it again if that fails. If the connection
+// exists already and goes to the same destination, it is returned as it is, provided it is connected. Give the
+// synchronization that follows, if any, so that no command runs before it in a directory that it covers.
+func (mgr *ConnectionManager) Initialize(
+	ctx context.Context,
+	name string,
+	destURL *url.URL,
+	localRoot, remoteRoot, identity string,
+	background bool,
+	followingSync *announcedSync,
+) (*Connection, error) {
+	if err := checkRemoteRoot(remoteRoot); err != nil {
+		return nil, err
+	}
+
 	scheme, err := mgr.scheme(destURL)
 	if err != nil {
 		return nil, err
@@ -390,123 +700,32 @@ func (mgr *ConnectionManager) initialize(
 		slog.DebugContext(ctx, "no name provided; using host", "name", name)
 	}
 
-	daemon, existingConn, err := mgr.getOrCreateDaemonForConnection(ctx, name, destURL, identity, scheme)
+	if existing, lookupErr := mgr.LookupConnection(name); lookupErr == nil {
+		if conflictErr := mgr.checkSameDestination(ctx, existing, scheme, destURL, identity); conflictErr != nil {
+			return nil, conflictErr
+		}
+
+		return mgr.Connection(name)
+	}
+
+	conn, err := mgr.Register(ctx, name, destURL, localRoot, remoteRoot, identity, background)
 	if err != nil {
 		return nil, err
 	}
 
-	if existingConn != nil {
-		return existingConn, nil
-	}
+	conn.awaitSync(followingSync)
 
-	// Create the connection early so it is visible in Connections() during initialization.
-	conn, err := mgr.createConnection(name, localRoot, remoteRoot, daemon, background)
-	if err != nil {
-		return nil, err
-	}
-
-	// Initialize the daemon. The first caller does the work; concurrent callers
-	// block until initialization completes. Already-Connected daemons return immediately.
-	initErr := daemon.Initialize(ctx, func() error {
-		// After transport is established (hostnames resolved), re-key the daemon.
-		// If another daemon already exists at the resolved key (e.g. two connections
-		// to the same host restored in parallel), this daemon is superseded.
-		newDaemon := mgr.reassignDaemon(daemon, destURL, identity)
-		if newDaemon != daemon {
-			return errDaemonSuperseded
-		}
-
-		return nil
-	})
-
-	if errors.Is(initErr, errDaemonSuperseded) {
-		merged := daemon.supersededBy
-		mgr.followSupersede(daemon, merged)
-		conn.updateDaemon(merged)
-
-		// The superseded daemon never finished initializing (ensureDaemon, which
-		// discovers HomeDir, is skipped when afterTransport returns an error), so
-		// root resolution below must use the merged daemon instead. Wait for the
-		// merged daemon's own initialization, which may still be in progress, so
-		// its discovered state (e.g. HomeDir) is populated before we rely on it.
-		daemon = merged
-		initErr = daemon.Initialize(ctx, nil)
-	}
-
-	var remoteRootModified bool
-
-	if initErr == nil && daemon.HomeDir() != "" {
-		if remoteRoot == "" && willSync {
-			remoteRootModified = true
-			// e.g. graft connect user@server --sync
-			// TODO(erd): we should really just do synchronization here so that we don't calculate defaultSyncRemotePath
-			// in two places. It feels extraordinarily prone to bugs.
-			remoteRoot = defaultSyncRemotePath(daemon.HomeDir(), identity, localRoot)
-			if err := conn.SetRoots(localRoot, remoteRoot); err != nil {
-				return nil, err
-			}
-		} else if strings.HasPrefix(conn.RemoteRoot(), "~/") {
-			remoteRootModified = true
-
-			remoteRoot := filepath.Join(daemon.HomeDir(), conn.RemoteRoot()[2:])
-			if err := conn.SetRoots(localRoot, remoteRoot); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	if remoteRootModified {
+	if err := mgr.Connect(ctx, conn, destURL, identity); err != nil {
 		mgr.connMgrMu.Lock()
-		mgr.updateDaemonRemoteRoots(daemon)
+		delete(mgr.connections, name)
+		mgr.publishConnectionsLocked()
+		mgr.releaseDaemon(conn.lockedDaemon())
 		mgr.connMgrMu.Unlock()
-	}
 
-	if initErr != nil {
-		if destroyIfFail {
-			mgr.connMgrMu.Lock()
-			delete(mgr.connections, name)
-			mgr.publishConnectionsLocked()
-			mgr.releaseDaemon(daemon)
-			mgr.connMgrMu.Unlock()
-
-			return nil, errors.WrapPrefix(initErr, "error initializing connection")
-		}
-
-		// Restore path (destroyIfFail=false): keep the connection alive so the
-		// caller can register desired state (e.g. sync intents) for later
-		// reconciliation once the daemon eventually reconnects.
-		return conn, errors.WrapPrefix(initErr, "error initializing connection")
+		return nil, err
 	}
 
 	return conn, nil
-}
-
-// Initialize sets up a new connection with a daemon running at the given destination.
-func (mgr *ConnectionManager) Initialize(
-	ctx context.Context,
-	name string,
-	destURL *url.URL,
-	localRoot, remoteRoot, identity string,
-	background, willSync bool,
-) (*Connection, error) {
-	if err := checkRemoteRoot(remoteRoot); err != nil {
-		return nil, err
-	}
-
-	return mgr.initialize(ctx, name, destURL, localRoot, remoteRoot, identity, true, background, willSync)
-}
-
-// Restore ensures a connection is re-established. It's similar to Initialize but will only ensure the connection's
-// daemon is running. A saved remote root that Initialize would refuse is kept, and commands that need it
-// return the error, so that the connection can still be given another root.
-func (mgr *ConnectionManager) Restore(
-	ctx context.Context,
-	name string,
-	destURL *url.URL,
-	localRoot, remoteRoot, identity string,
-	background bool,
-) (*Connection, error) {
-	return mgr.initialize(ctx, name, destURL, localRoot, remoteRoot, identity, false, background, false)
 }
 
 var (
@@ -524,8 +743,8 @@ func (mgr *ConnectionManager) connection(name string, safely bool) (*Connection,
 	}
 
 	if safely {
-		if state, _ := conn.State(); state != ConnectionStateConnected {
-			return nil, errors.WrapSuffix(errCannotUseConnectionInState, state.String())
+		if state, reason := conn.State(); state != ConnectionStateConnected {
+			return nil, errors.WrapSuffix(errCannotUseConnectionInState, stateWithReason(state, reason))
 		}
 	}
 
@@ -838,6 +1057,27 @@ func (mgr *ConnectionManager) releaseDaemon(d *remoteDaemon) <-chan struct{} {
 	}()
 
 	return done
+}
+
+// dropUnusedDaemon gives back a ref count that no connection came to use. It closes the daemon when none are
+// left, and unlike releaseDaemon does not deinitialize the remote, which was not initialized for this caller.
+func (mgr *ConnectionManager) dropUnusedDaemon(d *remoteDaemon) {
+	mgr.connMgrMu.Lock()
+
+	d.refCount--
+
+	unused := d.refCount <= 0
+	if unused {
+		delete(mgr.daemons, d.mapKey)
+	}
+
+	mgr.connMgrMu.Unlock()
+
+	if unused {
+		if err := d.Close(); err != nil {
+			slog.Error("error closing unused daemon", "error", err)
+		}
+	}
 }
 
 // writeConnectionRootsFile writes a global file mapping local roots to connection names.

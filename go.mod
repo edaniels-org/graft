@@ -21,7 +21,6 @@ require (
 	github.com/fatih/color v1.18.0
 	github.com/go-errors/errors v1.5.1
 	github.com/google/uuid v1.6.0
-	github.com/kevinburke/ssh_config v1.6.0
 	github.com/klauspost/compress v1.21.0
 	github.com/moby/go-archive v0.3.3
 	github.com/moby/moby/api v1.52.0

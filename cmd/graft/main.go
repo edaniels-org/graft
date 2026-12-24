@@ -68,13 +68,13 @@ func runCLI() int {
 	var exitErr *exitCodeError
 	if errors.As(err, &exitErr) {
 		if exitErr.msg != "" {
-			fmt.Fprintln(os.Stderr, exitErr.msg)
+			fmt.Fprintln(os.Stderr, graft.Printable(exitErr.msg))
 		}
 
 		return exitErr.code
 	}
 
-	fmt.Fprintln(os.Stderr, err.Error())
+	fmt.Fprintln(os.Stderr, graft.Printable(err.Error()))
 
 	return 1
 }

@@ -9,7 +9,8 @@ import (
 
 // A ConnectorFactory creates transport-level connectors for a given destination.
 // Connectors are shared across all connections to the same remote host via remoteDaemon.
-// CreateConnector does no I/O. InitializeRemote is what reaches the destination.
+// CreateConnector does no I/O. InitializeRemote is what reaches the destination. A connector keeps no reference to
+// destURL, which connections that share the connector go on reading.
 type ConnectorFactory interface {
 	CreateConnector(
 		ctx context.Context,
@@ -21,6 +22,13 @@ type ConnectorFactory interface {
 type RemoteDaemonConnection interface {
 	ClientConn() *grpc.ClientConn
 	Close() error
+}
+
+// A sharedConnector is a [RemoteConnector] that reads a config which can change each time it connects.
+type sharedConnector interface {
+	// ConnectAs makes InitializeRemote connect to requested, and fail if its config no longer gives the [resolvedKey]
+	// that all connections which share the connector agreed on.
+	ConnectAs(requested, agreedKey string) error
 }
 
 // RemoteConnector is a transport-level abstraction for communicating with a remote host.

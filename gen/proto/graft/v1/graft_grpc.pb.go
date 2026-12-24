@@ -70,9 +70,8 @@ const (
 // also it's entirely possible for a local daemon to service a client as a remote
 // daemon, albeit probably pointless.
 //
-// For now, we'll keep the service combined and you will notice many method that utilize
-// presence/non-presenec of pids and connection names to distinguish where the command
-// is intended to be processed.
+// The service is combined, so many methods use the presence or absence of pids and
+// connection names to distinguish where the command is intended to be processed.
 type GraftServiceClient interface {
 	// Status returns high-level information about the daemon (local/remote) such
 	// as its health, version, and recent logs.
@@ -89,8 +88,9 @@ type GraftServiceClient interface {
 	// progress information while an RPC command is running instead of creating complicated
 	// streaming protos that provide this information.
 	//
-	// TODO(erd): Evaluate if the correlation id concept is needed. It doesn't seem like it is
-	// and the demuxing could be eliminated without it.
+	// Every subscriber gets the messages of all clients. A client sends a correlation id in the co_id header
+	// of its other RPCs and prints only the messages that carry it, so that it does not show the progress of
+	// a command running in another terminal.
 	OOBMessages(ctx context.Context, in *OOBMessagesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[OOBMessagesResponse], error)
 	// ListConnections lists all connections this daemon is responsible for.
 	ListConnections(ctx context.Context, in *ListConnectionsRequest, opts ...grpc.CallOption) (*ListConnectionsResponse, error)
@@ -106,8 +106,7 @@ type GraftServiceClient interface {
 	UpdateConnectionRoots(ctx context.Context, in *UpdateConnectionRootsRequest, opts ...grpc.CallOption) (*UpdateConnectionRootsResponse, error)
 	GetConnectionAvailableCommands(ctx context.Context, in *GetConnectionAvailableCommandsRequest, opts ...grpc.CallOption) (*GetConnectionAvailableCommandsResponse, error)
 	// UpdateConnectionForwardCommands adds the specified commands to be forwarded for a connection.
-	//
-	// TODO(erd): should this be replace or insert?
+	// Commands that are already forwarded stay forwarded, and adding one again changes nothing.
 	UpdateConnectionForwardCommands(ctx context.Context, in *UpdateConnectionForwardCommandsRequest, opts ...grpc.CallOption) (*UpdateConnectionForwardCommandsResponse, error)
 	// RemoveConnectionForwardCommands removes the specified commands from being forwarded for a connection.
 	RemoveConnectionForwardCommands(ctx context.Context, in *RemoveConnectionForwardCommandsRequest, opts ...grpc.CallOption) (*RemoveConnectionForwardCommandsResponse, error)
@@ -136,9 +135,11 @@ type GraftServiceClient interface {
 	// - allows us to move away from mutagen if needed
 	//
 	// The protocol is binary/opaque to us. It's a protobuf based protocol but not gRPC. We could actually
-	// implement the idea of local/remote endpoints but it's a lot easier to just pass it through for now.
+	// implement the idea of local/remote endpoints but it's a lot easier to just pass it through.
 	SyncFilesToConnectionProtocol(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[SyncFilesToConnectionProtocolRequest, SyncFilesToConnectionProtocolResponse], error)
-	// TODO(erd): Consider integrating ForwardSSHAgent into connection initialization.
+	// ForwardSSHAgent carries the SSH agent protocol to a connection's remote daemon, which offers it to
+	// commands as SSH_AUTH_SOCK for as long as the stream is open. The local daemon opens the stream on its own
+	// for connections with agent forwarding enabled (see SetConnectionForwardAgent).
 	ForwardSSHAgent(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ForwardSSHAgentRequest, ForwardSSHAgentResponse], error)
 	// WatchPorts is a server-streaming RPC called by the local daemon against the remote daemon.
 	// The remote daemon pushes a full snapshot of listening ports whenever the set changes.
@@ -592,9 +593,8 @@ func (c *graftServiceClient) DetachCommand(ctx context.Context, in *DetachComman
 // also it's entirely possible for a local daemon to service a client as a remote
 // daemon, albeit probably pointless.
 //
-// For now, we'll keep the service combined and you will notice many method that utilize
-// presence/non-presenec of pids and connection names to distinguish where the command
-// is intended to be processed.
+// The service is combined, so many methods use the presence or absence of pids and
+// connection names to distinguish where the command is intended to be processed.
 type GraftServiceServer interface {
 	// Status returns high-level information about the daemon (local/remote) such
 	// as its health, version, and recent logs.
@@ -611,8 +611,9 @@ type GraftServiceServer interface {
 	// progress information while an RPC command is running instead of creating complicated
 	// streaming protos that provide this information.
 	//
-	// TODO(erd): Evaluate if the correlation id concept is needed. It doesn't seem like it is
-	// and the demuxing could be eliminated without it.
+	// Every subscriber gets the messages of all clients. A client sends a correlation id in the co_id header
+	// of its other RPCs and prints only the messages that carry it, so that it does not show the progress of
+	// a command running in another terminal.
 	OOBMessages(*OOBMessagesRequest, grpc.ServerStreamingServer[OOBMessagesResponse]) error
 	// ListConnections lists all connections this daemon is responsible for.
 	ListConnections(context.Context, *ListConnectionsRequest) (*ListConnectionsResponse, error)
@@ -628,8 +629,7 @@ type GraftServiceServer interface {
 	UpdateConnectionRoots(context.Context, *UpdateConnectionRootsRequest) (*UpdateConnectionRootsResponse, error)
 	GetConnectionAvailableCommands(context.Context, *GetConnectionAvailableCommandsRequest) (*GetConnectionAvailableCommandsResponse, error)
 	// UpdateConnectionForwardCommands adds the specified commands to be forwarded for a connection.
-	//
-	// TODO(erd): should this be replace or insert?
+	// Commands that are already forwarded stay forwarded, and adding one again changes nothing.
 	UpdateConnectionForwardCommands(context.Context, *UpdateConnectionForwardCommandsRequest) (*UpdateConnectionForwardCommandsResponse, error)
 	// RemoveConnectionForwardCommands removes the specified commands from being forwarded for a connection.
 	RemoveConnectionForwardCommands(context.Context, *RemoveConnectionForwardCommandsRequest) (*RemoveConnectionForwardCommandsResponse, error)
@@ -658,9 +658,11 @@ type GraftServiceServer interface {
 	// - allows us to move away from mutagen if needed
 	//
 	// The protocol is binary/opaque to us. It's a protobuf based protocol but not gRPC. We could actually
-	// implement the idea of local/remote endpoints but it's a lot easier to just pass it through for now.
+	// implement the idea of local/remote endpoints but it's a lot easier to just pass it through.
 	SyncFilesToConnectionProtocol(grpc.BidiStreamingServer[SyncFilesToConnectionProtocolRequest, SyncFilesToConnectionProtocolResponse]) error
-	// TODO(erd): Consider integrating ForwardSSHAgent into connection initialization.
+	// ForwardSSHAgent carries the SSH agent protocol to a connection's remote daemon, which offers it to
+	// commands as SSH_AUTH_SOCK for as long as the stream is open. The local daemon opens the stream on its own
+	// for connections with agent forwarding enabled (see SetConnectionForwardAgent).
 	ForwardSSHAgent(grpc.BidiStreamingServer[ForwardSSHAgentRequest, ForwardSSHAgentResponse]) error
 	// WatchPorts is a server-streaming RPC called by the local daemon against the remote daemon.
 	// The remote daemon pushes a full snapshot of listening ports whenever the set changes.

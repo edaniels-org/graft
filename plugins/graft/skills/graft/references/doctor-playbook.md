@@ -56,14 +56,17 @@ for a newer version.
 ### SSH connection
 
 **What it checks** (`cmd/graft/doctor.go:126-197`): parses the destination,
-resolves SSH config (hostname, port, user, identity files, proxy command),
-creates an SSH connector, and calls `InitializeRemote`.
+resolves SSH config with `ssh -G` (hostname, port, user, identity files,
+known_hosts files, proxy command), creates an SSH connector, and calls `InitializeRemote`.
 
 | status | meaning | fix |
 | --- | --- | --- |
 | PASS | "connected", with hostname/port/user/identity details | none |
 | FAIL | "invalid destination" | check the destination format. Should be `user@host` or `ssh://user@host` |
-| FAIL | "failed to create connector" or "failed to connect" | the details list shows what graft resolved. Common causes: wrong username, missing identity file, host key mismatch, ProxyCommand failure. Try `ssh <host>` directly to see the underlying error |
+| FAIL | "failed to create connector" or "failed to connect" | the details list shows what graft resolved. Common causes: wrong username, missing identity file, ProxyCommand failure. Try `ssh <host>` directly to see the underlying error |
+| FAIL | "is not a known host" | the server's host key is not in the user's known_hosts files. The message has the `ssh` command that shows the fingerprint and saves the key. Have the user run it and compare the fingerprint. Do not approve a key for them or turn off `StrictHostKeyChecking` |
+| FAIL | "its host key has changed" or "as revoked" | someone could be intercepting the connection, or the server was reinstalled. Ask the user. Only if they know why the key changed, delete the known_hosts line that the message names |
+| FAIL | "cannot read ... known_hosts" (or `config`) | the file exists but graft may not read it. On macOS a link into a cloud folder can cause this: allow graft under Privacy & Security > Files & Folders, or move the file |
 
 ### Transport
 
@@ -74,6 +77,7 @@ to stdio tunneling if not.
 | status | meaning | fix |
 | --- | --- | --- |
 | PASS | "UDS (Unix domain socket forwarding supported)" | none. This is the fast path |
+| PASS | "UDS, or a stdio tunnel if the server turns off Unix domain socket forwarding" | none. OpenSSH does not say which one applies until the daemon runs, and graft picks the one that works |
 | WARN | "stdio (Unix domain socket forwarding not supported, will use stdio tunnel)" | graft will work but slower. Cause: the remote sshd has `AllowStreamLocalForwarding no` or the SSH version is too old. Fix on the remote: `AllowStreamLocalForwarding yes` in `/etc/ssh/sshd_config` and restart sshd |
 | WARN | "unable to determine transport mode" | unexpected error during the probe. Check `graft daemon logs` |
 

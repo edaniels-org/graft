@@ -17,6 +17,7 @@ import (
 	"go.viam.com/test"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/edaniels/graft/errors"
 )
@@ -83,7 +84,7 @@ func TestSSHConnectorUsesResolvedConfig(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved, err := resolveSSHConfig(resolver, "myalias", "", "")
+	resolved, err := resolveSSHConfig(t.Context(), resolver, "myalias", "", "")
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.Hostname, test.ShouldEqual, "real.host.example.com")
@@ -103,7 +104,7 @@ func TestSSHConnectorNoProxyCommandUsesTCPPath(t *testing.T) {
 		allValues: map[string]map[string][]string{},
 	}
 
-	resolved, err := resolveSSHConfig(resolver, "myhost", "", "")
+	resolved, err := resolveSSHConfig(t.Context(), resolver, "myhost", "", "")
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, resolved.ProxyCommand, test.ShouldBeEmpty)
@@ -147,24 +148,45 @@ func serveAgent(t *testing.T, serve func(net.Conn)) {
 	t.Setenv("SSH_AUTH_SOCK", sockPath)
 }
 
+func newTestSSHKey(t *testing.T) ssh.Signer {
+	t.Helper()
+
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	test.That(t, err, test.ShouldBeNil)
+
+	signer, err := ssh.NewSignerFromKey(key)
+	test.That(t, err, test.ShouldBeNil)
+
+	return signer
+}
+
 // serveSSH starts an SSH server with the given auth settings and returns a connector to it that
-// finds no key files.
+// finds no key files and trusts its host key.
 func serveSSH(t *testing.T, config *ssh.ServerConfig) *sshConnector {
 	t.Helper()
 
-	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
-	test.That(t, err, test.ShouldBeNil)
-
-	hostSigner, err := ssh.NewSignerFromKey(hostKey)
-	test.That(t, err, test.ShouldBeNil)
-	config.AddHostKey(hostSigner)
+	hostKey := newTestSSHKey(t)
+	config.AddHostKey(hostKey)
 
 	addr := serveConns(t, "tcp", "127.0.0.1:0", func(conn net.Conn) {
 		//nolint:errcheck // the client side reports the outcome
 		ssh.NewServerConn(conn, config)
 	})
+	conn := sshConnectorTo(t, addr)
+	writeKnownHosts(t, knownhosts.Line([]string{addr.String()}, hostKey.PublicKey()))
 
-	return sshConnectorTo(t, addr)
+	return conn
+}
+
+// writeKnownHosts replaces the known_hosts file in HOME and returns its path.
+func writeKnownHosts(t *testing.T, content string) string {
+	t.Helper()
+
+	path := filepath.Join(os.Getenv("HOME"), ".ssh", "known_hosts")
+	test.That(t, os.MkdirAll(filepath.Dir(path), 0o700), test.ShouldBeNil)
+	test.That(t, os.WriteFile(path, []byte(content), 0o600), test.ShouldBeNil)
+
+	return path
 }
 
 func sshConnectorTo(t *testing.T, addr net.Addr) *sshConnector {
@@ -202,6 +224,88 @@ func initializeWithin(ctx context.Context, t *testing.T, conn *sshConnector) err
 		t.Fatal("InitializeRemote did not return")
 
 		return nil
+	}
+}
+
+func TestSSHInitializeReplacesEarlierConnection(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	conn := serveSSH(t, &ssh.ServerConfig{NoClientAuth: true})
+	test.That(t, initializeWithin(t.Context(), t, conn), test.ShouldBeNil)
+
+	first := conn.sshClient
+	test.That(t, initializeWithin(t.Context(), t, conn), test.ShouldBeNil)
+
+	// Returns once the connection is closed.
+	test.That(t, first.Wait(), test.ShouldNotBeNil)
+	test.That(t, conn.sshClient, test.ShouldNotEqual, first)
+}
+
+func TestSSHInitializeReportsProxyCommandOutput(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+	t.Setenv("HOME", t.TempDir())
+
+	factory := &sshConnectorFactory{
+		sshConfigLookup: &fakeSSHConfigResolver{values: map[string]map[string]string{
+			"h": {"ProxyCommand": "echo 'Host key verification failed.' >&2"},
+		}},
+	}
+	_, err := factory.newSSHConnector(&url.URL{Host: "h"}, "").InitializeRemote(t.Context())
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "ProxyCommand: Host key verification failed.")
+	test.That(t, err.Error(), test.ShouldContainSubstring, "run: ssh -o ControlPath=none 'h' true")
+}
+
+// TestSSHConnectToRemoteDaemonWithoutUnixForwarding covers an OpenSSH server with
+// AllowStreamLocalForwarding off, which refuses a socket as if nothing listened on it.
+func TestSSHConnectToRemoteDaemonWithoutUnixForwarding(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	for _, rawOutput := range []string{"ACK", ""} {
+		config := &ssh.ServerConfig{NoClientAuth: true}
+		hostKey := newTestSSHKey(t)
+		config.AddHostKey(hostKey)
+
+		//nolint:errcheck // the client side reports the outcome
+		addr := serveConns(t, "tcp", "127.0.0.1:0", func(conn net.Conn) {
+			_, channels, requests, err := ssh.NewServerConn(conn, config)
+			if err != nil {
+				return
+			}
+
+			go ssh.DiscardRequests(requests)
+
+			for newChannel := range channels {
+				if newChannel.ChannelType() != "session" {
+					newChannel.Reject(ssh.ConnectionFailed, "open failed")
+
+					continue
+				}
+
+				channel, channelRequests, err := newChannel.Accept()
+				if err != nil {
+					return
+				}
+
+				(<-channelRequests).Reply(true, nil)
+				channel.Write([]byte(rawOutput))
+
+				if rawOutput == "" {
+					channel.Close()
+				}
+			}
+		})
+		conn := sshConnectorTo(t, addr)
+		writeKnownHosts(t, knownhosts.Line([]string{addr.String()}, hostKey.PublicKey()))
+		test.That(t, initializeWithin(t.Context(), t, conn), test.ShouldBeNil)
+
+		remoteConn, online, err := conn.ConnectToRemoteDaemon(t.Context(), "/graft", "/graftd.sock")
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, online, test.ShouldEqual, rawOutput != "")
+
+		if online {
+			test.That(t, remoteConn.Close(), test.ShouldBeNil)
+		}
 	}
 }
 
@@ -289,4 +393,67 @@ func TestSSHInitializeEndsWithContext(t *testing.T) {
 
 		test.That(t, errors.Is(initializeWithin(ctx, t, conn), context.DeadlineExceeded), test.ShouldBeTrue)
 	})
+}
+
+// A server that never answers would otherwise keep graft connect, and with it the lock of the daemon, forever.
+func TestSSHCommandEndsWithContext(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	for name, serve := range map[string]func(ssh.NewChannel){
+		"session not opened": func(ssh.NewChannel) {},
+		"command not answered": func(session ssh.NewChannel) {
+			session.Accept() //nolint:errcheck // the client side reports the outcome
+		},
+		"command never ends": func(session ssh.NewChannel) {
+			_, requests, err := session.Accept()
+			if err != nil {
+				return
+			}
+
+			for request := range requests {
+				request.Reply(true, nil) //nolint:errcheck // the client side reports the outcome
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := &ssh.ServerConfig{NoClientAuth: true}
+			hostKey := newTestSSHKey(t)
+			config.AddHostKey(hostKey)
+
+			addr := serveConns(t, "tcp", "127.0.0.1:0", func(netConn net.Conn) {
+				_, sessions, requests, err := ssh.NewServerConn(netConn, config)
+				if err != nil {
+					return
+				}
+
+				go ssh.DiscardRequests(requests)
+
+				for session := range sessions {
+					go serve(session)
+				}
+			})
+			conn := sshConnectorTo(t, addr)
+			writeKnownHosts(t, knownhosts.Line([]string{addr.String()}, hostKey.PublicKey()))
+			test.That(t, initializeWithin(t.Context(), t, conn), test.ShouldBeNil)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := conn.RunOneShotCommand(ctx, "uname")
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				test.That(t, errors.Is(err, context.DeadlineExceeded), test.ShouldBeTrue)
+			case <-time.After(5 * time.Second):
+				test.That(t, "command still running", test.ShouldBeEmpty)
+			}
+
+			test.That(t, conn.Close(), test.ShouldBeNil)
+		})
+	}
 }
