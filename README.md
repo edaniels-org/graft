@@ -122,6 +122,34 @@ graft shell              # opens a shell on labos, regardless of cwd
 graft use --clear        # resume CWD-based auto-selection
 ```
 
+A pin lasts until you clear it, close the shell or remove the connection. It does not end when the connection drops: commands then fail with an error instead of running somewhere else. It covers what you type in that shell. A script that runs `graft run` selects the connection by its working directory, so give it `--to`.
+
+## Forwarded commands
+
+`graft forward make` makes `make` run on the connection instead of locally, in every shell that has graft activated and has selected that connection. `sudo make` follows it.
+
+A forwarded command never falls back to a local command of the same name because its connection is down. It prints an error and exits with a non-zero status until the connection is back:
+
+```
+$ make
+graft: connection not connected: dev (Reconnecting), so make did not run; see 'graft status'
+```
+
+This also holds while the graft daemon restarts. To run the local command again, remove the forward (`graft forward remove make`) or the connection (`graft disconnect dev`); both work while the connection is down.
+
+When several connections forward the same command, the connection that the shell has selected runs it. To reach every connection from every shell, forward with a prefix:
+
+```bash
+graft forward --prefix --to dev make     # adds dev-make
+graft forward --prefix --to build make   # adds build-make
+```
+
+Only prefixed commands that you add yourself, with `graft forward --prefix` or `graft connect --forward-prefix`, exist in every shell. Those from the `graft.yaml` of a project exist only where its connection is selected, so that a repository cannot replace commands elsewhere.
+
+Characters in a connection name that are not safe in a command name become `_` in the prefix. If a name could still mean two connections, it runs on neither and the error lists them.
+
+`graft forward which make` prints the connection a command runs on and the others that forward it, and `graft status` lists the commands of each connection.
+
 ## When a synced directory loses its files
 
 Sync works in both directions and cannot tell files that you deleted from files that went missing, so if a remote

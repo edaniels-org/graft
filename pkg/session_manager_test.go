@@ -1,98 +1,200 @@
 package graft
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"log/slog"
+	"maps"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.viam.com/test"
+
+	"github.com/edaniels/graft/errors"
+	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
-func TestWriteSessionConnectionFile(t *testing.T) {
-	sessDir := t.TempDir()
-	shimPath := filepath.Join(sessDir, "shims")
-	test.That(t, os.MkdirAll(shimPath, DirPerms), test.ShouldBeNil)
-	sess := &Session{dir: sessDir, shimPath: shimPath}
-	mgr := &SessionManager{}
-
-	t.Run("writes connection name to correct path", func(t *testing.T) {
-		mgr.writeSessionConnectionFile(sess, "dev-server")
-
-		data, err := os.ReadFile(filepath.Join(sessDir, currentConnectionFileName))
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, string(data), test.ShouldEqual, "dev-server")
-	})
-
-	t.Run("writes empty string when no connection", func(t *testing.T) {
-		mgr.writeSessionConnectionFile(sess, "")
-
-		data, err := os.ReadFile(filepath.Join(sessDir, currentConnectionFileName))
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, string(data), test.ShouldEqual, "")
-	})
-
-	t.Run("skips write when content unchanged", func(t *testing.T) {
-		filePath := filepath.Join(sessDir, currentConnectionFileName)
-
-		mgr.writeSessionConnectionFile(sess, "same-name")
-
-		info1, err := os.Stat(filePath)
-		test.That(t, err, test.ShouldBeNil)
-
-		mgr.writeSessionConnectionFile(sess, "same-name")
-
-		info2, err := os.Stat(filePath)
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, info2.ModTime(), test.ShouldEqual, info1.ModTime())
-	})
-
-	t.Run("updates when connection name changes", func(t *testing.T) {
-		mgr.writeSessionConnectionFile(sess, "old-conn")
-
-		data, err := os.ReadFile(filepath.Join(sessDir, currentConnectionFileName))
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, string(data), test.ShouldEqual, "old-conn")
-
-		mgr.writeSessionConnectionFile(sess, "new-conn")
-
-		data, err = os.ReadFile(filepath.Join(sessDir, currentConnectionFileName))
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, string(data), test.ShouldEqual, "new-conn")
-	})
-}
-
-// TODO(erd): unify with newConnection so tests exercise the real creation path.
+// newTestConnection returns a connected connection whose remote has not listed its commands.
 func newTestConnection(name, localRoot string) *Connection {
-	conn := &Connection{
-		name:      name,
-		localRoot: localRoot,
-	}
-	conn.daemon.Store(&remoteDaemon{state: ConnectionStateConnected})
+	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
+	daemon.setState(ConnectionStateConnected)
 
-	return conn
+	return newConnection(daemon, name, localRoot, "", false)
 }
 
-// TODO(erd): unify with NewSessionManager/NewConnectionManager so tests exercise real construction.
+// newTestSessionManager returns a session manager with the given connections, and its folder of sessions.
 func newTestSessionManager(t *testing.T, conns map[string]*Connection) (*SessionManager, string) {
 	t.Helper()
 
-	connMgr := &ConnectionManager{
-		connections:         conns,
-		connectionRootsPath: filepath.Join(t.TempDir(), connectionRootsFileName),
-	}
+	t.Setenv("GRAFT_STATE_HOME", t.TempDir())
 
-	sessionsRoot, err := SessionsRoot()
+	connMgr := NewConnectionManager(slog.LevelDebug)
+	t.Cleanup(connMgr.Close)
+
+	connMgr.connections = conns
+	connMgr.publishConnectionsLocked()
+
+	mgr, err := NewSessionManager(connMgr)
 	test.That(t, err, test.ShouldBeNil)
 
-	mgr := &SessionManager{
-		sessions: map[uint64]*Session{},
-		connMgr:  connMgr,
-		rootPath: sessionsRoot,
+	return mgr, mgr.rootPath
+}
+
+// testSessionPID is a PID that stays in use during a test.
+var testSessionPID = uint64(os.Getpid())
+
+// newTestShell reports cwd as the directory of the session testSessionPID, and returns a function that returns
+// the shims of the session and one that returns the connection its prompt shows.
+func newTestShell(t *testing.T, mgr *SessionManager, cwd string) (func() []string, func() string) {
+	t.Helper()
+
+	test.That(t, mgr.UpdateSessionCWD(t.Context(), testSessionPID, cwd), test.ShouldBeNil)
+
+	sessPath := SessionPathFromRoot(mgr.rootPath, strconv.FormatUint(testSessionPID, 10))
+
+	return func() []string {
+			t.Helper()
+
+			entries, err := os.ReadDir(filepath.Join(sessPath, "shims"))
+			test.That(t, err, test.ShouldBeNil)
+
+			var names []string
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+
+			return names
+		}, func() string {
+			return readSessionFile(sessPath, currentConnectionFileName)
+		}
+}
+
+func setAvailableCommands(conn *Connection, paths ...string) {
+	conn.lockedDaemon().availableCommands.Store(&paths)
+}
+
+func runShimmed(ctx context.Context, mgr *SessionManager, command, cwd string) error {
+	_, err := mgr.RunCommand(ctx, &graftv1.StartCommand{Pid: testSessionPID, Cwd: cwd, Command: command})
+
+	return err
+}
+
+func TestSessionConnection(t *testing.T) {
+	rootA, rootB := t.TempDir(), t.TempDir()
+	connA, connB := newTestConnection("connA", rootA), newTestConnection("connB", rootB)
+	mgr, _ := newTestSessionManager(t, map[string]*Connection{"connA": connA, "connB": connB})
+	_, prompt := newTestShell(t, mgr, rootA)
+	test.That(t, prompt(), test.ShouldEqual, "connA")
+
+	test.That(t, mgr.UpdateSessionCWD(t.Context(), testSessionPID, rootB), test.ShouldBeNil)
+	test.That(t, prompt(), test.ShouldEqual, "connB")
+
+	_, err := mgr.PinConnection(t.Context(), testSessionPID, "nonexistent")
+	test.That(t, errors.Is(err, errConnectionNotFound), test.ShouldBeTrue)
+
+	// The pin overrides the directory, also while the connection is down and after the daemon restarts.
+	_, err = mgr.PinConnection(t.Context(), testSessionPID, "connA")
+	test.That(t, err, test.ShouldBeNil)
+	connA.lockedDaemon().setState(ConnectionStateReconnecting)
+
+	restarted, err := NewSessionManager(mgr.connMgr)
+	test.That(t, err, test.ShouldBeNil)
+
+	for _, currentMgr := range []*SessionManager{mgr, restarted} {
+		currentMgr.tick(t.Context(), 0)
+		test.That(t, prompt(), test.ShouldEqual, "connA")
+
+		sess, sessErr := currentMgr.SessionByPID(testSessionPID)
+		test.That(t, sessErr, test.ShouldBeNil)
+		test.That(t, sess.CWD(), test.ShouldEqual, rootB)
+
+		conn, selectErr := currentMgr.selectConnection(t.Context(), sess, "", rootB)
+		test.That(t, selectErr, test.ShouldBeNil)
+		test.That(t, conn, test.ShouldEqual, connA)
 	}
 
-	return mgr, sessionsRoot
+	_, err = mgr.PinConnection(t.Context(), testSessionPID, "")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, prompt(), test.ShouldEqual, "connB")
+}
+
+func TestShimsOutliveConnection(t *testing.T) {
+	root, elsewhere := t.TempDir(), t.TempDir()
+	dev := newTestConnection("dev", root)
+	dev.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make"}, {Name: "missing"}, {Name: "../escape"}})
+
+	srv := newTestServer(t, nil, dev)
+	shims, _ := newTestShell(t, srv.sessMgr, root)
+
+	// Every forward has a shim until the remote says which commands it has.
+	test.That(t, shims(), test.ShouldResemble, []string{"make", "missing", "sudo"})
+	test.That(t, errors.Is(runShimmed(t.Context(), srv.sessMgr, "../escape", root), errForwardingNotFound), test.ShouldBeTrue)
+	setAvailableCommands(dev, "/usr/bin/make")
+	srv.sessMgr.tick(t.Context(), 0)
+	test.That(t, shims(), test.ShouldResemble, []string{"make", "sudo"})
+
+	dev.lockedDaemon().setStateWithReason(ConnectionStateReconnecting, "no route to host")
+	srv.sessMgr.tick(t.Context(), 0)
+	test.That(t, shims(), test.ShouldResemble, []string{"make", "sudo"})
+
+	err := runShimmed(t.Context(), srv.sessMgr, "make", root)
+	test.That(t, errors.Is(err, errConnectionNotConnected), test.ShouldBeTrue)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "dev (Reconnecting: no route to host), so make did not run")
+
+	// The new transport of a reconnect does not forget what the remote has.
+	dev.lockedDaemon().setConnectedState("", "", nil)
+	srv.sessMgr.tick(t.Context(), 0)
+	test.That(t, shims(), test.ShouldResemble, []string{"make", "sudo"})
+
+	test.That(t, srv.sessMgr.UpdateSessionCWD(t.Context(), testSessionPID, elsewhere), test.ShouldBeNil)
+	test.That(t, shims(), test.ShouldResemble, []string{"sudo"})
+	test.That(t, srv.sessMgr.UpdateSessionCWD(t.Context(), testSessionPID, root), test.ShouldBeNil)
+	test.That(t, shims(), test.ShouldResemble, []string{"make", "sudo"})
+
+	// A command that runs right after a forward is added or removed already follows it.
+	_, err = srv.RemoveConnectionForwardCommands(t.Context(),
+		&graftv1.RemoveConnectionForwardCommandsRequest{ConnectionName: "dev", Commands: []string{"make"}})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, shims(), test.ShouldResemble, []string{"sudo"})
+
+	dev.lockedDaemon().setState(ConnectionStateConnected)
+
+	_, err = srv.UpdateConnectionForwardCommands(t.Context(),
+		&graftv1.UpdateConnectionForwardCommandsRequest{ConnectionName: "dev", Commands: []string{"make"}})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, shims(), test.ShouldResemble, []string{"make", "sudo"})
+}
+
+// In zsh, the parent of graft in (cd elsewhere && graft run -- true) is the shell itself, which stays where it is.
+func TestCommandInSubshellDoesNotMoveSession(t *testing.T) {
+	root, elsewhere := t.TempDir(), t.TempDir()
+	dev, other := newTestConnection("dev", root), newTestConnection("other", elsewhere)
+	dev.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make"}})
+
+	srv := newTestServer(t, nil, dev, other)
+	shims, prompt := newTestShell(t, srv.sessMgr, root)
+
+	selected, err := srv.SessionSelectConnection(t.Context(),
+		&graftv1.SessionSelectConnectionRequest{Pid: testSessionPID, Cwd: elsewhere})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, selected.GetConnectionName(), test.ShouldEqual, "other")
+
+	_, err = srv.GetConnectionAvailableCommands(t.Context(),
+		&graftv1.GetConnectionAvailableCommandsRequest{Pid: testSessionPID, Cwd: elsewhere})
+	test.That(t, err, test.ShouldBeNil)
+
+	test.That(t, prompt(), test.ShouldEqual, "dev")
+	test.That(t, shims(), test.ShouldResemble, []string{"make", "sudo"})
 }
 
 // newTestServer returns a local daemon that is not running, with saved connections and with conns.
@@ -112,349 +214,366 @@ func newTestServer(t *testing.T, saved []ConnectionConfig, conns ...*Connection)
 	return srv
 }
 
-func TestUpdateSessionCWDReconciles(t *testing.T) {
-	localRoot := t.TempDir()
+// slowConnectorFactory takes long enough to register a connection that a session served meanwhile misses it.
+type slowConnectorFactory struct{ ConnectorFactory }
 
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"myconn": newTestConnection("myconn", localRoot),
-	})
+func (f slowConnectorFactory) CreateConnector(ctx context.Context, destURL *url.URL, identity string) (RemoteConnector, error) {
+	<-time.After(200 * time.Millisecond)
 
-	// Use a PID unlikely to conflict with real processes.
-	pid := uint64(99999)
-
-	// Clean up the session directory after the test.
-	sessPath := SessionPathFromRoot(sessionsRoot, "99999")
-
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
-
-	// Call UpdateSessionCWD with a CWD inside the connection's local root.
-	ctx := context.Background()
-	err := mgr.UpdateSessionCWD(ctx, pid, localRoot)
-	test.That(t, err, test.ShouldBeNil)
-
-	// The current_connection file should be written immediately (no tick needed).
-	data, readErr := os.ReadFile(filepath.Join(sessPath, currentConnectionFileName))
-	test.That(t, readErr, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "myconn")
+	return f.ConnectorFactory.CreateConnector(ctx, destURL, identity) //nolint:wrapcheck // test fake
 }
 
-func TestSelectConnectionUsesPin(t *testing.T) {
-	rootA := t.TempDir()
-	rootB := t.TempDir()
+func TestShimsOfSavedConnectionBeforeItConnects(t *testing.T) {
+	root := t.TempDir()
+	conf := ConnectionConfig{
+		Name: "dev", Destination: "ssh://host", LocalRoot: filepath.Join(root, "project"), RemoteRoot: "/remote/project",
+		Forward: []string{"make"}, PrefixForward: []string{"go"},
+		Synchronizations: []SynchronizationIntentConfig{{FromLocal: root, ToRemote: "/remote"}},
+	}
+	test.That(t, os.Mkdir(conf.LocalRoot, DirPerms), test.ShouldBeNil)
 
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"connA": newTestConnection("connA", rootA),
-		"connB": newTestConnection("connB", rootB),
-	})
+	// The first attempt to connect fails once the test lets it, and the second one never ends.
+	network, retried := make(chan struct{}), make(chan struct{})
 
-	pid := uint64(99990)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99990")
+	var attempts atomic.Int32
 
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
+	connector := &fakeInitConnector{initFunc: func(ctx context.Context) (bool, error) {
+		if attempts.Add(1) == 1 {
+			select {
+			case <-network:
+			case <-ctx.Done():
+			}
 
-	ctx := context.Background()
+			return false, errors.New("network is down")
+		}
 
-	// CWD inside rootA normally resolves to connA.
-	err := mgr.UpdateSessionCWD(ctx, pid, rootA)
+		close(retried)
+		<-ctx.Done()
+
+		return false, errors.Wrap(context.Cause(ctx))
+	}}
+
+	srv := newTestServer(t, []ConnectionConfig{conf})
+	srv.connMgr.RegisterConnectorFactory(sshSchemeName, slowConnectorFactory{&fakeConnectorFactory{connector: connector}})
+	test.That(t, srv.Run(t.Context()), test.ShouldBeNil)
+
+	shims, prompt := newTestShell(t, srv.sessMgr, conf.LocalRoot)
+	test.That(t, prompt(), test.ShouldEqual, "dev")
+	test.That(t, shims(), test.ShouldResemble, []string{"dev-go", "make", "sudo"})
+	test.That(t, runShimmed(t.Context(), srv.sessMgr, "make", conf.LocalRoot).Error(), test.ShouldContainSubstring, "dev (Initializing)")
+
+	close(network)
+	<-retried
+	srv.sessMgr.tick(t.Context(), 0)
+	test.That(t, shims(), test.ShouldResemble, []string{"dev-go", "make", "sudo"})
+	test.That(t, runShimmed(t.Context(), srv.sessMgr, "make", conf.LocalRoot).Error(),
+		test.ShouldContainSubstring, "dev (Reconnecting: network is down)")
+
+	conn, err := srv.connMgr.LookupConnection("dev")
 	test.That(t, err, test.ShouldBeNil)
 
-	sess, err := mgr.SessionByPID(pid)
-	test.That(t, err, test.ShouldBeNil)
-
-	conn, err := mgr.selectConnection(ctx, sess, "", rootA)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, conn.Name(), test.ShouldEqual, "connA")
-
-	// Pin to connB; should override CWD.
-	sess.SetPinnedConnection("connB")
-	conn, err = mgr.selectConnection(ctx, sess, "", rootA)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, conn.Name(), test.ShouldEqual, "connB")
+	// A directory that only a synchronization covers has its place on the remote before that is established.
+	remoteDir, ok := conn.MatchCWD(filepath.Join(root, "library"))
+	test.That(t, ok, test.ShouldBeTrue)
+	test.That(t, remoteDir, test.ShouldEqual, "/remote/library")
 }
 
-func TestSelectConnectionClearPin(t *testing.T) {
-	rootA := t.TempDir()
-
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"connA": newTestConnection("connA", rootA),
-		"connB": newTestConnection("connB", t.TempDir()),
+func TestForwardsOfSeveralConnections(t *testing.T) {
+	devRoot, buildRoot, elsewhere := t.TempDir(), t.TempDir(), t.TempDir()
+	dev, build, clash := newTestConnection("dev", devRoot), newTestConnection("build", buildRoot), newTestConnection("build-dev", "")
+	dev.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make"}, {Name: "make", Prefix: true, Everywhere: true}})
+	build.UpdateForwardCommands([]ForwardCommandIntent{
+		{Name: "make"},
+		{Name: "make", Prefix: true, Everywhere: true},
+		{Name: "dev-go", Prefix: true, Everywhere: true},
+		{Name: "cc", Prefix: true, Everywhere: true},
+		{Name: "build-cc"},
 	})
+	clash.UpdateForwardCommands([]ForwardCommandIntent{{Name: "go", Prefix: true, Everywhere: true}, {Name: "cc"}})
 
-	pid := uint64(99989)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99989")
-
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
-
-	ctx := context.Background()
-	err := mgr.UpdateSessionCWD(ctx, pid, rootA)
+	mgr, _ := newTestSessionManager(t, map[string]*Connection{"dev": dev, "build": build, "build-dev": clash})
+	shims, _ := newTestShell(t, mgr, elsewhere)
+	sess, err := mgr.SessionByPID(testSessionPID)
 	test.That(t, err, test.ShouldBeNil)
 
-	sess, err := mgr.SessionByPID(pid)
-	test.That(t, err, test.ShouldBeNil)
+	which := func(command, cwd string) string {
+		forwarded, whichErr := mgr.Which(t.Context(), sess, command, cwd)
+		if whichErr != nil {
+			return whichErr.Error()
+		}
 
-	// Pin to connB, then clear.
-	sess.SetPinnedConnection("connB")
+		return forwarded.conn.Name() + ":" + forwarded.name
+	}
+
+	// Prefixed names work everywhere, and a plain one only where its connection is the chosen one.
+	test.That(t, shims(), test.ShouldResemble, []string{"build-cc", "build-dev-go", "build-make", "dev-make", "sudo"})
+
+	for _, cwd := range []string{devRoot, buildRoot, elsewhere} {
+		test.That(t, which("dev-make", cwd), test.ShouldEqual, "dev:make")
+		test.That(t, which("build-make", cwd), test.ShouldEqual, "build:make")
+	}
+
+	test.That(t, which("make", devRoot), test.ShouldEqual, "dev:make")
+	test.That(t, which("make", buildRoot), test.ShouldEqual, "build:make")
+	test.That(t, which("make", elsewhere), test.ShouldContainSubstring, "no forwarding found")
+	test.That(t, which("build-cc", elsewhere), test.ShouldEqual, "build:cc")
+	test.That(t, which("build-cc", buildRoot), test.ShouldEqual, "build:build-cc")
+
+	// A name of two connections runs on neither, unless one of them is the chosen one.
+	test.That(t, which("build-dev-go", elsewhere), test.ShouldContainSubstring, "more than one connection")
+	test.That(t, which("build-dev-go", elsewhere), test.ShouldContainSubstring, "build, build-dev")
+	test.That(t, which("build-dev-go", buildRoot), test.ShouldEqual, "build:dev-go")
+	sess.SetPinnedConnection("build-dev")
+	test.That(t, which("build-dev-go", elsewhere), test.ShouldEqual, "build-dev:go")
 	sess.SetPinnedConnection("")
 
-	conn, err := mgr.selectConnection(ctx, sess, "", rootA)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, conn.Name(), test.ShouldEqual, "connA")
+	// Neither do the plain names in a directory of two connections.
+	test.That(t, dev.SetRoots(buildRoot, ""), test.ShouldBeNil)
+	test.That(t, which("make", buildRoot), test.ShouldContainSubstring, "belongs to more than one connection")
+	test.That(t, which("make", buildRoot), test.ShouldContainSubstring, "build, dev")
+	test.That(t, which("dev-make", buildRoot), test.ShouldEqual, "dev:make")
+	test.That(t, mgr.UpdateSessionCWD(t.Context(), testSessionPID, buildRoot), test.ShouldBeNil)
+	test.That(t, shims(), test.ShouldResemble, []string{"build-cc", "build-dev-go", "build-make", "dev-make", "make", "sudo"})
 }
 
-func TestPinConnectionValidatesExists(t *testing.T) {
+// TestPrefixedForwardsOfProjectStayThere covers prefixed commands that the graft.yaml of a repository chose. In
+// other directories they could replace a local command, such as docker-compose.
+func TestPrefixedForwardsOfProjectStayThere(t *testing.T) {
+	project, elsewhere := t.TempDir(), t.TempDir()
+	srv, configPath := newTestLocalServer(t, &RootConfig{})
+	srv.connMgr.RegisterConnectorFactory(sshSchemeName, &aliasConnectorFactory{})
+
+	_, err := srv.InitializeSSHConnection(t.Context(), &graftv1.InitializeSSHConnectionRequest{
+		Name: "docker", Destination: "h", LocalRoot: project,
+	})
+	test.That(t, err, test.ShouldBeNil)
+
+	client, output := newTestLocalClient(t, srv)
+	for _, params := range []ConnectParams{
+		{ForwardCommands: []string{"compose", "mine"}, ForwardPrefix: true},
+		{ForwardCommands: []string{"mine"}, ForwardPrefix: true, ForwardEverywhere: true},
+		{ForwardCommands: []string{"mine"}, ForwardPrefix: true},
+	} {
+		test.That(t, client.postInitConnection(t.Context(), "docker", params), test.ShouldBeNil)
+	}
+
+	test.That(t, output.String(), test.ShouldContainSubstring, "forwards:     docker-compose, docker-mine\n")
+	test.That(t, len(srv.connMgr.Connections()["docker"].ForwardIntents()), test.ShouldEqual, 2)
+
+	forwarded := func(srv *Server, cwd string) []string {
+		return slices.Sorted(maps.Keys(srv.sessMgr.forwardedCommands(t.Context(), &Session{}, cwd)))
+	}
+
+	var saved RootConfig
+	test.That(t, saved.Reload(configPath), test.ShouldBeNil)
+
+	restarted, _ := newTestLocalServer(t, &saved)
+	restarted.connMgr.RegisterConnectorFactory(sshSchemeName, &aliasConnectorFactory{})
+	restarted.registerSavedConnections(t.Context())
+
+	for _, current := range []*Server{srv, restarted} {
+		test.That(t, forwarded(current, project), test.ShouldResemble, []string{"docker-compose", "docker-mine"})
+		test.That(t, forwarded(current, elsewhere), test.ShouldResemble, []string{"docker-mine"})
+	}
+
+	// A project that asks for a removed command later does not get it everywhere.
+	test.That(t, srv.RemoveForwardCommands([]string{"mine"}, "docker"), test.ShouldBeNil)
+	test.That(t, client.postInitConnection(t.Context(), "docker", ConnectParams{
+		ForwardCommands: []string{"mine"}, ForwardPrefix: true,
+	}), test.ShouldBeNil)
+	test.That(t, saved.Reload(configPath), test.ShouldBeNil)
+	test.That(t, saved.Connections[0].PrefixForward, test.ShouldResemble, []string{"compose", "mine"})
+	test.That(t, saved.Connections[0].PrefixForwardEverywhere, test.ShouldBeEmpty)
+}
+
+func TestLocalNameOfForwardedCommand(t *testing.T) {
+	for _, tc := range []struct {
+		connName, command, localName string
+	}{
+		{"linux1", "python3.12", "linux1-python3.12"},
+		{"user@host:22", "g++", "user@host:22-g++"},
+		{"büro", "make", "büro-make"},
+		{"../../bin", "make", ".._.._bin-make"},
+		{"-rf", "make", "_rf-make"},
+		{"a b\n$(id)", "make", "a_b___id_-make"},
+		{"nul\x00", "make", "nul_-make"},
+	} {
+		localName := ForwardCommandIntent{Name: tc.command, Prefix: true}.LocalName(tc.connName)
+		test.That(t, localName, test.ShouldEqual, tc.localName)
+		test.That(t, canBeShim(localName), test.ShouldBeTrue)
+	}
+
+	for _, localName := range []string{"", ".", "..", "/bin/ls", "../ls", "a\x00", strings.Repeat("a", 256)} {
+		test.That(t, canBeShim(localName), test.ShouldBeFalse)
+	}
+}
+
+func TestPruneSessions(t *testing.T) {
 	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{})
 
-	pid := uint64(99988)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99988")
+	startShell := func() (string, func()) {
+		shell := exec.CommandContext(t.Context(), "cat")
+		stdin, err := shell.StdinPipe()
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, shell.Start(), test.ShouldBeNil)
 
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
+		sessPath := filepath.Join(sessionsRoot, strconv.Itoa(shell.Process.Pid))
+		test.That(t, os.MkdirAll(filepath.Join(sessPath, "shims"), DirPerms), test.ShouldBeNil)
 
-	ctx := context.Background()
-
-	_, err := mgr.PinConnection(ctx, pid, "nonexistent")
-	test.That(t, err, test.ShouldNotBeNil)
-}
-
-func TestTickReconcileSessionWithPin(t *testing.T) {
-	rootA := t.TempDir()
-
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"connA": newTestConnection("connA", rootA),
-		"connB": newTestConnection("connB", t.TempDir()),
-	})
-
-	pid := uint64(99987)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99987")
-
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
-
-	ctx := context.Background()
-
-	// Set CWD inside rootA.
-	err := mgr.UpdateSessionCWD(ctx, pid, rootA)
-	test.That(t, err, test.ShouldBeNil)
-
-	// Without pin, current_connection reflects CWD match.
-	data, readErr := os.ReadFile(filepath.Join(sessPath, currentConnectionFileName))
-	test.That(t, readErr, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "connA")
-
-	// Pin to connB and reconcile.
-	_, err = mgr.PinConnection(ctx, pid, "connB")
-	test.That(t, err, test.ShouldBeNil)
-
-	data, readErr = os.ReadFile(filepath.Join(sessPath, currentConnectionFileName))
-	test.That(t, readErr, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "connB")
-}
-
-func TestResolveSessionConnectionRespectsPin(t *testing.T) {
-	rootA := t.TempDir()
-
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"connA": newTestConnection("connA", rootA),
-		"connB": newTestConnection("connB", t.TempDir()),
-	})
-
-	pid := uint64(99985)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99985")
-
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
-
-	ctx := context.Background()
-
-	// CWD inside rootA normally resolves to connA.
-	err := mgr.UpdateSessionCWD(ctx, pid, rootA)
-	test.That(t, err, test.ShouldBeNil)
-
-	sess, err := mgr.SessionByPID(pid)
-	test.That(t, err, test.ShouldBeNil)
-
-	conn, ok := mgr.resolveSessionConnection(ctx, sess)
-	test.That(t, ok, test.ShouldBeTrue)
-	test.That(t, conn.Name(), test.ShouldEqual, "connA")
-
-	// Pin to connB; resolveSessionConnection should return connB.
-	sess.SetPinnedConnection("connB")
-
-	conn, ok = mgr.resolveSessionConnection(ctx, sess)
-	test.That(t, ok, test.ShouldBeTrue)
-	test.That(t, conn.Name(), test.ShouldEqual, "connB")
-}
-
-func TestDesiredForwardingsForSessionRespectsPin(t *testing.T) {
-	rootA := t.TempDir()
-
-	connA := newTestConnection("connA", rootA)
-	connB := newTestConnection("connB", t.TempDir())
-
-	// Register a non-global forward on connB.
-	connB.UpdateForwardCommands([]ForwardCommandIntent{
-		{Name: "go", Prefix: false, Global: false},
-	})
-
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"connA": connA,
-		"connB": connB,
-	})
-
-	pid := uint64(99984)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99984")
-
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
-
-	ctx := context.Background()
-
-	// CWD is inside rootA, so CWD-based resolution would pick connA.
-	err := mgr.UpdateSessionCWD(ctx, pid, rootA)
-	test.That(t, err, test.ShouldBeNil)
-
-	sess, err := mgr.SessionByPID(pid)
-	test.That(t, err, test.ShouldBeNil)
-
-	// Pin to connB.
-	sess.SetPinnedConnection("connB")
-
-	// Resolve the session connection (respects pin).
-	resolvedConn, ok := mgr.resolveSessionConnection(ctx, sess)
-	test.That(t, ok, test.ShouldBeTrue)
-	test.That(t, resolvedConn.Name(), test.ShouldEqual, "connB")
-
-	// DesiredForwardingsForSession should include connB's "go" forward
-	// because the session is pinned to connB, even though CWD is in rootA.
-	fwds := mgr.DesiredForwardingsForSession(ctx, sess, resolvedConn)
-	test.That(t, fwds, test.ShouldNotBeEmpty)
-
-	connBFwds := fwds["connB"]
-	test.That(t, connBFwds, test.ShouldNotBeNil)
-
-	var found bool
-
-	for _, intent := range connBFwds {
-		if intent.Name == "go" {
-			found = true
-
-			break
+		return sessPath, func() {
+			stdin.Close()
+			test.That(t, shell.Wait(), test.ShouldBeNil)
 		}
 	}
 
-	test.That(t, found, test.ShouldBeTrue)
+	exists := func(sessPath string) bool {
+		_, err := os.Stat(sessPath)
+
+		return err == nil
+	}
+
+	live, exitLive := startShell()
+	defer exitLive()
+
+	dead, exitDead := startShell()
+	unrelated, exitUnrelated := startShell()
+
+	defer exitUnrelated()
+
+	reused, exitReused := startShell()
+	defer exitReused()
+
+	for _, name := range []string{"0", "junk", "-1", "99999999999999999999"} {
+		test.That(t, os.MkdirAll(filepath.Join(sessionsRoot, name), DirPerms), test.ShouldBeNil)
+	}
+
+	mgr.tick(t.Context(), 0)
+
+	for _, sessPath := range []string{live, dead, unrelated, reused} {
+		test.That(t, exists(filepath.Join(sessPath, "shims", "sudo")), test.ShouldBeTrue)
+	}
+
+	entries, err := os.ReadDir(sessionsRoot)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, len(entries), test.ShouldEqual, 4)
+
+	// Two PIDs now belong to processes that are not the ones that made the folder. Only one of them activated
+	// graft, in the folder that was already there.
+	for _, sessPath := range []string{live, unrelated, reused} {
+		writeSessionFile(sessPath, pinnedConnectionFileName, "old")
+	}
+
+	for _, sessPath := range []string{unrelated, reused} {
+		writeSessionFile(sessPath, processStartFileName, "earlier")
+	}
+
+	test.That(t, os.WriteFile(filepath.Join(reused, activatedFileName), nil, FilePerms), test.ShouldBeNil)
+	exitDead()
+
+	for range 2 {
+		mgr.tick(t.Context(), 0)
+		test.That(t, exists(live), test.ShouldBeTrue)
+		test.That(t, readSessionFile(live, pinnedConnectionFileName), test.ShouldEqual, "old")
+		test.That(t, exists(dead), test.ShouldBeFalse)
+		test.That(t, exists(unrelated), test.ShouldBeFalse)
+		test.That(t, exists(filepath.Join(reused, "shims")), test.ShouldBeTrue)
+		test.That(t, readSessionFile(reused, pinnedConnectionFileName), test.ShouldBeEmpty)
+		test.That(t, exists(filepath.Join(reused, activatedFileName)), test.ShouldBeFalse)
+	}
+
+	test.That(t, len(mgr.sessions), test.ShouldEqual, 2)
+	test.That(t, os.RemoveAll(live), test.ShouldBeNil)
+	mgr.tick(t.Context(), 0)
+	test.That(t, len(mgr.sessions), test.ShouldEqual, 1)
 }
 
-func TestUpdateSessionCWDSkipsReconcileWhenUnchanged(t *testing.T) {
+func TestCommandRunsInItsOwnDirectory(t *testing.T) {
+	remoteRoot, err := filepath.EvalSymlinks(t.TempDir())
+	test.That(t, err, test.ShouldBeNil)
+
 	localRoot := t.TempDir()
+	conn := newTestConnection("dev", localRoot)
+	conn.remoteRoot = remoteRoot
+	conn.lockedDaemon().remoteConn = connectToTestDaemon(t, startTestRemoteDaemon(t))
+	conn.UpdateForwardCommands([]ForwardCommandIntent{{Name: "pwd"}})
+	setAvailableCommands(conn, "/bin/pwd")
 
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"myconn": newTestConnection("myconn", localRoot),
+	mgr, _ := newTestSessionManager(t, map[string]*Connection{"dev": conn})
+
+	// The shell goes back and forth while commands run.
+	done := make(chan struct{})
+
+	var shell sync.WaitGroup
+
+	shell.Go(func() {
+		for {
+			for _, cwd := range []string{localRoot, "/"} {
+				if mgr.UpdateSessionCWD(t.Context(), testSessionPID, cwd) != nil {
+					return
+				}
+			}
+
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
 	})
 
-	pid := uint64(99997)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99997")
+	defer shell.Wait()
+	defer close(done)
 
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
+	for _, exact := range []bool{false, true, false, true} {
+		cmd, runErr := mgr.RunCommand(t.Context(), &graftv1.StartCommand{
+			Pid: testSessionPID, Cwd: localRoot, Command: "pwd", ExactCommand: exact,
+			Persistence: graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL,
+		})
+		test.That(t, runErr, test.ShouldBeNil)
 
-	ctx := context.Background()
-	connFilePath := filepath.Join(sessPath, currentConnectionFileName)
-
-	// First report reconciles and writes the current_connection file.
-	err := mgr.UpdateSessionCWD(ctx, pid, localRoot)
-	test.That(t, err, test.ShouldBeNil)
-
-	_, statErr := os.Stat(connFilePath)
-	test.That(t, statErr, test.ShouldBeNil)
-
-	// Removing the file and reporting the same (unchanged) cwd must be a full
-	// no-op: no reconcile means the file is not recreated.
-	test.That(t, os.Remove(connFilePath), test.ShouldBeNil)
-
-	err = mgr.UpdateSessionCWD(ctx, pid, localRoot)
-	test.That(t, err, test.ShouldBeNil)
-
-	_, statErr = os.Stat(connFilePath)
-	test.That(t, os.IsNotExist(statErr), test.ShouldBeTrue)
-
-	// Reporting a changed cwd still reconciles.
-	subDir := filepath.Join(localRoot, "sub")
-	test.That(t, os.Mkdir(subDir, DirPerms), test.ShouldBeNil)
-
-	err = mgr.UpdateSessionCWD(ctx, pid, subDir)
-	test.That(t, err, test.ShouldBeNil)
-
-	data, readErr := os.ReadFile(connFilePath)
-	test.That(t, readErr, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "myconn")
+		output, readErr := io.ReadAll(cmd.Stdout())
+		test.That(t, readErr, test.ShouldBeNil)
+		test.That(t, string(output), test.ShouldEqual, remoteRoot+"\n")
+	}
 }
 
-func TestUpdateSessionCWDPersistsAcrossManagerRestart(t *testing.T) {
-	localRoot := t.TempDir()
+func TestClientShowsForwardsOfSeveralConnections(t *testing.T) {
+	root := t.TempDir()
+	dev, build := newTestConnection("dev", root), newTestConnection("build", t.TempDir())
+	dev.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make"}, {Name: "cc"}})
+	build.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make", Prefix: true, Everywhere: true}, {Name: "cc"}})
+	setAvailableCommands(dev, "/usr/bin/make")
 
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"myconn": newTestConnection("myconn", localRoot),
-	})
+	srv := newTestServer(t, nil, dev, build)
+	newTestShell(t, srv.sessMgr, root)
+	t.Setenv("GRAFT_SESSION", strconv.FormatUint(testSessionPID, 10))
 
-	pid := uint64(99996)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99996")
+	client, output := newTestLocalClient(t, srv)
+	client.handleErrorMiddleware = func(err error) error { return err }
+	client.cwd = root
 
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
+	var notes bytes.Buffer
 
-	ctx := context.Background()
-	err := mgr.UpdateSessionCWD(ctx, pid, localRoot)
+	client.errWriter = nopWriteCloser{&notes}
+
+	statusText, err := client.GetStatus(t.Context())
 	test.That(t, err, test.ShouldBeNil)
+	test.That(t, statusText, test.ShouldContainSubstring, "[current]:\n  Commands: make\n  Commands not run here from this shell: cc\n")
+	test.That(t, statusText, test.ShouldContainSubstring, "  Commands: build-make\n  Commands not run here from this shell: cc\n")
 
-	// A brand new manager (simulating a daemon restart) must rehydrate the
-	// session's cwd from disk.
-	mgrRestarted, _ := newTestSessionManager(t, map[string]*Connection{
-		"myconn": newTestConnection("myconn", localRoot),
-	})
+	// The variables for a command go to the connection it runs on, not to the one of the directory.
+	for command, connName := range map[string]string{"make": "dev", "build-make": "build", "cc": ""} {
+		test.That(t, client.resolveConnectionNameForEnvForward(t.Context(),
+			RunCommandOptions{CallerPID: testSessionPID, CWD: root, Command: command}), test.ShouldEqual, connName)
+	}
 
-	sess, sessErr := mgrRestarted.SessionByPID(pid)
-	test.That(t, sessErr, test.ShouldBeNil)
-	test.That(t, sess.CWD(), test.ShouldEqual, localRoot)
+	dev.lockedDaemon().setState(ConnectionStateReconnecting)
 
-	// A report of the rehydrated (unchanged) cwd must be a no-op, otherwise
-	// shells that cache their last report would trigger a needless reconcile.
-	test.That(t, os.Remove(filepath.Join(sessPath, currentConnectionFileName)), test.ShouldBeNil)
-
-	err = mgrRestarted.UpdateSessionCWD(ctx, pid, localRoot)
+	statusText, err = client.GetStatus(t.Context())
 	test.That(t, err, test.ShouldBeNil)
-
-	_, statErr := os.Stat(filepath.Join(sessPath, currentConnectionFileName))
-	test.That(t, os.IsNotExist(statErr), test.ShouldBeTrue)
-}
-
-func TestUpdateSessionCWDReconcileMultipleConnections(t *testing.T) {
-	wsRoot := t.TempDir()
-	projARoot := filepath.Join(wsRoot, "infra", "projectA")
-	projBRoot := filepath.Join(wsRoot, "infra", "projectB")
-
-	test.That(t, os.MkdirAll(projARoot, DirPerms), test.ShouldBeNil)
-	test.That(t, os.MkdirAll(projBRoot, DirPerms), test.ShouldBeNil)
-
-	mgr, sessionsRoot := newTestSessionManager(t, map[string]*Connection{
-		"connA": newTestConnection("connA", projARoot),
-		"connB": newTestConnection("connB", projBRoot),
-	})
-
-	pid := uint64(99998)
-	sessPath := SessionPathFromRoot(sessionsRoot, "99998")
-
-	t.Cleanup(func() { os.RemoveAll(sessPath) })
-
-	ctx := context.Background()
-
-	// CWD inside projectA should resolve to connA.
-	err := mgr.UpdateSessionCWD(ctx, pid, projARoot)
-	test.That(t, err, test.ShouldBeNil)
-
-	data, readErr := os.ReadFile(filepath.Join(sessPath, currentConnectionFileName))
-	test.That(t, readErr, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "connA")
-
-	// CWD inside projectB should resolve to connB.
-	err = mgr.UpdateSessionCWD(ctx, pid, projBRoot)
-	test.That(t, err, test.ShouldBeNil)
-
-	data, readErr = os.ReadFile(filepath.Join(sessPath, currentConnectionFileName))
-	test.That(t, readErr, test.ShouldBeNil)
-	test.That(t, string(data), test.ShouldEqual, "connB")
+	test.That(t, statusText, test.ShouldContainSubstring, "[current]:\n  Commands unavailable until connected: cc, make\n")
+	test.That(t, client.Which(t.Context(), "make"), test.ShouldBeNil)
+	test.That(t, output.String(), test.ShouldEqual, "dev: /usr/bin/make\n")
+	test.That(t, notes.String(), test.ShouldEqual,
+		"dev is reconnecting, so make fails until it is connected\nalso forwarded by build (as build-make)\n")
 }

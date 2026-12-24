@@ -14,6 +14,27 @@ import (
 
 const grAlias = "gr"
 
+// sessionSetup creates the folder of the session in bash and zsh, and sets its paths. The daemon tells by the
+// activated file that a shell uses the folder, even if a shell that had the same PID left it. _gc_local_path
+// becomes the PATH, each entry after a colon, without the shims of any session. Those of an outer shell would
+// make a shim that looks for a local command find another shim.
+const sessionSetup = `export GRAFT_SESSION=$$
+_GC_STATE_HOME="$(printenv GRAFT_STATE_HOME || true)"
+_GC_STATE_HOME="${_GC_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/graft}"
+_GC_SHIMS_PATH="$_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/shims"
+(umask 077 && command mkdir -p "$_GC_SHIMS_PATH")
+command touch "$_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/activated"
+_gc_path="${PATH}:"
+_gc_local_path=
+while [ -n "$_gc_path" ]; do
+  case "${_gc_path%%:*}" in
+    "$_GC_STATE_HOME"/local/sessions/*/shims) ;;
+    *) _gc_local_path="${_gc_local_path}:${_gc_path%%:*}" ;;
+  esac
+  _gc_path="${_gc_path#*:}"
+done
+unset _gc_path`
+
 func generateCompletion(shellName string) string {
 	var buf bytes.Buffer
 
@@ -44,13 +65,10 @@ func generateActivateScript(shellName, exePath string) (string, error) {
 if [ -z "$HOME" ]; then
   echo "graft: HOME is not set; cannot activate" >&2
 else
-export GRAFT_SESSION=$$
-export _GC_LOCAL_PATH=%[1]s:$PATH
-GRAFT_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
-_GC_SHIMS_PATH=$GRAFT_STATE_HOME/graft/local/sessions/$GRAFT_SESSION/shims
-# TODO(erd): Implement cleanup of orphaned session shim directories.
-mkdir -p $_GC_SHIMS_PATH
-export PATH=$_GC_SHIMS_PATH:$PATH
+%[4]s
+export _GC_LOCAL_PATH=%[1]s"$_gc_local_path"
+unset _gc_local_path
+export PATH="$_GC_SHIMS_PATH:$_GC_LOCAL_PATH"
 alias %[3]s=graft
 function _graft_preexec () {
   rehash
@@ -72,7 +90,7 @@ function _graft_preexec () {
 }
 
 function _graft_resolve_connection () {
-  local _gc_conn_file=$GRAFT_STATE_HOME/graft/local/sessions/$GRAFT_SESSION/current_connection
+  local _gc_conn_file="$_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/current_connection"
   GRAFT_CONNECTION=""
   if [[ -f "$_gc_conn_file" ]]; then
     GRAFT_CONNECTION=$(<"$_gc_conn_file")
@@ -80,24 +98,37 @@ function _graft_resolve_connection () {
   export GRAFT_CONNECTION
 }
 
-function _graft_precmd () {
-  # Only report directory changes
+# Tells the daemon about a new directory. The shims are up to date once this returns.
+function _graft_report_cwd () {
   if [[ "$PWD" != "$_graft_last_reported_cwd" ]] && \
     %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null; then
     _graft_last_reported_cwd="$PWD"
+    rehash
   fi
+}
+
+# Makes the rest of a command line such as "cd project && make" use the shims of the new directory. A
+# subshell does not change the directory of the session.
+function _graft_chpwd () {
+  if (( ZSH_SUBSHELL == 0 )); then
+    _graft_report_cwd
+  fi
+}
+
+function _graft_precmd () {
+  _graft_report_cwd
   _graft_resolve_connection
 }
 
-autoload -Uz add-zsh-hook # what does this do
+autoload -Uz add-zsh-hook # defines the function used below
 add-zsh-hook preexec _graft_preexec
-export PATH=$_GC_SHIMS_PATH:$_GC_LOCAL_PATH
+add-zsh-hook chpwd _graft_chpwd
 add-zsh-hook precmd _graft_precmd
 if [[ -z "$GRAFT_PROMPT_DISABLE" ]]; then
   PS1='${GRAFT_CONNECTION:+[$GRAFT_CONNECTION] }'$PS1
 fi
 fi
-`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias)
+`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias, sessionSetup)
 		buf.WriteString(completionScript)
 		fmt.Fprintf(&buf, "compdef _graft graft %s\n", grAlias)
 	case "bash":
@@ -106,20 +137,34 @@ fi
 if [ -z "$HOME" ]; then
   echo "graft: HOME is not set; cannot activate" >&2
 else
-export GRAFT_SESSION=$$
-export _GC_LOCAL_PATH=%[1]s:$PATH
-GRAFT_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
-_GC_SHIMS_PATH=$GRAFT_STATE_HOME/graft/local/sessions/$GRAFT_SESSION/shims
-mkdir -p $_GC_SHIMS_PATH
-export PATH=$_GC_SHIMS_PATH:$PATH
+%[4]s
+export _GC_LOCAL_PATH=%[1]s"$_gc_local_path"
+unset _gc_local_path
+export PATH="$_GC_SHIMS_PATH:$_GC_LOCAL_PATH"
 alias %[3]s=graft
 
 _graft_preexec_fired=0
 _graft_in_precmd=0
+_graft_seen_cwd="$PWD"
+
+# Tells the daemon about a new directory. The shims are up to date once this returns.
+_graft_report_cwd () {
+  _graft_seen_cwd="$PWD"
+  if [[ "$PWD" != "$_graft_last_reported_cwd" ]] && \
+    %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null; then
+    _graft_last_reported_cwd="$PWD"
+    hash -r
+  fi
+}
 
 _graft_preexec () {
   if [[ "$_graft_in_precmd" == "1" ]]; then
     return
+  fi
+  # Makes the rest of a command line such as "cd project && make" use the shims of the new directory. A
+  # subshell does not change the directory of the session.
+  if [[ "$PWD" != "$_graft_seen_cwd" && "$BASH_SUBSHELL" == "0" ]]; then
+    _graft_report_cwd
   fi
   if [[ "$_graft_preexec_fired" == "1" ]]; then
     return
@@ -146,7 +191,7 @@ _graft_preexec () {
 }
 
 _graft_resolve_connection () {
-  local _gc_conn_file=$GRAFT_STATE_HOME/graft/local/sessions/$GRAFT_SESSION/current_connection
+  local _gc_conn_file="$_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/current_connection"
   GRAFT_CONNECTION=""
   if [[ -f "$_gc_conn_file" ]]; then
     GRAFT_CONNECTION=$(< "$_gc_conn_file")
@@ -157,23 +202,18 @@ _graft_resolve_connection () {
 _graft_precmd () {
   _graft_in_precmd=1
   _graft_preexec_fired=0
-  # Only report directory changes
-  if [[ "$PWD" != "$_graft_last_reported_cwd" ]] && \
-    %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null; then
-    _graft_last_reported_cwd="$PWD"
-  fi
+  _graft_report_cwd
   _graft_resolve_connection
   _graft_in_precmd=0
 }
 
 trap '_graft_preexec' DEBUG
-export PATH=$_GC_SHIMS_PATH:$_GC_LOCAL_PATH
 PROMPT_COMMAND="_graft_precmd;${PROMPT_COMMAND:+$PROMPT_COMMAND}"
 if [[ -z "$GRAFT_PROMPT_DISABLE" ]]; then
   PS1='${GRAFT_CONNECTION:+[$GRAFT_CONNECTION] }'"$PS1"
 fi
 fi
-`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias)
+`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias, sessionSetup)
 		buf.WriteString(completionScript)
 		fmt.Fprintf(&buf, "complete -o default -o nospace -F __start_graft %s\n", grAlias)
 	case "fish":
@@ -184,15 +224,20 @@ if not set -q HOME
   echo "graft: HOME is not set; cannot activate" >&2
 else
 set -gx GRAFT_SESSION $fish_pid
-set -gx _GC_LOCAL_PATH %[1]s:$PATH
-if set -q XDG_STATE_HOME
-  set _GC_STATE_HOME $XDG_STATE_HOME
+if test -n "$GRAFT_STATE_HOME"
+  set -g _GC_STATE_HOME $GRAFT_STATE_HOME
+else if test -n "$XDG_STATE_HOME"
+  set -g _GC_STATE_HOME $XDG_STATE_HOME/graft
 else
-  set _GC_STATE_HOME $HOME/.local/state
+  set -g _GC_STATE_HOME $HOME/.local/state/graft
 end
-set _GC_SHIMS_PATH $_GC_STATE_HOME/graft/local/sessions/$GRAFT_SESSION/shims
-command mkdir -p $_GC_SHIMS_PATH
-set -gx PATH $_GC_SHIMS_PATH $PATH
+set -g _GC_SHIMS_PATH $_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/shims
+command sh -c 'umask 077 && mkdir -p "$1"' sh $_GC_SHIMS_PATH
+# Tells the daemon that a shell uses the folder, even if a shell that had the same PID left it.
+command touch $_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/activated
+# The shims of an outer shell would make a shim that looks for a local command find another shim.
+set -gx _GC_LOCAL_PATH %[1]s (string match -v -- "$_GC_STATE_HOME/local/sessions/*/shims" $PATH)
+set -gx PATH $_GC_SHIMS_PATH $_GC_LOCAL_PATH
 function %[3]s; command graft $argv; end
 
 function _graft_preexec --on-event fish_preexec
@@ -211,8 +256,9 @@ function _graft_preexec --on-event fish_preexec
   end
 end
 
-function _graft_postcmd --on-event fish_postexec
-  # Only report directory changes
+# Tells the daemon about a new directory. The shims are up to date once this returns, so the rest of a command
+# line such as "cd project && make" uses those of the new directory.
+function _graft_report_cwd --on-variable PWD --on-event fish_postexec
   if test "$PWD" != "$_graft_last_reported_cwd"
     if %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null
       set -g _graft_last_reported_cwd $PWD
@@ -221,7 +267,7 @@ function _graft_postcmd --on-event fish_postexec
 end
 
 function _graft_update_connection
-  set -l _gc_conn_file $_GC_STATE_HOME/graft/local/sessions/$GRAFT_SESSION/current_connection
+  set -l _gc_conn_file $_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/current_connection
   set -gx GRAFT_CONNECTION ""
   if test -f $_gc_conn_file
     set -gx GRAFT_CONNECTION (cat $_gc_conn_file)
@@ -243,7 +289,7 @@ else
   end
 end
 
-set -gx PATH $_GC_SHIMS_PATH (string match -v -- $_GC_SHIMS_PATH $PATH)
+_graft_report_cwd
 end
 `, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias)
 		buf.WriteString(completionScript)
@@ -261,11 +307,6 @@ var activateCmd = &cobra.Command{
 	Args:      cobra.ExactArgs(1),
 	ValidArgs: []string{"bash", "zsh", "fish"},
 	RunE: func(_ *cobra.Command, args []string) error {
-		// TODO(erd): can look at https://github.com/jdx/mise/blob/3e382b34b6bf7d7b1a0efb8fdd8ea10c84498adb/src/shell/zsh.rs
-		// for inspiration from mise + direnv
-		//
-		// mise/direnv eval scripts in response to precmd and chpwd whereas we
-		// report the cwd and wait for shim dir to change. maybe their method is superior.
 		exePath, err := os.Executable()
 		if err != nil {
 			exePath = os.Args[0]

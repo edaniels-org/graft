@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -48,14 +49,26 @@ func completeConnectionNames(_ *cobra.Command, _ []string, _ string) ([]string, 
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
 
-	names := make([]string, 0, len(resp.GetConnections()))
-	for name := range resp.GetConnections() {
-		names = append(names, name)
+	return connectionCompletions(resp.GetConnections()), cobra.ShellCompDirectiveNoFileComp
+}
+
+// safeConnectionName matches the names that are completed, which include host names, addresses and user names.
+var safeConnectionName = regexp.MustCompile(`^[A-Za-z0-9_\[][A-Za-z0-9_.:@\[\]-]*$`)
+
+// connectionCompletions returns the completions for the connections in alphabetical order. The graft.yaml of a repository
+// can choose a name, and bash runs a $(...) in a candidate, so other names than safe ones are left out.
+func connectionCompletions(connections map[string]*graftv1.ConnectionStatus) []string {
+	names := make([]string, 0, len(connections))
+
+	for name := range connections {
+		if safeConnectionName.MatchString(name) {
+			names = append(names, name)
+		}
 	}
 
 	sort.Strings(names)
 
-	return names, cobra.ShellCompDirectiveNoFileComp
+	return names
 }
 
 type exitCodeError struct {

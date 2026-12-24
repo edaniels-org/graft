@@ -65,7 +65,6 @@ func runShim(t *testing.T, env shimTestEnv, shellPath, cmdName, workDir string, 
 	cmd.Dir = workDir
 	cmd.Env = []string{
 		"_GC_LOCAL_PATH=" + env.fakeDir + ":/usr/bin:/bin",
-		"_GC_SHIMS_PATH=" + env.shimDir,
 		"GRAFT_SESSION=1234",
 		"ARGS_FILE=" + env.argsFile,
 	}
@@ -84,6 +83,29 @@ func readRecordedArgs(t *testing.T, argsFile string) []string {
 	test.That(t, err, test.ShouldBeNil)
 
 	return strings.Split(strings.TrimSuffix(string(recorded), "\x00"), "\x00")
+}
+
+// Without the variable, an empty PATH would make the shell look for programs in the current directory.
+func TestShimOutsideActivatedShellRunsNothing(t *testing.T) {
+	for _, cmdName := range []string{"tool", sudoCommandName} {
+		env := makeShimTestEnv(t, cmdName)
+
+		marker := filepath.Join(env.fakeDir, "ran")
+		for _, name := range []string{"basename", "graft"} {
+			//nolint:gosec // fake must be executable
+			test.That(t, os.WriteFile(filepath.Join(env.fakeDir, name), []byte("#!/bin/sh\n: > '"+marker+"'\n"), 0o755), test.ShouldBeNil)
+		}
+
+		cmd := exec.CommandContext(t.Context(), filepath.Join(env.shimDir, cmdName), "x") //nolint:gosec // test helper
+		cmd.Dir = env.fakeDir
+		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		output, err := cmd.CombinedOutput()
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, string(output), test.ShouldContainSubstring, "graft is not activated in this shell")
+
+		_, err = os.Stat(marker)
+		test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
+	}
 }
 
 // findShellPaths returns the paths of the named shells that are installed, logging each one that is not.

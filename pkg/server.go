@@ -373,9 +373,10 @@ type savedConnection struct {
 	destURL *url.URL
 }
 
-// registerSavedConnections registers every connection in the config, so that they all exist before the server
-// takes requests. It connects none of them, which is up to connectSavedConnections. It logs and skips the ones
-// that are not valid.
+// registerSavedConnections registers every connection in the config, with the commands it forwards and the
+// directories it syncs, so that they all exist before the server takes requests. Sessions would otherwise take a
+// forwarded command for a local one. It connects none of them, which is up to connectSavedConnections. It logs and
+// skips the ones that are not valid.
 func (srv *Server) registerSavedConnections(ctx context.Context) []savedConnection {
 	connConfigs := srv.connectionConfigsSnapshot()
 	saved := make([]savedConnection, 0, len(connConfigs))
@@ -394,6 +395,9 @@ func (srv *Server) registerSavedConnections(ctx context.Context) []savedConnecti
 
 			continue
 		}
+
+		conn.UpdateForwardCommands(forwardIntentsFromConfig(conf))
+		conn.savedSyncs = canonicalizeSyncIntentConfigs(conf.LocalRoot, conf.Synchronizations)
 
 		for _, portSpec := range conf.Ports {
 			if _, err := ParsePortSpec(portSpec); err != nil {
@@ -560,6 +564,7 @@ func (srv *Server) contextUntilStopped(ctx context.Context) (context.Context, fu
 func cloneConnectionConfig(conf ConnectionConfig) ConnectionConfig {
 	conf.Forward = slices.Clone(conf.Forward)
 	conf.PrefixForward = slices.Clone(conf.PrefixForward)
+	conf.PrefixForwardEverywhere = slices.Clone(conf.PrefixForwardEverywhere)
 	conf.Synchronizations = slices.Clone(conf.Synchronizations)
 	conf.Ports = slices.Clone(conf.Ports)
 	conf.EnvForward = slices.Clone(conf.EnvForward)
@@ -645,17 +650,23 @@ func logShadowedSyncIncludes(ctx context.Context, connName, fromLocal string, sh
 	}
 }
 
-func (srv *Server) reconcileForwardCommands(ctx context.Context, conn *Connection, conf ConnectionConfig) {
-	desired := make([]ForwardCommandIntent, 0, len(conf.Forward)+len(conf.PrefixForward))
+func forwardIntentsFromConfig(conf ConnectionConfig) []ForwardCommandIntent {
+	intents := make([]ForwardCommandIntent, 0, len(conf.Forward)+len(conf.PrefixForward))
 	for _, name := range conf.Forward {
-		desired = append(desired, ForwardCommandIntent{Name: name, Prefix: false})
+		intents = append(intents, ForwardCommandIntent{Name: name, Prefix: false})
 	}
 
 	for _, name := range conf.PrefixForward {
-		desired = append(desired, ForwardCommandIntent{Name: name, Prefix: true})
+		intents = append(intents, ForwardCommandIntent{
+			Name: name, Prefix: true, Everywhere: slices.Contains(conf.PrefixForwardEverywhere, name),
+		})
 	}
 
-	missing := computeMissingForwardCommands(desired, conn.ForwardIntents())
+	return intents
+}
+
+func (srv *Server) reconcileForwardCommands(ctx context.Context, conn *Connection, conf ConnectionConfig) {
+	missing := computeMissingForwardCommands(forwardIntentsFromConfig(conf), conn.ForwardIntents())
 	if len(missing) == 0 {
 		return
 	}
@@ -853,6 +864,9 @@ func (srv *Server) UpdateForwardCommands(commands []ForwardCommandIntent, toDest
 			for _, cmd := range commands {
 				if cmd.Prefix {
 					connConfig.PrefixForward = appendMissing(connConfig.PrefixForward, cmd.Name)
+					if cmd.Everywhere {
+						connConfig.PrefixForwardEverywhere = appendMissing(connConfig.PrefixForwardEverywhere, cmd.Name)
+					}
 
 					continue
 				}
@@ -877,7 +891,7 @@ func (srv *Server) RemoveForwardCommands(commands []string, fromDestination stri
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
-	conn, err := srv.connMgr.Connection(fromDestination)
+	conn, err := srv.connMgr.LookupConnection(fromDestination)
 	if err != nil {
 		return err
 	}
@@ -886,23 +900,13 @@ func (srv *Server) RemoveForwardCommands(commands []string, fromDestination stri
 		return err
 	}
 
-	toRemove := make(map[string]struct{}, len(commands))
-	for _, cmd := range commands {
-		toRemove[cmd] = struct{}{}
-	}
+	isRemoved := func(name string) bool { return slices.Contains(commands, name) }
 
 	for idx, connConfig := range srv.rootConfig.Connections {
 		if connConfig.Name == conn.Name() {
-			connConfig.Forward = slices.DeleteFunc(connConfig.Forward, func(name string) bool {
-				_, remove := toRemove[name]
-
-				return remove
-			})
-			connConfig.PrefixForward = slices.DeleteFunc(connConfig.PrefixForward, func(name string) bool {
-				_, remove := toRemove[name]
-
-				return remove
-			})
+			connConfig.Forward = slices.DeleteFunc(connConfig.Forward, isRemoved)
+			connConfig.PrefixForward = slices.DeleteFunc(connConfig.PrefixForward, isRemoved)
+			connConfig.PrefixForwardEverywhere = slices.DeleteFunc(connConfig.PrefixForwardEverywhere, isRemoved)
 			srv.rootConfig.Connections[idx] = connConfig
 
 			break

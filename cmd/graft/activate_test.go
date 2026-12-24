@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.viam.com/test"
@@ -27,6 +28,10 @@ func TestMain(m *testing.M) {
 	}
 
 	testGraftBinary = filepath.Join(dir, "graft")
+
+	// The shells under test keep their state below a HOME of their own.
+	os.Unsetenv("GRAFT_STATE_HOME")
+	os.Unsetenv("XDG_STATE_HOME")
 
 	cmd := exec.CommandContext(context.Background(), "go", "build", "-o", testGraftBinary, ".")
 
@@ -282,6 +287,7 @@ func TestActivateScriptWithInstallDirectoryNames(t *testing.T) {
 
 				cmd := exec.CommandContext(t.Context(), shellPath, "-c", script+"\nprintenv _GC_LOCAL_PATH")
 				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "HOME="+dir)
 				output, err := cmd.Output()
 				test.That(t, err, test.ShouldBeNil)
 				test.That(t, string(output), test.ShouldStartWith, installDir+":")
@@ -290,5 +296,102 @@ func TestActivateScriptWithInstallDirectoryNames(t *testing.T) {
 				test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
 			})
 		}
+	}
+}
+
+// activateFakeGraft returns a script that activates a fake graft in shell and defines two commands to run in
+// the activated shell. "tool" stands for a command that is local, and that the directory project forwards.
+func activateFakeGraft(t *testing.T, shell, home string) string {
+	t.Helper()
+
+	binDir := filepath.Join(home, "bin")
+	test.That(t, os.MkdirAll(filepath.Join(home, "project"), 0o755), test.ShouldBeNil)
+	test.That(t, os.MkdirAll(binDir, 0o755), test.ShouldBeNil)
+
+	for name, content := range map[string]string{
+		"tool": "echo local",
+		"sudo": "echo real sudo",
+		// Reconciles the shims like the daemon does. The arguments are report-cwd --pid=<pid> <cwd>.
+		"graft": `shims="$HOME/state/graft/local/sessions/${2#--pid=}/shims"
+rm -f "$shims/tool"
+case "$3" in */project) printf '#!/bin/sh\necho remote\n' > "$shims/tool"; chmod +x "$shims/tool" ;; esac`,
+	} {
+		path := filepath.Join(binDir, name)
+		test.That(t, os.WriteFile(path, []byte("#!/bin/sh\n"+content+"\n"), 0o755), test.ShouldBeNil) //nolint:gosec // must be executable
+	}
+
+	script, err := generateActivateScript(shell, filepath.Join(binDir, "graft"))
+	test.That(t, err, test.ShouldBeNil)
+
+	scriptPath := filepath.Join(home, "activate")
+	test.That(t, os.WriteFile(scriptPath, []byte(script), 0o600), test.ShouldBeNil)
+
+	return ". " + scriptPath
+}
+
+func TestActivateCreatesPrivateStateDirectories(t *testing.T) {
+	for _, shell := range []string{shellBash, shellZsh, shellFish} {
+		t.Run(shell, func(t *testing.T) {
+			home := t.TempDir()
+			output := runActivatedShell(t, shell, home, "umask 022\n"+activateFakeGraft(t, shell, home)+"\numask")
+			test.That(t, strings.TrimSpace(output), test.ShouldEndWith, "022") // the shell keeps its own umask
+
+			info, err := os.Stat(filepath.Join(home, "state", "graft", "local", "sessions"))
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, info.Mode().Perm(), test.ShouldEqual, os.FileMode(0o700))
+		})
+	}
+}
+
+func runActivatedShell(t *testing.T, shell, home, script string) string {
+	t.Helper()
+
+	shellPath, err := exec.LookPath(shell)
+	if err != nil {
+		t.Skipf("%s not available on this system", shell)
+	}
+
+	cmd := exec.CommandContext(t.Context(), shellPath, "-c", script)
+	cmd.Dir = home
+	cmd.Env = []string{
+		"HOME=" + home, "XDG_STATE_HOME=" + home + "/state", "PATH=" + home + "/bin:/usr/bin:/bin", "INNER_SHELL=" + shellPath, "TERM=dumb",
+	}
+	output, err := cmd.Output()
+	test.That(t, err, test.ShouldBeNil)
+
+	return string(output)
+}
+
+func TestActivatedShellUsesShimsOfNewDirectoryAtOnce(t *testing.T) {
+	for _, shell := range []string{shellBash, shellZsh, shellFish} {
+		t.Run(shell, func(t *testing.T) {
+			home := t.TempDir()
+			activate := activateFakeGraft(t, shell, home)
+
+			output := runActivatedShell(t, shell, home, activate+"\ntool; cd project && tool; cd .. && tool")
+			test.That(t, output, test.ShouldEqual, "local\nremote\nlocal\n")
+		})
+	}
+}
+
+func TestActivatedShellInsideActivatedShell(t *testing.T) {
+	for _, shell := range []string{shellBash, shellZsh, shellFish} {
+		t.Run(shell, func(t *testing.T) {
+			home := t.TempDir()
+			activate := activateFakeGraft(t, shell, home)
+
+			// The local commands of the inner shell do not include the shims of the outer one.
+			output := runActivatedShell(t, shell, home, activate+`
+cd project && tool
+$INNER_SHELL -c '`+activate+`
+cd .. && tool; printenv _GC_LOCAL_PATH'
+true`)
+			test.That(t, output, test.ShouldEqual, "remote\nlocal\n"+home+"/bin:"+home+"/bin:"+home+"/bin:/usr/bin:/bin\n")
+
+			// The daemon learns from each activation that the folder is in use.
+			markers, err := filepath.Glob(filepath.Join(home, "state/graft/local/sessions/*/activated"))
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, len(markers), test.ShouldEqual, 2)
+		})
 	}
 }

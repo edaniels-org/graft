@@ -228,6 +228,8 @@ type ConnectionConfig struct {
 	Forward []string `yaml:"forward"`
 	// Whether or not to have forwarded commands be prefixed with the connection name (e.g. python3 -> conn1-python3)
 	PrefixForward []string `yaml:"prefixForward"`
+	// The commands of PrefixForward that exist in every shell, and not only where the connection is selected.
+	PrefixForwardEverywhere []string `yaml:"prefixForwardEverywhere,omitempty"`
 	// A list of file synchronizations for this connection. It's unclear what problems, if any, occur if there are overlapping
 	// intents.
 	Synchronizations []SynchronizationIntentConfig `yaml:"synchronizations"`

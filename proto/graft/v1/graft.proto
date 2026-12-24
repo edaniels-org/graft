@@ -395,6 +395,7 @@ message UpdateConnectionForwardCommandsRequest {
   string connection_name = 1;
   repeated string commands = 2;
   bool prefix_commands = 3;
+  bool everywhere = 4; // with prefix_commands, the commands exist in every shell and not only where the connection is selected
 }
 
 message UpdateConnectionForwardCommandsResponse {}

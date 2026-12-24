@@ -58,27 +58,7 @@ func (srv *Server) runCommandFromStart(
 		return srv.runManagedLocalCommand(server, startReqStart)
 	}
 
-	updateErr := srv.sessMgr.UpdateSessionCWD(server.Context(),
-		startReqStart.GetPid(), startReqStart.GetCwd())
-	if updateErr != nil {
-		return updateErr
-	}
-
-	runningCmd, err := srv.sessMgr.RunCommand(
-		server.Context(),
-		startReqStart.GetPid(),
-		startReqStart.GetConnectionName(),
-		startReqStart.GetShell(),
-		startReqStart.GetExactCommand(),
-		startReqStart.GetCommand(),
-		startReqStart.GetArguments(),
-		startReqStart.GetExtraEnv(),
-		startReqStart.GetSudo(),
-		startReqStart.GetAllocatePty(),
-		startReqStart.GetRedirectStdout(),
-		startReqStart.GetRedirectStderr(),
-		startReqStart.GetPersistence(),
-	)
+	runningCmd, err := srv.sessMgr.RunCommand(server.Context(), startReqStart)
 	if err != nil {
 		slog.InfoContext(server.Context(), "error running user command", "error", err)
 

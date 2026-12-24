@@ -85,7 +85,7 @@ Use --agent to keep the local SSH agent forwarded instead (takes no command/port
 		commands, ports := partitionForwardArgs(args)
 
 		if len(commands) > 0 {
-			if err := client.ForwardCommands(ctx, commands, toConn, forwardPrefix); err != nil {
+			if err := client.ForwardCommands(ctx, commands, toConn, forwardPrefix, forwardPrefix); err != nil {
 				return err //nolint:wrapcheck
 			}
 		}

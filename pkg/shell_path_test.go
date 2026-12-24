@@ -141,10 +141,10 @@ func TestSessionCommandToolPath(t *testing.T) {
 			conn.lockedDaemon().availableCommandsByDirectory.Store(&map[string][]string{})
 
 			sessMgr, _ := newTestSessionManager(t, map[string]*Connection{"conn1": conn})
-			test.That(t, sessMgr.UpdateSessionCWD(t.Context(), 99999, localRoot), test.ShouldBeNil)
-
-			cmd, err := sessMgr.RunCommand(t.Context(), 99999, "conn1", false, true, "tool", nil, nil, false, false, false, false,
-				graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL)
+			cmd, err := sessMgr.RunCommand(t.Context(), &graftv1.StartCommand{
+				Pid: 99999, Cwd: localRoot, ConnectionName: "conn1", ExactCommand: true, Command: "tool",
+				Persistence: graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL,
+			})
 			test.That(t, err, test.ShouldBeNil)
 
 			// graft ps shows the path without quotes if it needs none.
@@ -195,9 +195,6 @@ func TestRemoteRootWithVariableIsRefused(t *testing.T) {
 	// A connection saved with such a root still exists, and its commands say what is wrong.
 	conn.remoteRoot = root
 	sessMgr, _ := newTestSessionManager(t, map[string]*Connection{"conn1": conn})
-	test.That(t, sessMgr.UpdateSessionCWD(t.Context(), 99998, localRoot), test.ShouldBeNil)
-
-	_, err = sessMgr.RunCommand(t.Context(), 99998, "conn1", true, false, "", nil, nil, false, false, false, false,
-		graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL)
+	_, err = sessMgr.RunCommand(t.Context(), &graftv1.StartCommand{Pid: 99998, Cwd: localRoot, ConnectionName: "conn1", Shell: true})
 	refused(err)
 }

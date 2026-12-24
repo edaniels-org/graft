@@ -90,6 +90,10 @@ type Connection struct {
 	remoteRoot string
 	background bool
 
+	// savedSyncs are the synchronizations in the config when the daemon started. They tell where a local
+	// directory is on the remote until the synchronizations are established. Set before the connection is used.
+	savedSyncs []SynchronizationIntentConfig
+
 	// syncMu serializes sync setup and root changes for their full duration,
 	// including slow local file reads and remote I/O. It is taken before mu,
 	// and mu itself is only held briefly, so readers (status, cwd matching)
@@ -407,12 +411,24 @@ func (conn *Connection) ForwardIntents() []ForwardCommandIntent {
 	return slices.Clone(conn.fwdList)
 }
 
-// UpdateForwardCommands adds to the commands a user wishes to forward. Commands already forwarded are kept once.
+// UpdateForwardCommands adds to the commands a user wishes to forward. Commands already forwarded are kept once,
+// and one that exists everywhere stays so.
 func (conn *Connection) UpdateForwardCommands(commands []ForwardCommandIntent) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 
-	conn.fwdList = appendMissing(conn.fwdList, commands...)
+	for _, command := range commands {
+		narrow, everywhere := command, command
+		narrow.Everywhere, everywhere.Everywhere = false, true
+
+		if command.Everywhere {
+			conn.fwdList = slices.DeleteFunc(conn.fwdList, func(intent ForwardCommandIntent) bool { return intent == narrow })
+		} else if slices.Contains(conn.fwdList, everywhere) {
+			continue
+		}
+
+		conn.fwdList = appendMissing(conn.fwdList, command)
+	}
 }
 
 // RemoveForwardCommands removes the named commands from the forward list.
@@ -1089,6 +1105,12 @@ func (conn *Connection) matchCWDLocked(from string) (string, bool) {
 	for candFrom, activeSync := range conn.synchronizations {
 		if after, ok := hasPathPrefix(from, candFrom); ok {
 			return filepath.Join(activeSync.destination, after), true
+		}
+	}
+
+	for _, saved := range conn.savedSyncs {
+		if after, ok := hasPathPrefix(from, saved.FromLocal); ok {
+			return filepath.Join(saved.ToRemote, after), true
 		}
 	}
 

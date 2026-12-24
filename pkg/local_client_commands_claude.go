@@ -132,13 +132,17 @@ func formatClaudeSessionStartContext(
 
 	buf.WriteString(".\n")
 
-	var active, inactive []string
+	var active, inactive, elsewhere []string
 
-	for _, fwds := range destCommands {
+	for dest, fwds := range destCommands {
 		for _, cmd := range fwds.GetCommands() {
-			if cmd.GetActive() {
+			switch {
+			case dest != connName && cmd.GetActive():
+				elsewhere = append(elsewhere, fmt.Sprintf("%s (on %q)", cmd.GetLocal(), dest))
+			case dest != connName:
+			case cmd.GetActive():
 				active = append(active, cmd.GetLocal())
-			} else {
+			default:
 				inactive = append(inactive, cmd.GetLocal())
 			}
 		}
@@ -146,6 +150,7 @@ func formatClaudeSessionStartContext(
 
 	sort.Strings(active)
 	sort.Strings(inactive)
+	sort.Strings(elsewhere)
 
 	if len(active) > 0 {
 		fmt.Fprintf(&buf, "graft can run these commands on %q instead of locally: %s.\n",
@@ -155,6 +160,10 @@ func formatClaudeSessionStartContext(
 	if len(inactive) > 0 {
 		fmt.Fprintf(&buf, "These commands are configured to forward to %q but are not currently reachable there: %s.\n",
 			connName, strings.Join(inactive, ", "))
+	}
+
+	if len(elsewhere) > 0 {
+		fmt.Fprintf(&buf, "These commands run on other connections: %s.\n", strings.Join(elsewhere, ", "))
 	}
 
 	buf.WriteString(

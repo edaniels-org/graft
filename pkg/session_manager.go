@@ -2,18 +2,16 @@ package graft
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -24,10 +22,16 @@ import (
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
+const sudoCommandName = "sudo"
+
+// Files in the folder of a session, next to its shims.
 const (
-	sudoCommandName           = "sudo"
 	currentConnectionFileName = "current_connection"
 	cwdFileName               = "cwd"
+	pinnedConnectionFileName  = "pinned_connection"
+	processStartFileName      = "process_start"
+	// activatedFileName is created by the activation script each time a shell activates graft.
+	activatedFileName = "activated"
 )
 
 // The SessionManager is responsible for the lifetime of [Session]s. It is essentially a controller
@@ -103,205 +107,140 @@ func (mgr *SessionManager) tick(runCtx context.Context, lastSum uint64) uint64 {
 	return newSum
 }
 
-// tickPruneSessions iterates over all sessions and removes from memory/filesystem any that:
-// - are not found on the FS
-// - found on the FS but corresponding process PID is no longer around.
+// tickPruneSessions makes the sessions in memory match the folders of live shells. It loads the folders that
+// are not in memory, which shells and earlier daemons created, and removes the folders left behind by shells
+// that are gone.
 func (mgr *SessionManager) tickPruneSessions(runCtx context.Context) {
 	sessDirs, err := os.ReadDir(mgr.rootPath)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			slog.DebugContext(runCtx, "error reading sessions directory", "error", err)
-		}
+	if err != nil && !os.IsNotExist(err) {
+		slog.DebugContext(runCtx, "error reading sessions directory", "error", err)
 
 		return
 	}
+
+	found := make(map[uint64]bool, len(sessDirs))
 
 	for _, dir := range sessDirs {
 		fullPath := SessionPathFromRoot(mgr.rootPath, dir.Name())
 
-		sessPid, parseErr := strconv.ParseUint(dir.Name(), 10, 64)
-		if parseErr != nil {
-			// ignore; remove the FS reference
-			mgr.removeSession(0, fullPath)
+		sessPID, parseErr := strconv.ParseUint(dir.Name(), 10, 31)
+		if parseErr != nil || sessPID == 0 || !processExists(int(sessPID)) || isLeftBehind(sessPID, fullPath) {
+			slog.DebugContext(runCtx, "removing session", "pid", dir.Name())
+			mgr.removeSession(sessPID, fullPath)
 
 			continue
 		}
 
-		if sessPid > math.MaxInt {
-			slog.DebugContext(runCtx, "malformed pid from session path", "pid", dir.Name())
-
-			continue
-		}
-		// todo(erd): may need to move if this becomes fsnotify based
-		proc, findErr := os.FindProcess(int(sessPid))
-		if findErr != nil {
-			if !errors.Is(findErr, os.ErrProcessDone) {
-				slog.DebugContext(runCtx, "removing session", "pid", sessPid, "error", findErr)
-			}
-
-			mgr.removeSession(sessPid, fullPath)
-
-			continue
-		}
-
-		// Process may be found but signaling it may then determine it's not actually running
-		sigErr := proc.Signal(syscall.Signal(0))
-		if sigErr != nil {
-			if !errors.Is(sigErr, os.ErrProcessDone) {
-				slog.DebugContext(runCtx, "removing session", "pid", sessPid, "error", sigErr)
-			}
-
-			mgr.removeSession(sessPid, fullPath)
-
-			continue
-		}
-
-		// TODO(erd): Verify whether this call is necessary; remove after confirming sessions/shimming works correctly.
-		if _, getErr := mgr.getOrCreateSession(sessPid); getErr != nil {
+		if _, getErr := mgr.getOrCreateSession(sessPID); getErr != nil {
 			slog.ErrorContext(runCtx, "error establishing existing session", "error", getErr)
+		}
+
+		// The session now belongs to the shell that activated graft last.
+		if removeErr := os.Remove(filepath.Join(fullPath, activatedFileName)); removeErr != nil && !os.IsNotExist(removeErr) {
+			slog.DebugContext(runCtx, "error removing activation marker", "error", removeErr)
+		}
+
+		found[sessPID] = true
+	}
+
+	for sessPID := range mgr.sessions {
+		if !found[sessPID] {
+			delete(mgr.sessions, sessPID)
 		}
 	}
 }
 
-// tickReconcileSession updates the actual state of the session to reflect the desired state based
-// on requested forwardings (intents) and what's available on established connections. This is a
-// simple reconciliation "tick" -- get and save prior state, generate new state with additions, calculate
-// deletions from additions and prior state, process deletions, process additions, set final state.
-//
-// TODO(erd): ideally severed connections could not remove shims but instead stick around with
-// error messages from the daemon.
-// Note(erd): this feels like a critical section for the file system and in-memory state; maybe it
-// doesn't actually matter if the state of the system isn't updated atomically here?
+// isLeftBehind returns whether the session folder is from a shell that is gone, though another process has
+// its PID by now, and that process is not a shell that activated graft.
+func isLeftBehind(sessPID uint64, sessPath string) bool {
+	if !isFromEarlierProcess(sessPath, currentProcessStart(sessPID)) {
+		return false
+	}
+
+	_, err := os.Stat(filepath.Join(sessPath, activatedFileName))
+
+	return os.IsNotExist(err)
+}
+
+// currentProcessStart returns the [processStartTime] of the process with the given PID, or "" if unknown.
+func currentProcessStart(pid uint64) string {
+	started, err := processStartTime(int(pid)) //nolint:gosec // a PID that overflows has no process
+	if err != nil {
+		slog.Debug("error getting start time of process", "pid", pid, "error", err)
+	}
+
+	return started
+}
+
+// isFromEarlierProcess returns whether the session folder records a process other than the one that started
+// at processStart. It returns false if either is unknown.
+func isFromEarlierProcess(sessPath, processStart string) bool {
+	recorded := readSessionFile(sessPath, processStartFileName)
+
+	return recorded != "" && processStart != "" && recorded != processStart
+}
+
+// tickReconcileSession makes the shims of the session match the commands it forwards (see
+// [SessionManager.forwardedCommands]), and tells the shell prompt which connection the session uses. Shims
+// that stay are not rewritten, so that a running shell never misses one.
 func (mgr *SessionManager) tickReconcileSession(runCtx context.Context, sess *Session) {
-	// Resolve the session's connection once, applying the full selection
-	// hierarchy (session pin -> CWD). This result is used both for shim
-	// gathering and for writing the current_connection file.
-	resolvedConn, _ := mgr.resolveSessionConnection(runCtx, sess)
+	cwd := sess.CWD()
+	forwarded := mgr.forwardedCommands(runCtx, sess, cwd)
+	shimPath := sess.ShimPath()
 
-	// Collect existing shims into potential deletions.
-	var existingShimsToDelete map[string]struct{}
-
-	entries, err := os.ReadDir(sess.ShimPath())
-	if err == nil {
-		existingShimsToDelete = make(map[string]struct{}, len(entries))
-		for _, entry := range entries {
-			name := entry.Name()
-			if name == sudoCommandName {
-				continue
-			}
-
-			existingShimsToDelete[entry.Name()] = struct{}{}
-		}
-	} else {
+	entries, err := os.ReadDir(shimPath)
+	if err != nil {
 		slog.DebugContext(runCtx, "error reading session directory", "error", err)
 	}
 
-	newForwardings, err := mgr.resolveForwardedCommandsForSession(runCtx, sess, resolvedConn)
-	if err != nil {
-		slog.DebugContext(runCtx, "error gathering desired shims for session", "error", err)
+	for _, entry := range entries {
+		if _, ok := forwarded[entry.Name()]; ok || entry.Name() == sudoCommandName {
+			continue
+		}
 
-		return
-	}
-	// keep these shims from being deleted; we could replace each file but it can cause temporary
-	// file access issues.
-	maps.DeleteFunc(existingShimsToDelete, func(k string, _ struct{}) bool {
-		_, ok := newForwardings[k]
+		slog.DebugContext(runCtx, "removing shim", "shim_path", shimPath, "cmd", entry.Name())
 
-		return ok
-	})
-
-	// remove old shims
-	if len(existingShimsToDelete) != 0 {
-		slog.DebugContext(runCtx, "removing", "shim_path", sess.ShimPath(), "shims", existingShimsToDelete)
-	}
-
-	for entry := range existingShimsToDelete {
-		fileName := filepath.Join(sess.ShimPath(), entry)
-
-		err := os.Remove(fileName)
-		if err != nil {
+		if err := os.Remove(filepath.Join(shimPath, entry.Name())); err != nil {
 			slog.ErrorContext(runCtx, "error removing shim", "error", err)
 		}
 	}
 
-	// update actual so that run command requests are up to date
-	sess.UpdateActualForwardCommands(newForwardings)
-
-	shimPath := sess.ShimPath()
-	for shimmedName := range newForwardings {
-		shimCommand(runCtx, shimPath, shimmedName)
+	for localName := range forwarded {
+		shimCommand(runCtx, shimPath, localName)
 	}
 
 	shimCommand(runCtx, shimPath, sudoCommandName)
 
-	// Write the current_connection file for the shell prompt.
 	connName := ""
-	if resolvedConn != nil {
-		connName = resolvedConn.Name()
+	if conn, _ := mgr.connectionsForSession(runCtx, sess, cwd); conn != nil {
+		connName = conn.Name()
 	}
 
-	mgr.writeSessionConnectionFile(sess, connName)
+	writeSessionFile(sess.dir, currentConnectionFileName, connName)
 }
 
-func (mgr *SessionManager) writeSessionConnectionFile(sess *Session, connName string) {
-	filePath := filepath.Join(filepath.Dir(sess.ShimPath()), currentConnectionFileName)
+// writeSessionFile makes content the contents of a file in the session folder. A failure is only logged, as
+// it costs no more than the prompt or what a daemon restart would have kept.
+func writeSessionFile(sessPath, name, content string) {
+	filePath := filepath.Join(sessPath, name)
 
-	existing, err := os.ReadFile(filePath)
-	if err == nil && string(existing) == connName {
+	if readSessionFile(sessPath, name) == content {
 		return
 	}
 
-	if err := os.WriteFile(filePath, []byte(connName), FilePerms); err != nil {
-		slog.Error("error writing current connection file", "error", err)
+	if err := os.WriteFile(filePath, []byte(content), FilePerms); err != nil {
+		slog.Error("error writing session file", "file", name, "error", err)
 	}
 }
 
-// resolveForwardedCommandsForSession collects all available commands that a session could run based on established connections and
-// the session's desired state.
-func (mgr *SessionManager) resolveForwardedCommandsForSession(
-	runCtx context.Context, sess *Session, selectedConn *Connection,
-) (map[string]ForwardedCommand, error) {
-	newForwardings := map[string]ForwardedCommand{}
-
-	for destination, toFwdIntents := range mgr.DesiredForwardingsForSession(runCtx, sess, selectedConn) {
-		conn, err := mgr.connMgr.Connection(destination)
-		if err != nil {
-			slog.DebugContext(runCtx, "cannot get connection for forwarding", "error", err)
-
-			return nil, err
-		}
-
-		// make a mapping of base(path_to_command) => path_to_command (e.g. bash => /usr/bin/bash)
-		// This is helpful when running a command through a shell wrapper that may not source its PATH
-		// in the same way in which we originally found the command.
-		availableCommandsFromConn := conn.AvailableCommands()
-
-		localRemoteCommands := make(map[string]string, len(availableCommandsFromConn))
-		for _, cmd := range availableCommandsFromConn {
-			local := filepath.Base(cmd)
-			localRemoteCommands[local] = cmd
-		}
-
-		for _, toFwd := range toFwdIntents {
-			localRemoteCmd, ok := localRemoteCommands[toFwd.Name]
-			if !ok {
-				// unavailable
-				continue
-			}
-
-			shimmedName := toFwd.LocalName(conn.Name())
-			// slogContext.runCtx,Debug("shimmed", "name", name, "local_path", fileName, "remote_path", localRemoteCommands[name])
-			if localRemoteCmd == "" {
-				slog.ErrorContext(runCtx, "invariant: no local remote command", "name", toFwd.Name)
-
-				return nil, err
-			}
-
-			newForwardings[shimmedName] = ForwardedCommand{conn: conn, path: localRemoteCmd}
-		}
+// readSessionFile returns the contents of a file in the session folder, or "" if there is none.
+func readSessionFile(sessPath, name string) string {
+	content, err := os.ReadFile(filepath.Join(sessPath, name))
+	if err != nil && !os.IsNotExist(err) {
+		slog.Error("error reading session file", "file", name, "error", err)
 	}
 
-	return newForwardings, nil
+	return string(content)
 }
 
 // shimCommand shims a command if it is not already shimmed with the shim wrapper contents.
@@ -343,60 +282,6 @@ func shimCommand(runCtx context.Context, shimPath string, cmdName string) {
 	}
 }
 
-// ForwardCommandIntent is a request to forward a command to a destination that may be optionally
-// prefxied (e.g. python->linux1-python).
-type ForwardCommandIntent struct {
-	Name   string
-	Prefix bool
-	Global bool
-}
-
-// LocalName returns the fully qualified name of a command that a user would need to execute based
-// on the given connection name (e.g. name=python,prefix=true,connName=linux1 => linux1-python).
-func (i ForwardCommandIntent) LocalName(connName string) string {
-	localName := i.Name
-	if i.Prefix {
-		// TODO(erd): make sure this is a valid file name.
-		// TODO(erd): make sure that if prefixes are on that you can have multi-conns
-		localName = fmt.Sprintf("%s-%s", connName, localName)
-	}
-
-	return localName
-}
-
-// DesiredForwardingsForSession returns all the commands a session wants forwarded based on all established
-// connections and the sessions own ephemeral forwardings. This isn't that helpful until we utilize the
-// tracked cwd to figure out what to forward.
-//
-// TODO(erd): but really, this needs some product design.
-func (mgr *SessionManager) DesiredForwardingsForSession(
-	ctx context.Context, sess *Session, selectedConn *Connection,
-) map[string][]ForwardCommandIntent {
-	flatFwds := mgr.connMgr.forwardings(ctx, selectedConn)
-
-	// Session - Ephemeral
-	for sessDest, sessFwdList := range sess.DesiredForwardings() {
-		for _, fwd := range sessFwdList {
-			if _, ok := flatFwds[fwd]; ok {
-				// TODO(erd): Verify this log message is correct with multiple connections; check prefix handling.
-				slog.DebugContext(ctx, "overwriting forwards from session", "name", fwd.Name, "to", sessDest)
-			}
-
-			flatFwds[fwd] = append(flatFwds[fwd], sessDest)
-		}
-	}
-
-	allFwds := map[string][]ForwardCommandIntent{}
-
-	for fwds, dests := range flatFwds {
-		for _, dest := range dests {
-			allFwds[dest] = append(allFwds[dest], fwds)
-		}
-	}
-
-	return allFwds
-}
-
 // removeSession removes a session and its shimmings for the given session. This doesn't affect running
 // commands.
 func (mgr *SessionManager) removeSession(sessPid uint64, fullPath string) {
@@ -408,62 +293,41 @@ func (mgr *SessionManager) removeSession(sessPid uint64, fullPath string) {
 	}
 }
 
-// getOrCreateSession returns an existing session associated with the PID or makes a new one
-// in memory and on the filesystem.
+// getOrCreateSession returns the session of the process with the given PID, loading it from its folder or
+// making a new one there if it is not in memory. A folder that an earlier process with the same PID left is
+// taken over without its state.
 //
 // Assumes lock is held for duration of call.
 func (mgr *SessionManager) getOrCreateSession(sessionPID uint64) (*Session, error) {
-	sess, ok := mgr.sessions[sessionPID]
-	if ok {
+	sessPath := SessionPathFromRoot(mgr.rootPath, strconv.FormatUint(sessionPID, 10))
+	processStart := currentProcessStart(sessionPID)
+	reused := isFromEarlierProcess(sessPath, processStart)
+
+	if sess, ok := mgr.sessions[sessionPID]; ok && !reused {
 		return sess, nil
 	}
 
-	sessPath, err := SessionPath(sessionPID)
-	if err != nil {
-		return nil, err
-	}
-
 	shimPath := filepath.Join(sessPath, "shims")
-	// TODO(erd): Define cleanup strategy for session shim directories.
-
-	// make the session directory
-	if _, err := os.Stat(sessPath); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.Wrap(err)
-		}
-
-		err := os.MkdirAll(sessPath, DirPerms)
-		if err != nil {
-			return nil, errors.Wrap(err)
-		}
+	if err := os.MkdirAll(shimPath, DirPerms); err != nil {
+		return nil, errors.Wrap(err)
 	}
 
-	// make the session shim directory
-	if _, err := os.Stat(shimPath); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.Wrap(err)
-		}
-
-		err := os.MkdirAll(shimPath, DirPerms)
-		if err != nil {
-			return nil, errors.Wrap(err)
-		}
+	if reused {
+		writeSessionFile(sessPath, cwdFileName, "")
+		writeSessionFile(sessPath, pinnedConnectionFileName, "")
 	}
 
-	sess = &Session{
-		pid:         sessionPID,
-		desiredFwds: map[string][]ForwardCommandIntent{},
-		actualFwds:  map[string]ForwardedCommand{},
-		dir:         sessPath,
-		shimPath:    shimPath,
+	if processStart != "" {
+		writeSessionFile(sessPath, processStartFileName, processStart)
 	}
 
-	// Rehydrate the last reported cwd (written by UpdateSessionCWD) so a daemon
-	// restart does not lose it; shells only report on directory changes.
-	if cwdData, readErr := os.ReadFile(filepath.Join(sessPath, cwdFileName)); readErr == nil {
-		sess.cwd = string(cwdData)
+	sess := &Session{
+		dir:      sessPath,
+		shimPath: shimPath,
+		// Shells only report changes of directory, so a restarted daemon has to remember the last one.
+		cwd:              readSessionFile(sessPath, cwdFileName),
+		pinnedConnection: readSessionFile(sessPath, pinnedConnectionFileName),
 	}
-
 	mgr.sessions[sessionPID] = sess
 
 	return sess, nil
@@ -487,21 +351,11 @@ func (mgr *SessionManager) UpdateSessionCWD(ctx context.Context, sessionPID uint
 	}
 
 	sess.setCWD(cwd)
-	mgr.writeSessionCWDFile(sess, cwd)
+	writeSessionFile(sess.dir, cwdFileName, cwd)
 
 	mgr.tickReconcileSession(ctx, sess)
 
 	return nil
-}
-
-// writeSessionCWDFile persists the session's cwd so it survives daemon restarts.
-// Best effort: failure only degrades cwd tracking to in-memory behavior.
-func (mgr *SessionManager) writeSessionCWDFile(sess *Session, cwd string) {
-	filePath := filepath.Join(sess.dir, cwdFileName)
-
-	if err := os.WriteFile(filePath, []byte(cwd), FilePerms); err != nil {
-		slog.Error("error writing session cwd file", "error", err)
-	}
 }
 
 // PinConnection pins a connection to a session, overriding CWD-based auto-selection.
@@ -522,13 +376,14 @@ func (mgr *SessionManager) PinConnection(ctx context.Context, sessionPID uint64,
 	}
 
 	sess.SetPinnedConnection(connName)
+	writeSessionFile(sess.dir, pinnedConnectionFileName, connName)
 
 	mgr.tickReconcileSession(ctx, sess)
 
 	return connName, nil
 }
 
-// Close does nothing for now.
+// Close does nothing.
 func (mgr *SessionManager) Close() {
 }
 
@@ -545,80 +400,43 @@ func (mgr *SessionManager) SessionByPID(sessionPID uint64) (*Session, error) {
 	return sess, nil
 }
 
-// Which returns the current forwarding for a command, if found.
-func (mgr *SessionManager) Which(
-	sess *Session,
-	command string,
-) (*ForwardedCommand, error) {
-	return sess.Which(command)
-}
-
 // selectConnection figures out which connection to use based on the current state of the system.
 // The selection hierarchy is:
-// 1. Explicit connection name
-// 2. Session-pinned connection (via `graft use`)
-// 3. CWD-based auto-selection.
+// 1. Explicit connection name, which has to be connected
+// 2. Session-pinned connection (via `graft use`), in any state
+// 3. CWD-based auto-selection, in any state.
 func (mgr *SessionManager) selectConnection(ctx context.Context, sess *Session, connName string, cwd string) (*Connection, error) {
-	logger := slog.Default().With("pid", sess.pid)
-
 	if connName != "" {
-		logger.Log(ctx, slogLevelNoisy, "lookup connection by name", "name", connName)
-
 		return mgr.connMgr.Connection(connName)
 	}
 
-	if sess != nil {
-		if pinned := sess.PinnedConnection(); pinned != "" {
-			logger.Log(ctx, slogLevelNoisy, "lookup connection by session pin", "pinned", pinned)
-
-			conn, err := mgr.connMgr.Connection(pinned)
-			if err == nil {
-				return conn, nil
-			}
-
-			logger.WarnContext(ctx, "pinned connection unavailable; falling through to CWD", "pinned", pinned, "error", err)
-		}
+	conn, matches := mgr.connectionsForSession(ctx, sess, cwd)
+	if conn != nil {
+		return conn, nil
 	}
 
-	if cwd != "" {
-		logger.Log(ctx, slogLevelNoisy, "lookup connection by cwd", "cwd", cwd)
+	if len(matches) > 1 {
+		return nil, ambiguousDirectoryError(cwd, matches)
+	}
 
-		selectedConn, haveConn := mgr.connMgr.connectionByCWD(ctx, cwd, false)
-		if haveConn {
-			return selectedConn, nil
-		}
-
-		// the user likely meant to use the background connection here
-		if len(mgr.connMgr.Connections()) == 1 {
-			selectedConn, haveConn := mgr.connMgr.connectionByCWD(ctx, cwd, true)
-			if haveConn {
-				statusWithDetails, err := status.New(codes.InvalidArgument, "failed to find an eligible connection").
-					WithDetails(&errdetails.ErrorInfo{
-						Metadata: map[string]string{
-							errors.ErrorMetadataFieldConnectionNameHint: selectedConn.Name(),
-						},
-					})
-				if err != nil {
-					return nil, errors.Wrap(err)
-				}
-
-				return nil, errors.Wrap(statusWithDetails.Err())
+	// the user likely meant to use the background connection here
+	if len(mgr.connMgr.Connections()) == 1 {
+		if background, ok := mgr.connMgr.connectionByCWD(ctx, cwd, true); ok {
+			statusWithDetails, err := status.New(codes.InvalidArgument, "failed to find an eligible connection").
+				WithDetails(&errdetails.ErrorInfo{
+					Metadata: map[string]string{
+						errors.ErrorMetadataFieldConnectionNameHint: background.Name(),
+					},
+				})
+			if err != nil {
+				return nil, errors.Wrap(err)
 			}
+
+			return nil, errors.Wrap(statusWithDetails.Err())
 		}
 	}
 
 	return nil, errors.New("failed to find an eligible connection")
-}
-
-// resolveSessionConnection returns the connection for a session, applying the
-// full selection hierarchy: session pin -> CWD-based auto-selection.
-func (mgr *SessionManager) resolveSessionConnection(ctx context.Context, sess *Session) (*Connection, bool) {
-	conn, err := mgr.selectConnection(ctx, sess, "", sess.CWD())
-	if err != nil {
-		return nil, false
-	}
-
-	return conn, true
 }
 
 func (mgr *SessionManager) selectConnectionForCommand(
@@ -629,33 +447,13 @@ func (mgr *SessionManager) selectConnectionForCommand(
 		return ForwardedCommand{}, selectErr
 	}
 
-	fwdCmd := ForwardedCommand{conn, command}
-
-	if command == "" || filepath.IsAbs(command) {
-		return fwdCmd, nil
-	}
-
 	// we want to select the command we found from the PATH, if possible
-	availableCommandsFromConn := conn.AvailableCommands()
-
-	var newCommand string
-
-	for _, avail := range availableCommandsFromConn {
-		local := filepath.Base(avail)
-		if local == command {
-			newCommand = avail
-
-			break
-		}
+	path, ok := remoteCommandPaths(conn)[command]
+	if !ok {
+		path = command
 	}
 
-	if newCommand == "" {
-		slog.DebugContext(ctx, "unable to match command name to available in PATH; using provided", "command", command)
-	} else {
-		fwdCmd.path = newCommand
-	}
-
-	return fwdCmd, nil
+	return ForwardedCommand{conn: conn, name: command, path: path}, nil
 }
 
 // plainShellPath matches the paths that no shell changes, without quotes.
@@ -663,78 +461,67 @@ var plainShellPath = regexp.MustCompile(`^[A-Za-z0-9_./][A-Za-z0-9_./+@:,-]*$`)
 
 var errConnectionNotConnected = errors.NewBare("connection not connected")
 
-// RunCommand figures out where to send a command issued by a session.
+// notConnectedError says that a command, or a shell if it is empty, did not run because its connection is in
+// the given state.
+func notConnectedError(connName, command string, state ConnectionState, reason string) error {
+	if state == ConnectionStateNew {
+		state = ConnectionStateInitializing
+	}
+
+	return errors.WrapSuffix(errConnectionNotConnected, fmt.Sprintf("%s (%s), so %s did not run; see 'graft status'",
+		connName, stateWithReason(state, reason), cmp.Or(command, "the shell")))
+}
+
+// stateWithReason returns the text of a connection state and the reason for it, if there is one.
+func stateWithReason(state ConnectionState, reason string) string {
+	if reason == "" {
+		return state.String()
+	}
+
+	return state.String() + ": " + reason
+}
+
+// RunCommand runs what a session asks for on a connection. The session is the one of the process start names,
+// or none if its PID is zero.
 //
-// TODO(erd): there's way too many parameters here to document and understand
-// their combinatoric effects, clearly shown by the confusing conditional logic below.
-func (mgr *SessionManager) RunCommand(
-	runCtx context.Context,
-	sessionPID uint64, // local pid at invocation site; required
-	connectionName string, // connection name to send command to; optional; inferred if unset
-
-	shell bool, // start a shell; optional, mutually exclusive with command/arguments; required
-
-	exactCommand bool, // whether or not to use shims to determine actual command; optional
-	command string, // the command to execute, mutually exclusive with shell; required
-	arguments []string, // arguments for the command
-	extraEnv []string,
-
-	sudo bool, // execute with sudo
-
-	// whether or not to allocate a pseudo terminal.
-	allocatePty bool,
-
-	// this redirects the stdout of a pty to the bidi command itself.
-	redirectStdout bool,
-
-	// this redirects the stderr of a pty to the bidi command itself.
-	redirectStderr bool,
-
-	// lifetime behavior when the client stream disconnects.
-	persistence graftv1.CommandPersistence,
-) (RunningCommand, error) {
-	if shell == (command != "") {
+// A shell or an exact command runs on the connection start names, or else on the one the session selects. Any
+// other command comes from a shim and runs on the connection that forwards it. Both follow the working
+// directory in start and not the one the session reported last, which another command may have changed.
+func (mgr *SessionManager) RunCommand(runCtx context.Context, start *graftv1.StartCommand) (RunningCommand, error) {
+	command := start.GetCommand()
+	if start.GetShell() == (command != "") {
 		return nil, errors.New("can either start a shell or run a command")
 	}
 
-	sess, err := mgr.SessionByPID(sessionPID)
+	sess := &Session{}
+
+	if start.GetPid() != 0 {
+		var err error
+		if sess, err = mgr.SessionByPID(start.GetPid()); err != nil {
+			return nil, err
+		}
+	}
+
+	var (
+		resolvedFwdCmd ForwardedCommand
+		err            error
+	)
+
+	if start.GetExactCommand() || start.GetShell() {
+		resolvedFwdCmd, err = mgr.selectConnectionForCommand(runCtx, sess, start.GetConnectionName(), command, start.GetCwd())
+	} else {
+		resolvedFwdCmd, err = mgr.Which(runCtx, sess, command, start.GetCwd())
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
-	var resolvedFwdCmd ForwardedCommand
-
-	// If a commad was explicitly provided (e.g. graft run) or a shell was requested,
-	// select the best connection to use and resolve the command to the absolute
-	// path to the command on the remote side.
-	if exactCommand || shell {
-		// TODO(erd): Protect against race condition when reading sess.cwd.
-		selected, selectErr := mgr.selectConnectionForCommand(runCtx, sess, connectionName, command, sess.cwd)
-		if selectErr != nil {
-			return nil, selectErr
-		}
-
-		resolvedFwdCmd = selected
-	} else {
-		// Otherwise, this command comes from a shimmed request and we don't know where to send the command yet,
-		// so ask the manager which to send it to based on its reconciled state.
-		whichFwdToConn, whichErr := mgr.Which(sess, command)
-		if whichErr != nil {
-			return nil, whichErr
-		}
-
-		resolvedFwdCmd = *whichFwdToConn
+	if state, reason := resolvedFwdCmd.conn.State(); state != ConnectionStateConnected {
+		return nil, notConnectedError(resolvedFwdCmd.conn.Name(), command, state, reason)
 	}
 
-	if state, _ := resolvedFwdCmd.conn.State(); state != ConnectionStateConnected {
-		return nil, errors.WrapSuffix(errConnectionNotConnected, resolvedFwdCmd.conn.Name())
-	}
-
-	// TODO(erd): race; old comment: i think the race was referring to synchronization
-	// not being established yet and we could choose a bad cwd.
-
-	// find the proper cwd to run from.
-	cwd, err := resolvedFwdCmd.conn.RemoteCWD(sess.cwd)
+	cwd, err := resolvedFwdCmd.conn.RemoteCWD(start.GetCwd())
 	if err != nil {
 		return nil, err
 	}
@@ -751,41 +538,32 @@ func (mgr *SessionManager) RunCommand(
 	}
 
 	slog.DebugContext(runCtx, "run command",
-		"shell", shell,
-		"sudo", sudo,
-		"allocatePty", allocatePty,
-		"redirectStdout", redirectStdout,
-		"redirectStderr", redirectStderr,
+		"shell", start.GetShell(),
+		"sudo", start.GetSudo(),
+		"allocatePty", start.GetAllocatePty(),
+		"redirectStdout", start.GetRedirectStdout(),
+		"redirectStderr", start.GetRedirectStderr(),
 		"requested_command", command,
 		"actual_command", resolvedFwdCmd.path,
 		"cwd", cwd,
-		"arguments", arguments)
+		"arguments", start.GetArguments())
 
 	runningCmd, err := resolvedFwdCmd.conn.RunCommand(
 		runCtx,
 		cwd,
-		shell,
+		start.GetShell(),
 		shellCommand,
-		arguments,
-		extraEnv,
-		sudo,
-		allocatePty,
-		redirectStdout,
-		redirectStderr,
-		persistence,
+		start.GetArguments(),
+		start.GetExtraEnv(),
+		start.GetSudo(),
+		start.GetAllocatePty(),
+		start.GetRedirectStdout(),
+		start.GetRedirectStderr(),
+		start.GetPersistence(),
 	)
 	if err != nil {
 		return nil, errors.Wrap(err)
 	}
 
 	return runningCmd, nil
-}
-
-// stateWithReason returns the text of a connection state and the reason for it, if there is one.
-func stateWithReason(state ConnectionState, reason string) string {
-	if reason == "" {
-		return state.String()
-	}
-
-	return state.String() + ": " + reason
 }
