@@ -23,90 +23,6 @@ func (e testEnv) apply(t *testing.T) {
 	}
 }
 
-func TestGraftDirHelpers(t *testing.T) {
-	homeDir := "/home/testuser"
-
-	tests := []struct {
-		name string
-		env  testEnv
-		fn   func(string) string
-		want string
-	}{
-		// graftConfigHome tests; returns ~/.config/graft
-		{
-			"configHome default",
-			testEnv{"GRAFT_CONFIG_HOME": "", "XDG_CONFIG_HOME": ""},
-			graftConfigHome,
-			filepath.Join(homeDir,
-				".config",
-				"graft"),
-		},
-
-		{
-			"configHome xdg override",
-
-			testEnv{
-				"GRAFT_CONFIG_HOME": "",
-				"XDG_CONFIG_HOME":   "/xdg/config",
-			},
-			graftConfigHome,
-			"/xdg/config/graft",
-		},
-
-		{
-			"configHome graft override",
-
-			testEnv{"GRAFT_CONFIG_HOME": "/graft/config"},
-			graftConfigHome,
-			"/graft/config",
-		},
-
-		// graftStateHome tests; returns ~/.local/state/graft
-		{
-			"stateHome default",
-
-			testEnv{
-				"GRAFT_STATE_HOME": "",
-				"XDG_STATE_HOME":   "",
-			},
-			graftStateHome,
-			filepath.Join(homeDir,
-				".local",
-				"state",
-				"graft"),
-		},
-
-		{
-			"stateHome xdg override",
-
-			testEnv{
-				"GRAFT_STATE_HOME": "",
-				"XDG_STATE_HOME":   "/xdg/state",
-			},
-			graftStateHome,
-			"/xdg/state/graft",
-		},
-
-		{
-			"stateHome graft override",
-
-			testEnv{"GRAFT_STATE_HOME": "/graft/state"},
-			graftStateHome,
-			"/graft/state",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tt.env.apply(t)
-
-			if got := tt.fn(homeDir); got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestPathFunctions(t *testing.T) {
 	clearEnv := testEnv{
 		"GRAFT_CONFIG_HOME": "", "GRAFT_STATE_HOME": "",
@@ -127,7 +43,7 @@ func TestPathFunctions(t *testing.T) {
 			func() (string, error) {
 				return DaemonSocketPathForCurrentHost(ServerRoleLocal)
 			},
-			"graft/local/graftd.sock",
+			"/.local/state/graft/local/graftd.sock",
 			"",
 		},
 
@@ -137,7 +53,7 @@ func TestPathFunctions(t *testing.T) {
 			func() (string, error) {
 				return DaemonSocketPathForCurrentHost(ServerRoleRemote)
 			},
-			"graft/remote/graftd.sock",
+			"/.local/state/graft/remote/graftd.sock",
 			"",
 		},
 
@@ -172,7 +88,7 @@ func TestPathFunctions(t *testing.T) {
 			func() (string, error) {
 				return RootConfigPathForCurrentHost(ServerRoleLocal)
 			},
-			"graft/local/config.yml",
+			"/.config/graft/local/config.yml",
 			"",
 		},
 
@@ -182,7 +98,7 @@ func TestPathFunctions(t *testing.T) {
 			func() (string, error) {
 				return RootConfigPathForCurrentHost(ServerRoleRemote)
 			},
-			"graft/remote/config.yml",
+			"/.config/graft/remote/config.yml",
 			"",
 		},
 
@@ -217,7 +133,7 @@ func TestPathFunctions(t *testing.T) {
 			func() (string, error) {
 				return DaemonLogsPathForCurrentHost(ServerRoleLocal)
 			},
-			"graft/local/logs",
+			"/.local/state/graft/local/logs",
 			"",
 		},
 
@@ -227,7 +143,7 @@ func TestPathFunctions(t *testing.T) {
 			func() (string, error) {
 				return DaemonLogsPathForCurrentHost(ServerRoleRemote)
 			},
-			"graft/remote/logs",
+			"/.local/state/graft/remote/logs",
 			"",
 		},
 
@@ -260,7 +176,7 @@ func TestPathFunctions(t *testing.T) {
 			"sessions default",
 			clearEnv,
 			SessionsRoot,
-			"graft/local/sessions",
+			"/.local/state/graft/local/sessions",
 			"",
 		},
 

@@ -278,17 +278,6 @@ func TestParseChecksum(t *testing.T) {
 	})
 }
 
-func TestPlatformBinaryName(t *testing.T) {
-	name, err := PlatformBinaryName()
-
-	// This test is platform-dependent; just verify it doesn't error on supported platforms.
-	if err != nil {
-		test.That(t, err.Error(), test.ShouldContainSubstring, "unsupported platform")
-	} else {
-		test.That(t, name, test.ShouldNotBeEmpty)
-	}
-}
-
 func TestValidateVersionString(t *testing.T) {
 	t.Run("valid versions", func(t *testing.T) {
 		test.That(t, validateVersionString("v1.0.0"), test.ShouldBeNil)

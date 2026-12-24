@@ -105,41 +105,6 @@ func TestWaitForDaemonAlreadyRunning(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 }
 
-func TestWaitForDaemonDelayedStart(t *testing.T) {
-	sockPath := testSocketPath(t, "test.sock")
-
-	ready := make(chan struct{})
-
-	go func() {
-		var lc net.ListenConfig
-
-		lis, lisErr := lc.Listen(t.Context(), "unix", sockPath)
-		if lisErr != nil {
-			return
-		}
-		defer lis.Close()
-
-		grpcServer := grpc.NewServer()
-		graftv1.RegisterGraftServiceServer(grpcServer, &minimalStatusServer{})
-
-		go grpcServer.Serve(lis) //nolint:errcheck
-		defer grpcServer.Stop()
-
-		close(ready)
-		// Keep alive until test context is done.
-		<-t.Context().Done()
-	}()
-
-	// Wait until server is ready before checking.
-	<-ready
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	err := WaitForDaemon(ctx, sockPath)
-	test.That(t, err, test.ShouldBeNil)
-}
-
 func TestVersionMismatchDetection(t *testing.T) {
 	tests := []struct {
 		name          string

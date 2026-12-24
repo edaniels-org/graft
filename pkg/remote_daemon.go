@@ -806,7 +806,7 @@ func (d *remoteDaemon) reinstallDaemon(
 		select {
 		case <-ctx.Done():
 			return errors.Wrap(context.Cause(ctx))
-		case <-time.After(3 * time.Second):
+		case <-time.After(daemonShutdownWait):
 		}
 	}
 
@@ -879,6 +879,9 @@ const (
 	reconnectInitialBackoff = time.Second
 	reconnectMaxBackoff     = 30 * time.Second
 )
+
+// daemonShutdownWait is how long a remote daemon gets to end before it is replaced. A variable for tests.
+var daemonShutdownWait = 3 * time.Second
 
 // teardownForReconnect cancels monitors and port forwards, closes the old
 // remote connection and connector transport.

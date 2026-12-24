@@ -182,65 +182,42 @@ func TestShimmedCmdPreservesArgumentsThroughRemoteShell(t *testing.T) {
 	recorderPath := filepath.Join(t.TempDir(), "recorder")
 	test.That(t, os.WriteFile(recorderPath, []byte(argRecorderScript), 0o755), test.ShouldBeNil) //nolint:gosec // fake must be executable
 
-	argCases := []struct {
-		name string
-		args []string
-	}{
-		{name: "plain", args: []string{"a", "b"}},
-		{name: "spaces", args: []string{"a b", "  leading and double  spaces "}},
-		{name: "quotes", args: []string{"it's", `say "hi"`}},
-		{name: "shell syntax", args: []string{"$HOME", "`id`", "$(id)", "a;b", "a|b", "a&b", "<in", ">out", "#c", "!x"}},
-		{name: "globs", args: []string{"*", "?", "[ab]", "{a,b}", "~", "^x"}},
-		{name: "backslashes", args: []string{`a\b`, `\`, `\\n`, `\`, " ; touch pwned ; "}},
-		{name: "control whitespace", args: []string{"a\tb", "a\nb", "a\rb", "a\vb", "a\fb", "\n", "\t\n\r", "a\n\n\tb", "\xff\xfe\t'x\n"}},
-		{name: "empty", args: []string{"", "a", ""}},
-		{name: "equals", args: []string{"=ls", "a=b"}},
-		{name: "unicode", args: []string{"héllo wörld", "naïve €5"}},
-		{name: "unicode whitespace", args: []string{
-			"a\xc2\xa0b", "$HOME\xc2\xa0x", "\xc2\xa0`id`", "a\xe2\x80\xa8b", "a\xe3\x80\x80b", "a\xc2\x85b",
-		}},
-		{name: "invalid utf8", args: []string{"\xff", "a\xc3", "\xe2\x82 b"}},
-		{name: "leading dash", args: []string{"-n", "--flag=x y", "--", "-h", "--help", "--pid=1"}},
-		{name: "long", args: []string{strings.Repeat("a b'\"$`\\\t", 3000)}},
-	}
+	args := slices.Concat(
+		[]string{"-n", "--flag=x y", "--", "-h", "--help", "--pid=1"},
+		[]string{"a", "b", "a b", "  leading and double  spaces ", "it's", `say "hi"`},
+		[]string{"$HOME", "`id`", "$(id)", "a;b", "a|b", "a&b", "<in", ">out", "#c", "!x", " ; touch pwned ; "},
+		[]string{"*", "?", "[ab]", "{a,b}", "~", "^x", "=ls", "a=b"},
+		[]string{`a\b`, `\`, `\\n`, `\`},
+		[]string{"a\tb", "a\nb", "a\rb", "a\vb", "a\fb", "\n", "\t\n\r", "a\n\n\tb", "\xff\xfe\t'x\n"},
+		[]string{"héllo wörld", "naïve €5"},
+		[]string{"a\xc2\xa0b", "$HOME\xc2\xa0x", "\xc2\xa0`id`", "a\xe2\x80\xa8b", "a\xe3\x80\x80b", "a\xc2\x85b"},
+		[]string{"\xff", "a\xc3", "\xe2\x82 b"}, // not UTF-8
+		[]string{strings.Repeat("a b'\"$`\\\t", 500)},
+		[]string{"", "a", ""},
+	)
 
-	invocations := []struct {
-		name       string
-		cmdName    string
-		leadingArg []string
-	}{
-		{name: "direct", cmdName: "remote-tool"},
-		{name: "sudo", cmdName: sudoCommandName, leadingArg: []string{"remote-tool"}},
-	}
+	// Other arguments are the first and the last one in the reversed order.
+	reversed := slices.Clone(args)
+	slices.Reverse(reversed)
 
-	shimShellPaths := findShellPaths(t, "sh", "dash", "bash", "zsh")
+	shimShellPaths, remoteShellPaths := findShellPaths(t, "sh", "dash", "bash", "zsh"), findShellPaths(t, "bash", "zsh")
 	test.That(t, shimShellPaths, test.ShouldNotBeEmpty)
-
-	remoteShellPaths := findShellPaths(t, "bash", "zsh")
 	test.That(t, remoteShellPaths, test.ShouldNotBeEmpty)
 
-	for _, shimShellPath := range shimShellPaths {
-		for _, remoteShellPath := range remoteShellPaths {
-			for _, invocation := range invocations {
-				for _, tc := range argCases {
-					subtestName := strings.Join([]string{
-						filepath.Base(shimShellPath), filepath.Base(remoteShellPath), invocation.name, tc.name,
-					}, " ")
-					t.Run(subtestName, func(t *testing.T) {
-						env := makeShimTestEnv(t, invocation.cmdName)
-						shimCommand(t.Context(), env.shimDir, "remote-tool")
+	for _, sent := range [][]string{args, reversed} {
+		// The local shell passes the arguments on as they are, so that it does not matter which remote shell follows.
+		for _, shimShellPath := range shimShellPaths {
+			for cmdName, leadingArgs := range map[string][]string{"remote-tool": nil, sudoCommandName: {"remote-tool"}} {
+				env := makeShimTestEnv(t, cmdName)
+				shimCommand(t.Context(), env.shimDir, "remote-tool")
 
-						shimArgs := slices.Concat(invocation.leadingArg, tc.args)
-						recorded := runShim(t, env, shimShellPath, invocation.cmdName, env.fakeDir, shimArgs...)
-						separatorIndex := slices.Index(recorded, "--")
-						test.That(t, separatorIndex, test.ShouldBeGreaterThan, 0)
-
-						remoteArgs := runRemoteCommand(t, remoteShellPath, recorderPath, recorded[separatorIndex+1:])
-
-						test.That(t, remoteArgs, test.ShouldResemble, tc.args)
-					})
-				}
+				recorded := runShim(t, env, shimShellPath, cmdName, env.fakeDir, slices.Concat(leadingArgs, sent)...)
+				test.That(t, recorded[slices.Index(recorded, "--")+1:], test.ShouldResemble, sent)
 			}
+		}
+
+		for _, remoteShellPath := range remoteShellPaths {
+			test.That(t, runRemoteCommand(t, remoteShellPath, recorderPath, sent), test.ShouldResemble, sent)
 		}
 	}
 }

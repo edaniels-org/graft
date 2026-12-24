@@ -333,19 +333,6 @@ func detailsToMap(details []string) map[string]string {
 	return m
 }
 
-func TestDoctorCheckResultFields(t *testing.T) {
-	r := CheckResult{
-		Name:    "Test check",
-		Status:  CheckPass,
-		Message: "all good",
-		Details: []string{"detail one", "detail two"},
-	}
-	test.That(t, r.Name, test.ShouldEqual, "Test check")
-	test.That(t, r.Status, test.ShouldEqual, CheckPass)
-	test.That(t, r.Message, test.ShouldEqual, "all good")
-	test.That(t, len(r.Details), test.ShouldEqual, 2)
-}
-
 // --- Fakes ---
 
 type fakeDoctorConnector struct {

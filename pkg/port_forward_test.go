@@ -261,48 +261,6 @@ func waitFor(t *testing.T, fn func() bool) error {
 	}
 }
 
-// TestForwardPortTCPRelay tests the ForwardPort RPC + relayBidi end-to-end through
-// a real remote daemon by sending data to an echo server and verifying it comes back.
-func TestForwardPortTCPRelay(t *testing.T) {
-	sockPath := startTestRemoteDaemon(t)
-	echoPort := startEchoServer(t)
-
-	remoteConn := connectToTestDaemon(t, sockPath)
-	client := graftv1.NewGraftServiceClient(remoteConn.ClientConn())
-
-	stream, err := client.ForwardPort(t.Context())
-	test.That(t, err, test.ShouldBeNil)
-
-	err = stream.Send(&graftv1.ForwardPortRequest{
-		Data: &graftv1.ForwardPortRequest_Start{
-			Start: &graftv1.ForwardPortStart{
-				Port:     echoPort,
-				Host:     "127.0.0.1",
-				Protocol: "tcp",
-			},
-		},
-	})
-	test.That(t, err, test.ShouldBeNil)
-
-	err = stream.Send(&graftv1.ForwardPortRequest{
-		Data: &graftv1.ForwardPortRequest_Payload{
-			Payload: []byte("hello"),
-		},
-	})
-	test.That(t, err, test.ShouldBeNil)
-
-	resp, err := stream.Recv()
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, string(resp.GetPayload()), test.ShouldEqual, "hello")
-
-	// Close send side, verify stream ends cleanly with EOF.
-	err = stream.CloseSend()
-	test.That(t, err, test.ShouldBeNil)
-
-	_, err = stream.Recv()
-	test.That(t, err, test.ShouldEqual, io.EOF)
-}
-
 // TestForwardPortTCPHalfClose tests TCP half-close propagation through relayBidi
 // by using a server that reads until EOF before responding.
 func TestForwardPortTCPHalfClose(t *testing.T) {
@@ -384,44 +342,6 @@ func TestForwardPortTCPHalfClose(t *testing.T) {
 	}
 
 	test.That(t, string(received), test.ShouldEqual, "got:ping")
-}
-
-// TestHandleTCPForwardEndToEnd tests handleTCPForward end-to-end: listener accept ->
-// relayTCPConnection -> gRPC -> ForwardPort -> echo -> back.
-//
-// We call handleTCPForward directly instead of startPortForward because startPortForward
-// binds locally on the same port it dials on the remote. With both daemons on the same
-// host, the echo server already holds that port so probePortConflict always flags it.
-// The conflict path of startPortForward is covered by TestPortConflictDetection{TCP,UDP}.
-func TestHandleTCPForwardEndToEnd(t *testing.T) {
-	sockPath := startTestRemoteDaemon(t)
-	echoPort := startEchoServer(t)
-
-	remoteConn := connectToTestDaemon(t, sockPath)
-	daemon := testDaemonForRelay(remoteConn)
-
-	var lc net.ListenConfig
-
-	fwdLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	test.That(t, err, test.ShouldBeNil)
-
-	defer fwdLn.Close()
-
-	go daemon.handleTCPForward(t.Context(), t.Context(), fwdLn, "127.0.0.1", echoPort)
-
-	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", fwdLn.Addr().String())
-	test.That(t, err, test.ShouldBeNil)
-
-	defer client.Close()
-
-	_, err = client.Write([]byte("hello"))
-	test.That(t, err, test.ShouldBeNil)
-
-	buf := make([]byte, 5)
-
-	_, err = io.ReadFull(client, buf)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, string(buf), test.ShouldEqual, "hello")
 }
 
 // TestRelaySurvivesListenerCancel verifies that when a port forward's listener

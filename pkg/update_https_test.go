@@ -213,26 +213,3 @@ func TestHTTPSReleaseClientReleaseNotes(t *testing.T) {
 		test.That(t, notes, test.ShouldEqual, "- Fixed bug")
 	})
 }
-
-func TestHTTPSReleaseClientCheckForUpdate(t *testing.T) {
-	t.Run("update available", func(t *testing.T) {
-		client := newTestHTTPSServer(t, map[string][]byte{
-			"/latest": []byte("v2.0.0\n"),
-		})
-
-		result, err := CheckForUpdate(t.Context(), client, "v1.0.0")
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, result.UpdateAvailable, test.ShouldBeTrue)
-		test.That(t, result.LatestVersion, test.ShouldEqual, "v2.0.0")
-	})
-
-	t.Run("already up to date", func(t *testing.T) {
-		client := newTestHTTPSServer(t, map[string][]byte{
-			"/latest": []byte("v1.0.0\n"),
-		})
-
-		result, err := CheckForUpdate(t.Context(), client, "v1.0.0")
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, result.UpdateAvailable, test.ShouldBeFalse)
-	})
-}

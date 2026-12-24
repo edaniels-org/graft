@@ -25,6 +25,9 @@ func TestGeneratePlist(t *testing.T) {
 	test.That(t, plist, test.ShouldNotBeEmpty)
 
 	plistStr := string(plist)
+	test.That(t, plistStr, test.ShouldStartWith, "<?xml version=")
+	test.That(t, plistStr, test.ShouldContainSubstring, "<plist version=\"1.0\">")
+	test.That(t, plistStr, test.ShouldContainSubstring, "</plist>")
 
 	// Check label
 	test.That(t, strings.Contains(plistStr, "<string>run.graft.daemon</string>"), test.ShouldBeTrue)
@@ -53,22 +56,6 @@ func TestGeneratePlist(t *testing.T) {
 
 	// All paths should be absolute (no ~)
 	test.That(t, strings.Contains(plistStr, "~"), test.ShouldBeFalse)
-}
-
-func TestGeneratePlistValidXML(t *testing.T) {
-	mgr := &LaunchdServiceManager{
-		homeDir: "/Users/testuser",
-	}
-
-	plist, err := mgr.generatePlist("/usr/local/bin/graft", "/Users/testuser/.local/state/graft/local/logs")
-	test.That(t, err, test.ShouldBeNil)
-
-	plistStr := string(plist)
-
-	// Basic XML structure checks
-	test.That(t, strings.HasPrefix(plistStr, "<?xml version="), test.ShouldBeTrue)
-	test.That(t, strings.Contains(plistStr, "<plist version=\"1.0\">"), test.ShouldBeTrue)
-	test.That(t, strings.Contains(plistStr, "</plist>"), test.ShouldBeTrue)
 }
 
 func TestParseLaunchctlListRunning(t *testing.T) {
