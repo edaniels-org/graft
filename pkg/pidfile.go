@@ -24,6 +24,14 @@ var replaceSIGTERMWait = defaultKillGrace + defaultDrainGrace + 5*time.Second
 // death racing signal delivery.
 var processSignal = syscall.Kill
 
+// isSecondaryThread returns whether pid is the ID of a Linux thread that is not the main thread of
+// its process. Signals to such an ID reach the process, but a PID file never has one.
+func isSecondaryThread(pid int) bool {
+	status, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+
+	return err == nil && !strings.Contains(string(status), "\nTgid:\t"+strconv.Itoa(pid)+"\n")
+}
+
 // killDaemonByPIDFile reads a PID file, kills the process identified by it,
 // and removes the PID file. It is used during --replace to terminate a
 // previous daemon before taking over. A nil error means no old daemon
@@ -51,9 +59,9 @@ func killDaemonByPIDFile(pidPath string) error {
 	}
 
 	// After a pid namespace starts over, as when a container restarts, the recorded pid can
-	// belong to this daemon or to the process starting it. Neither is a previous daemon, and
-	// signalling either would kill the start in progress.
-	if pid == os.Getpid() || pid == os.Getppid() {
+	// belong to this daemon, to the process starting it, or to a thread of either. None is a
+	// previous daemon, and signalling any of them would kill the start in progress.
+	if pid == os.Getpid() || pid == os.Getppid() || isSecondaryThread(pid) {
 		os.Remove(pidPath)
 
 		return nil

@@ -405,22 +405,35 @@ func (srv *Server) RemoveConnection(
 	ctx context.Context,
 	req *graftv1.RemoveConnectionRequest,
 ) (*graftv1.RemoveConnectionResponse, error) {
+	slog.InfoContext(ctx, "RemoveConnection", "request", req, "name", req.GetName())
+
+	remoteDone, err := srv.startRemovingConnection(ctx, req.GetName())
+	if err != nil {
+		return nil, err
+	}
+
+	// Other requests go on meanwhile.
+	waitForRemoteRemoval(ctx, remoteDone)
+
+	return &graftv1.RemoveConnectionResponse{}, nil
+}
+
+// startRemovingConnection is startRemoving of the connection manager, and also removes the connection from the config.
+func (srv *Server) startRemovingConnection(ctx context.Context, name string) (<-chan struct{}, error) {
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
-	slog.InfoContext(ctx, "RemoveConnection", "request", req, "name", req.GetName())
-
-	err := srv.connMgr.Remove(ctx, req.GetName())
+	remoteDone, err := srv.connMgr.startRemoving(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 
 	srv.rootConfig.Connections = slices.DeleteFunc(srv.rootConfig.Connections, func(cc ConnectionConfig) bool {
-		return cc.Name == req.GetName()
+		return cc.Name == name
 	})
 	srv.persistConfig()
 
-	return &graftv1.RemoveConnectionResponse{}, nil
+	return remoteDone, nil
 }
 
 // DiscoverCommands streams all commands a daemon thinks it can allow a client to forward.

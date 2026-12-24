@@ -89,6 +89,39 @@ func TestConnectorE2E(t *testing.T) {
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, alreadyInit, test.ShouldBeTrue)
 	})
+
+	t.Run("Docker/CommandOutput", func(t *testing.T) {
+		v := env.newDockerVariant(t)
+		t.Cleanup(v.cleanup)
+
+		_, err := v.connector.InitializeRemote(t.Context())
+		test.That(t, err, test.ShouldBeNil)
+
+		output, err := v.connector.RunOneShotCommand(t.Context(), "echo out; echo problem >&2")
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, output, test.ShouldEqual, "out\n")
+
+		_, err = v.connector.RunOneShotCommand(t.Context(), "echo out; echo problem >&2; exit 42")
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "exit-status 42: out\nproblem\n")
+
+		// A command that is still running ends with its context.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		_, err = v.connector.RunOneShotCommand(ctx, "sleep 60")
+		test.That(t, errors.Is(err, context.DeadlineExceeded), test.ShouldBeTrue)
+
+		// The error for a daemon that is not running has the reason the forwarder gave.
+		const binPath = "/tmp/graft-test-raw"
+
+		test.That(t, v.connector.CopyFile(t.Context(), env.graftBinPath, binPath, "755"), test.ShouldBeNil)
+
+		_, ok, err := v.connector.ConnectToRemoteDaemon(t.Context(), binPath, "")
+		test.That(t, ok, test.ShouldBeFalse)
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "dial unix")
+	})
 }
 
 // TestConnectionManagerE2E exercises the full ConnectionManager path including
@@ -101,6 +134,7 @@ func TestConnectionManagerE2E(t *testing.T) {
 		schemeName string
 		factory    ConnectorFactory
 		destURL    *url.URL
+		osName     string
 	}
 
 	newDockerVariant := func(t *testing.T, containerName string) variant {
@@ -110,7 +144,20 @@ func TestConnectionManagerE2E(t *testing.T) {
 			schemeName: dockerSchemeName,
 			factory:    env.dockerConnectorFactory(t),
 			destURL:    env.dockerDestURL(t, containerName),
+			osName:     "Ubuntu",
 		}
+	}
+
+	newDockerWithoutBashVariant := func(t *testing.T, containerName string) variant {
+		t.Helper()
+
+		v := newDockerVariant(t, containerName)
+		query := v.destURL.Query()
+		query.Set("imageTag", "alpine:3.22")
+		v.destURL.RawQuery = query.Encode()
+		v.osName = "Alpine"
+
+		return v
 	}
 
 	newSSHVariant := func(t *testing.T, _ string) variant {
@@ -122,12 +169,14 @@ func TestConnectionManagerE2E(t *testing.T) {
 			schemeName: sshSchemeName,
 			factory:    env.sshConnectorFactory(t),
 			destURL:    env.sshDestURL(t, sshPort),
+			osName:     "Ubuntu",
 		}
 	}
 
 	variants := map[string]func(t *testing.T, containerName string) variant{
-		"Docker": newDockerVariant,
-		"SSH":    newSSHVariant,
+		"Docker":            newDockerVariant,
+		"DockerWithoutBash": newDockerWithoutBashVariant,
+		"SSH":               newSSHVariant,
 	}
 
 	for name, newVariant := range variants {
@@ -158,7 +207,31 @@ func TestConnectionManagerE2E(t *testing.T) {
 			test.That(t, output, test.ShouldEqual, "hello")
 
 			output = runCommandViaConnection(t, conn, "cat", "/etc/os-release")
-			test.That(t, output, test.ShouldContainSubstring, "Ubuntu")
+			test.That(t, output, test.ShouldContainSubstring, v.osName)
+
+			// Closing a connection to the daemon ends the forwarder it ran in the container.
+			if v.schemeName == dockerSchemeName {
+				daemon := conn.lockedDaemon()
+				waitForForwarders := func(want int) {
+					waitCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+
+					_, waitErr := daemon.Connector().RunOneShotCommand(waitCtx,
+						fmt.Sprintf(`until [ "$(ps -ef | grep -c 'graf[t]-linux.* raw$')" = %d ]; do sleep 0.1; done`, want))
+					test.That(t, waitErr, test.ShouldBeNil)
+				}
+
+				waitForForwarders(1)
+
+				binPath := filepath.Join(daemon.HomeDir(), daemonBinName("linux", runtime.GOARCH))
+				extraConn, ok, connErr := daemon.Connector().ConnectToRemoteDaemon(t.Context(), binPath, "")
+				test.That(t, connErr, test.ShouldBeNil)
+				test.That(t, ok, test.ShouldBeTrue)
+				waitForForwarders(2)
+
+				test.That(t, extraConn.Close(), test.ShouldBeNil)
+				waitForForwarders(1)
+			}
 		})
 	}
 }
@@ -907,10 +980,35 @@ func dockerExec(t *testing.T, containerID string, cmd string) {
 	test.That(t, err, test.ShouldBeNil)
 }
 
+// waitForDiscoveredCommand waits for the connection to list a command for a remote directory. The remote
+// looks for commands every second.
+func waitForDiscoveredCommand(t *testing.T, conn *Connection, dir, name string) {
+	t.Helper()
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		_, byDir := conn.lockedDaemon().AvailableCommands()
+		if slices.ContainsFunc(byDir[dir], func(cmd string) bool { return filepath.Base(cmd) == name }) {
+			return
+		}
+
+		select {
+		case <-waitCtx.Done():
+			test.That(t, byDir[dir], test.ShouldContain, name)
+		case <-ticker.C:
+		}
+	}
+}
+
 // TestEnvProviderDiscoveryE2E verifies that the env provider system discovers
 // binaries from mise-managed PATH entries on a real remote via SSH, and that
 // newly added directories are picked up over time.
-func TestEnvProviderDiscoveryE2E(t *testing.T) { //nolint:gocognit
+func TestEnvProviderDiscoveryE2E(t *testing.T) {
 	requireDocker(t)
 	env := getOrSetupE2EEnv(t)
 
@@ -968,39 +1066,7 @@ chown -R testuser:testuser /home/testuser/project`)
 	state, _ := conn.State()
 	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
 
-	// Wait for graft-test-tool to appear in discovered commands.
-	// The DiscoverCommands loop runs every 1s and includes ExtraPATHDirs.
-	waitCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-
-	found := make(chan struct{})
-
-	go func() {
-		for {
-			_, byDir := conn.lockedDaemon().AvailableCommands()
-			for dir, cmds := range byDir {
-				for _, cmd := range cmds {
-					if dir == "/home/testuser/project" && filepath.Base(cmd) == "graft-test-tool" {
-						close(found)
-
-						return
-					}
-				}
-			}
-
-			select {
-			case <-waitCtx.Done():
-				return
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
-	}()
-
-	select {
-	case <-found:
-	case <-waitCtx.Done():
-		test.That(t, "graft-test-tool was not discovered via env provider within timeout", test.ShouldBeEmpty)
-	}
+	waitForDiscoveredCommand(t, conn, "/home/testuser/project", "graft-test-tool")
 
 	// Run the tool via the connection - it should be found and execute.
 	output := runCommandViaConnectionInDir(t, conn, "/home/testuser/project", "graft-test-tool")
@@ -1033,39 +1099,7 @@ chmod +x /usr/local/bin/mise`)
 	// Touch the .mise.toml to trigger mtime-based cache invalidation.
 	dockerExec(t, sc.containerID, `touch /home/testuser/project/.mise.toml`)
 
-	// Wait for the extra tool to be discovered.
-	waitCtx2, cancel2 := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel2()
-
-	found2 := make(chan struct{})
-
-	go func() {
-		for {
-			// TODO(erd): test me
-			_, byDir := conn.lockedDaemon().AvailableCommands()
-			for dir, cmds := range byDir {
-				for _, cmd := range cmds {
-					if dir == "/home/testuser/project" && filepath.Base(cmd) == "graft-extra-tool" {
-						close(found2)
-
-						return
-					}
-				}
-			}
-
-			select {
-			case <-waitCtx2.Done():
-				return
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
-	}()
-
-	select {
-	case <-found2:
-	case <-waitCtx2.Done():
-		test.That(t, "graft-extra-tool was not discovered after mise update within timeout", test.ShouldBeEmpty)
-	}
+	waitForDiscoveredCommand(t, conn, "/home/testuser/project", "graft-extra-tool")
 
 	output = runCommandViaConnectionInDir(t, conn, "/home/testuser/project", "graft-extra-tool")
 	test.That(t, output, test.ShouldEqual, "hello-from-extra")

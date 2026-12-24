@@ -73,7 +73,7 @@ The local daemon automatically installs and manages the remote daemon. On first 
 
 1. Discovers the remote OS, architecture, and home directory
 2. Copies the appropriate `graft` binary via SCP (SSH) or `docker cp` (Docker)
-3. Starts it with `bash -ic 'graft daemon --as-remote'`
+3. Starts it with `bash -ic 'graft daemon --as-remote'`, or with `sh` if the remote has no bash
 
 The remote daemon listens on `~/.local/state/graft/remote/graftd.sock` on the remote machine. It handles command execution, command discovery, file sync endpoints, and port scanning.
 

@@ -764,13 +764,36 @@ func (mgr *ConnectionManager) EstablishSynchronization(
 
 // Remove removes the named connection. Depending on the scheme, the daemon may be destroyed as well.
 func (mgr *ConnectionManager) Remove(ctx context.Context, name string) error {
-	return mgr.remove(ctx, name, false)
-}
-
-func (mgr *ConnectionManager) remove(ctx context.Context, name string, safely bool) error {
-	conn, err := mgr.connection(name, safely)
+	remoteDone, err := mgr.startRemoving(ctx, name)
 	if err != nil {
 		return err
+	}
+
+	waitForRemoteRemoval(ctx, remoteDone)
+
+	return nil
+}
+
+// remoteRemovalWait is how long removing a connection waits for the remote, such as for a container to be removed.
+const remoteRemovalWait = 10 * time.Second
+
+// waitForRemoteRemoval waits for the channel that startRemoving returned, but not forever, since Docker may not
+// answer. The removal then goes on in the background.
+func waitForRemoteRemoval(ctx context.Context, remoteDone <-chan struct{}) {
+	select {
+	case <-remoteDone:
+	case <-ctx.Done():
+	case <-time.After(remoteRemovalWait):
+		slog.WarnContext(ctx, "remote is still being removed", "waited", remoteRemovalWait.String())
+	}
+}
+
+// startRemoving removes the named connection and returns a channel that is closed once the remote is done with it. Until
+// then, the name of its container is taken.
+func (mgr *ConnectionManager) startRemoving(ctx context.Context, name string) (<-chan struct{}, error) {
+	conn, err := mgr.LookupConnection(name)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := conn.Close(); err != nil {
@@ -778,6 +801,7 @@ func (mgr *ConnectionManager) remove(ctx context.Context, name string, safely bo
 	}
 
 	mgr.connMgrMu.Lock()
+	defer mgr.connMgrMu.Unlock()
 
 	delete(mgr.connections, name)
 	mgr.publishConnectionsLocked()
@@ -785,20 +809,19 @@ func (mgr *ConnectionManager) remove(ctx context.Context, name string, safely bo
 	mgr.writeConnectionRootsFile()
 
 	// Decrement daemon ref count and destroy if last connection.
-	mgr.releaseDaemon(conn.lockedDaemon())
-
-	mgr.connMgrMu.Unlock()
-
-	return nil
+	return mgr.releaseDaemon(conn.lockedDaemon()), nil
 }
 
-// releaseDaemon decrements a daemon's refCount and destroys it when it reaches zero.
-// Must be called under connMgrMu.
-func (mgr *ConnectionManager) releaseDaemon(d *remoteDaemon) {
+// releaseDaemon decrements a daemon's refCount and destroys it when it reaches zero. The returned channel is closed
+// once that is done, or if there is nothing to do. Must be called under connMgrMu.
+func (mgr *ConnectionManager) releaseDaemon(d *remoteDaemon) <-chan struct{} {
+	done := make(chan struct{})
 	d.refCount--
 
 	if d.refCount > 0 {
-		return
+		close(done)
+
+		return done
 	}
 
 	delete(mgr.daemons, d.mapKey)
@@ -807,10 +830,14 @@ func (mgr *ConnectionManager) releaseDaemon(d *remoteDaemon) {
 	// Use the manager's runCtx rather than the request context so the
 	// teardown isn't cancelled when the RPC returns.
 	go func() {
+		defer close(done)
+
 		if err := d.Destroy(mgr.runCtx); err != nil {
 			slog.ErrorContext(mgr.runCtx, "error destroying daemon", "error", err)
 		}
 	}()
+
+	return done
 }
 
 // writeConnectionRootsFile writes a global file mapping local roots to connection names.

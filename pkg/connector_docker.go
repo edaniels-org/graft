@@ -1,7 +1,9 @@
 package graft
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,14 +15,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/distribution/reference"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/go-archive"
 	"github.com/moby/go-archive/compression"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"github.com/moby/moby/client/pkg/jsonmessage"
@@ -32,27 +35,76 @@ import (
 const dockerSchemeName = "docker"
 
 type dockerConnectorFactory struct {
-	initOnce     sync.Once
-	dockerClient *client.Client
-	initErr      error
+	engine *dockerEngine
 }
 
 var errUnsupportedDockerPlatform = errors.NewBare("do not know how to start docker on platform")
 
-// newDockerConnectorFactory returns a ConnectorFactory for docker connections. The factory is lazy -
-// it does not attempt to connect to or start Docker until the first CreateConnector call.
+// newDockerConnectorFactory returns a ConnectorFactory for docker connections. Nothing connects to or starts
+// Docker until a connector's first InitializeRemote call.
 func newDockerConnectorFactory() ConnectorFactory {
-	return &dockerConnectorFactory{}
+	return &dockerConnectorFactory{newDockerEngine(startDockerEngine)}
 }
 
-// ensureDockerRunning initializes the docker client and ensures the docker engine is running,
-// starting it if necessary. It is called lazily on the first CreateConnector call.
-func (s *dockerConnectorFactory) ensureDockerRunning(ctx context.Context) error {
-	s.initOnce.Do(func() {
-		s.dockerClient, s.initErr = initDockerClient(ctx)
-	})
+// dockerEngine is the docker engine that all docker connectors share.
+type dockerEngine struct {
+	// start starts the engine and waits until it answers the client.
+	start func(ctx context.Context, dockerClient *client.Client) error
 
-	return s.initErr
+	// starting holds an element while a call to ensureRunning reaches or starts the engine.
+	starting chan struct{}
+
+	// running is the client of the engine once the engine has answered it.
+	running atomic.Pointer[client.Client]
+}
+
+func newDockerEngine(start func(ctx context.Context, dockerClient *client.Client) error) *dockerEngine {
+	return &dockerEngine{start: start, starting: make(chan struct{}, 1)}
+}
+
+// client returns the client of the running engine, or a new one if the engine has not answered yet. It does
+// not connect to the engine.
+func (e *dockerEngine) client() (*client.Client, error) {
+	if dockerClient := e.running.Load(); dockerClient != nil {
+		return dockerClient, nil
+	}
+
+	return newDockerClient()
+}
+
+// ensureRunning returns the client of the engine after checking that the engine answers, and starts the
+// engine if it can not be reached. Once the engine has answered, later calls do not check again. After a
+// failure they do.
+func (e *dockerEngine) ensureRunning(ctx context.Context) (*client.Client, error) {
+	select {
+	case e.starting <- struct{}{}:
+		defer func() { <-e.starting }()
+	case <-ctx.Done():
+		return nil, errors.Wrap(context.Cause(ctx))
+	}
+
+	dockerClient, err := e.client()
+	if err != nil || e.running.Load() != nil {
+		return dockerClient, err
+	}
+
+	if _, infoErr := dockerClient.Info(ctx, client.InfoOptions{}); infoErr != nil {
+		if ctx.Err() != nil {
+			return nil, errors.Wrap(context.Cause(ctx))
+		}
+
+		if !client.IsErrConnectionFailed(infoErr) {
+			return nil, errors.Wrap(infoErr)
+		}
+
+		if err := e.start(ctx, dockerClient); err != nil {
+			return nil, err
+		}
+	}
+
+	e.running.Store(dockerClient)
+
+	return dockerClient, nil
 }
 
 // newDockerClient returns a client for the engine DOCKER_HOST names, or else for the unix socket of the
@@ -139,32 +191,6 @@ func readJSONFile(path string, value any) error {
 	return errors.Wrap(json.Unmarshal(data, value))
 }
 
-// initDockerClient creates a docker client and ensures the engine is reachable,
-// starting it if necessary on supported platforms.
-func initDockerClient(ctx context.Context) (*client.Client, error) {
-	dockerClient, err := newDockerClient()
-	if err != nil {
-		slog.ErrorContext(ctx, "error creating new client", "error", err)
-
-		return nil, err
-	}
-
-	_, infoErr := dockerClient.Info(ctx, client.InfoOptions{})
-	if infoErr == nil {
-		return dockerClient, nil
-	}
-
-	if !client.IsErrConnectionFailed(infoErr) {
-		return nil, errors.Wrap(infoErr)
-	}
-
-	if err := startDockerEngine(ctx, dockerClient); err != nil {
-		return nil, err
-	}
-
-	return dockerClient, nil
-}
-
 // startDockerEngine attempts to start the docker engine and waits for it to become reachable.
 func startDockerEngine(ctx context.Context, dockerClient *client.Client) error {
 	slog.InfoContext(ctx, "trying to start docker")
@@ -209,28 +235,31 @@ func startDockerDarwin(ctx context.Context, dockerClient *client.Client) error {
 	}
 }
 
-// CreateConnector sets up an uninitialized connector for docker. The intended image is not validated
-// for existence at this stage. The container name is extracted from the destURL "containerName"
-// query parameter. On the first call, this ensures the docker engine is running.
+// CreateConnector sets up an uninitialized connector for docker without connecting to the engine. The
+// intended image is not validated for existence at this stage. The container name is extracted from the
+// destURL "containerName" query parameter.
 func (s *dockerConnectorFactory) CreateConnector(
-	ctx context.Context, destURL *url.URL, identity string,
+	_ context.Context, destURL *url.URL, identity string,
 ) (RemoteConnector, error) {
-	if err := s.ensureDockerRunning(ctx); err != nil {
-		return nil, err
-	}
-
-	return newDockerConnector(destURL, identity, s.dockerClient)
+	return newDockerConnector(destURL, identity, s.engine)
 }
+
+// dockerCreationLabel is the label that tells a connector which container it created.
+const dockerCreationLabel = "graft.creation"
 
 type dockerConnector struct {
 	identity      string
-	dockerClient  *client.Client
+	engine        *dockerEngine
 	containerName string
 	imageTag      string
 
+	// mu guards the fields below. InitializeRemote sets the host of destURL to the ID of the container it creates.
 	mu          sync.Mutex
 	containerID string
 	destURL     *url.URL
+
+	// creationID is the value of dockerCreationLabel on the container that InitializeRemote last asked for.
+	creationID string
 }
 
 // newDockerConnector returns an uninitialized docker based [Connection]. The destURL must have
@@ -238,7 +267,7 @@ type dockerConnector struct {
 func newDockerConnector(
 	destURL *url.URL,
 	identity string,
-	dockerClient *client.Client,
+	engine *dockerEngine,
 ) (RemoteConnector, error) {
 	imageTag := destURL.Query().Get("imageTag")
 	if imageTag == "" {
@@ -252,7 +281,7 @@ func newDockerConnector(
 
 	return &dockerConnector{
 		identity:      identity,
-		dockerClient:  dockerClient,
+		engine:        engine,
 		containerName: containerName,
 		imageTag:      imageTag,
 		containerID:   destURL.Host,
@@ -261,6 +290,9 @@ func newDockerConnector(
 }
 
 func (conn *dockerConnector) Destination() string {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
 	return conn.destURL.String()
 }
 
@@ -272,85 +304,84 @@ func (conn *dockerConnector) Identity() string {
 	return conn.identity
 }
 
-// InitializeRemote pulls the image identified in the destination URL and creates the container,
-// If any error happens along the way, the container is deleted.
-func (conn *dockerConnector) InitializeRemote(initCtx context.Context) (bool, error) {
+// currentContainerID returns the ID of the container, or an empty string if there is none.
+func (conn *dockerConnector) currentContainerID() string {
 	conn.mu.Lock()
-	containerID := conn.containerID
-	conn.mu.Unlock()
+	defer conn.mu.Unlock()
+
+	return conn.containerID
+}
+
+// InitializeRemote starts the docker engine if it is not running, and then starts the container. If there is
+// no container yet, it pulls the image identified in the destination URL and creates one. True is returned if
+// the container existed before the call, even along with an error.
+func (conn *dockerConnector) InitializeRemote(initCtx context.Context) (bool, error) {
+	containerID := conn.currentContainerID()
+
+	dockerClient, err := conn.engine.ensureRunning(initCtx)
+	if err != nil {
+		return containerID != "", err
+	}
 
 	if containerID != "" {
-		// check container exists
-		inspectResp, err := conn.dockerClient.ContainerInspect(initCtx, containerID, client.ContainerInspectOptions{})
-		if err != nil {
-			slog.ErrorContext(initCtx, "error inspecting container", "error", err)
+		inspectResp, inspectErr := dockerClient.ContainerInspect(initCtx, containerID, client.ContainerInspectOptions{})
+		if inspectErr != nil {
+			slog.ErrorContext(initCtx, "error inspecting container", "error", inspectErr)
 
-			return false, errors.Wrap(err)
+			return !cerrdefs.IsNotFound(inspectErr), errors.Wrap(inspectErr)
 		}
 
 		if !inspectResp.Container.State.Running {
-			if _, err := conn.dockerClient.ContainerStart(initCtx, containerID, client.ContainerStartOptions{}); err != nil {
-				return false, errors.Wrap(err)
+			if _, startErr := dockerClient.ContainerStart(initCtx, containerID, client.ContainerStartOptions{}); startErr != nil {
+				return true, errors.Wrap(startErr)
 			}
 		}
-
-		conn.mu.Lock()
-		// TODO(erd): Verify that mutating destURL.Host under lock is safe w.r.t. concurrent existence checks.
-		conn.destURL.Host = containerID
-		conn.mu.Unlock()
 
 		return true, nil
 	}
 
-	ref, err := reference.ParseNormalizedNamed(conn.imageTag)
-	if err != nil {
-		return false, errors.Wrap(err)
-	}
-
-	fullName := reference.FamiliarString(reference.TagNameOnly(ref))
-
-	summaries, err := conn.dockerClient.ImageList(initCtx, client.ImageListOptions{
-		All: true,
-	})
-	if err != nil {
-		slog.ErrorContext(initCtx, "error listing images", "error", err)
+	_, err = dockerClient.ImageInspect(initCtx, conn.imageTag)
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		slog.ErrorContext(initCtx, "error inspecting image", "error", err)
 
 		return false, errors.Wrap(err)
 	}
 
-	var foundImage bool
-
-	for _, sum := range summaries.Items {
-		if slices.Contains(sum.RepoTags, fullName) {
-			foundImage = true
-
-			break
-		}
-	}
-
-	if !foundImage {
+	if err != nil {
 		slog.DebugContext(initCtx, "need to pull image", "image", conn.imageTag)
 
-		out, pullErr := conn.dockerClient.ImagePull(initCtx, conn.imageTag, client.ImagePullOptions{})
+		out, pullErr := dockerClient.ImagePull(initCtx, conn.imageTag, client.ImagePullOptions{})
 		if pullErr != nil {
 			slog.ErrorContext(initCtx, "error pulling image", "image", conn.imageTag, "error", pullErr)
 
 			return false, errors.Wrap(pullErr)
 		}
 
-		//nolint:errcheck
-		jsonmessage.DisplayJSONMessagesStream(out, OOBWriterFromContext(initCtx), 0, true, nil)
+		defer out.Close()
+
+		// The pull reports most of its failures in the stream.
+		if pullErr := jsonmessage.DisplayJSONMessagesStream(out, OOBWriterFromContext(initCtx), 0, true, nil); pullErr != nil {
+			return false, errors.WrapPrefix(pullErr, "error pulling image "+conn.imageTag)
+		}
 	} else {
 		slog.DebugContext(initCtx, "already have image", "image", conn.imageTag)
 	}
 
-	createResp, err := conn.dockerClient.ContainerCreate(initCtx, client.ContainerCreateOptions{
+	creationID := rand.Text()
+
+	conn.mu.Lock()
+	conn.creationID = creationID
+	conn.mu.Unlock()
+
+	createResp, err := dockerClient.ContainerCreate(initCtx, client.ContainerCreateOptions{
 		Name: conn.containerName,
 		Config: &container.Config{
 			Image: conn.imageTag,
 			Tty:   true,
-			// TODO(erd): Make default shell command configurable.
-			Cmd: []string{"bash"},
+			// DeinitializeRemote finds the container by this label if the answer to this request is lost.
+			Labels: map[string]string{dockerCreationLabel: creationID},
+			// The shell keeps the container running. Commands do not run in it.
+			Cmd: []string{defaultShellPath, "-c", "command -v bash > /dev/null && exec bash; exec " + defaultShellPath},
 		},
 	})
 	if err != nil {
@@ -369,7 +400,7 @@ func (conn *dockerConnector) InitializeRemote(initCtx context.Context) (bool, er
 	conn.destURL.Host = containerID
 	conn.mu.Unlock()
 
-	if _, err := conn.dockerClient.ContainerStart(initCtx, containerID, client.ContainerStartOptions{}); err != nil {
+	if _, err := dockerClient.ContainerStart(initCtx, containerID, client.ContainerStartOptions{}); err != nil {
 		return false, errors.Wrap(err)
 	}
 
@@ -381,115 +412,95 @@ func (conn *dockerConnector) Close() error {
 }
 
 // ConnectToRemoteDaemon attempts to establish a unix domain socket based gRPC connection to the daemon in the container.
-// The way we do this is kind of odd: the daemon itself has a `raw` mode where it itself is dialing the UDS and forwarding
-// the data for us. We could use something like socat for this (or something better?) but it's kind of convenient that it's
-// all encapsulated within graft.
-//
-
+// It runs the daemon binary in its `raw` mode, which dials the daemon's socket and forwards stdin and stdout to it.
 func (conn *dockerConnector) ConnectToRemoteDaemon(
 	ctx context.Context,
 	remoteBinPath string,
 	_ string,
 ) (RemoteDaemonConnection, bool, error) {
-	// raw gives us a UDS connection to the daemon
-	cmd := []string{QuotePathForShell(remoteBinPath), "raw"}
+	cmd := []string{remoteBinPath, "raw"}
 	if conn.identity != "" {
 		cmd = append(cmd, conn.identity)
 	}
 
 	slog.DebugContext(ctx, "running docker command", "command", cmd)
 
-	runningCmd, err := conn.runContainerExec(ctx, cmd, false)
+	_, attached, err := conn.startExec(ctx, cmd, true)
 	if err != nil {
 		return nil, false, err
 	}
 
-	var success bool
+	tunnel := newDockerTunnelConn(attached)
+	stopCloseOnDone := context.AfterFunc(ctx, func() { tunnel.Close() })
 
-	defer func() {
-		if !success {
-			if _, stopErr := StopCommand(runningCmd); stopErr != nil {
-				slog.DebugContext(ctx, "connectToRemoteDaemon: error stopping command", "error", stopErr)
-			}
+	ackErr := readRawForwarderACK(tunnel)
+	if !stopCloseOnDone() {
+		ackErr = errors.Wrap(context.Cause(ctx))
+	}
 
-			return
+	if ackErr != nil {
+		tunnel.Close()
+
+		if stderr := strings.TrimSpace(tunnel.stderr.String()); stderr != "" {
+			return nil, false, errors.WrapSuffix(ackErr, stderr)
 		}
-	}()
-
-	// racy when current value being read but probably okay
-	var (
-		stderrMu  sync.Mutex
-		stderr    []byte
-		stderrErr error
-	)
-
-	go func() {
-		var buf [256]byte
-		for {
-			n, stderrReadErr := runningCmd.Stderr().Read(buf[:])
-			if n != 0 {
-				stderrMu.Lock()
-
-				stderr = append(stderr, buf[:n]...)
-
-				stderrMu.Unlock()
-			}
-
-			if stderrReadErr != nil {
-				stderrMu.Lock()
-
-				stderrErr = stderrReadErr
-
-				stderrMu.Unlock()
-
-				return
-			}
-		}
-	}()
-
-	if ackErr := readRawForwarderACK(runningCmd.Stdout()); ackErr != nil {
-		stderrMu.Lock()
-
-		currStderr := stderr
-		currStderrErr := stderrErr
-
-		stderrMu.Unlock()
-
-		if currStderrErr != nil {
-			slog.ErrorContext(ctx, "connectToRemoteDaemon: failed to read ACK and stderr", "error", ackErr)
-
-			return nil, false, errors.New("failed to connect to remote daemon")
-		}
-
-		if len(currStderr) > 0 {
-			// TODO(erd): validate the error here to determine if it's really okay to continue
-			currStderrErr = errors.New(string(currStderr))
-			slog.ErrorContext(ctx, "connectToRemoteDaemon: error connecting", "error", currStderrErr)
-
-			return nil, true, currStderrErr
-		}
-
-		slog.ErrorContext(ctx, "connectToRemoteDaemon: error reading ACK", "error", ackErr)
 
 		return nil, false, ackErr
 	}
 
-	clientConn, grpcErr := remoteConnToGRPCClientConn(&connIOPipe{
-		reader: runningCmd.Stdout(),
-		writer: runningCmd.Stdin(),
-	})
+	clientConn, grpcErr := remoteConnToGRPCClientConn(tunnel)
 	if grpcErr != nil {
+		tunnel.Close()
+
 		return nil, false, errors.WrapPrefix(grpcErr, "unlikely: error turning UDS pipe into gRPC Client Connection")
 	}
 
-	success = true
+	return dockerRemoteDaemonConnection{clientConn, tunnel}, true, nil
+}
 
-	return dockerRemoteDaemonConnection{clientConn, runningCmd}, true, nil
+// dockerTunnelConn is a net.Conn over the stdin and stdout of a process in the container.
+type dockerTunnelConn struct {
+	connIOPipe
+
+	attached client.HijackedResponse
+	stdout   *io.PipeReader
+
+	// demuxDone is closed once the output of the process has ended. stderr may be read after that.
+	demuxDone chan struct{}
+	stderr    bytes.Buffer
+}
+
+func newDockerTunnelConn(attached client.HijackedResponse) *dockerTunnelConn {
+	stdoutR, stdoutW := io.Pipe()
+	tunnel := &dockerTunnelConn{
+		connIOPipe: connIOPipe{reader: stdoutR, writer: attached.Conn},
+		attached:   attached,
+		stdout:     stdoutR,
+		demuxDone:  make(chan struct{}),
+	}
+
+	go func() {
+		defer close(tunnel.demuxDone)
+
+		_, err := stdcopy.StdCopy(stdoutW, &tunnel.stderr, attached.Reader)
+		stdoutW.CloseWithError(err)
+	}()
+
+	return tunnel
+}
+
+// Close detaches from the process, which docker turns into the end of its stdin.
+func (tunnel *dockerTunnelConn) Close() error {
+	tunnel.attached.Close()
+	tunnel.stdout.Close()
+	<-tunnel.demuxDone
+
+	return nil
 }
 
 type dockerRemoteDaemonConnection struct {
 	clientConn *grpc.ClientConn
-	udsCmd     RunningCommand
+	tunnel     *dockerTunnelConn
 }
 
 func (conn dockerRemoteDaemonConnection) ClientConn() *grpc.ClientConn {
@@ -497,9 +508,7 @@ func (conn dockerRemoteDaemonConnection) ClientConn() *grpc.ClientConn {
 }
 
 func (conn dockerRemoteDaemonConnection) Close() error {
-	_, err := StopCommand(conn.udsCmd)
-
-	return err
+	return errors.Join(errors.Wrap(conn.clientConn.Close()), conn.tunnel.Close())
 }
 
 // CopyFile copies the contents of local file to the docker container at the remote path.
@@ -509,10 +518,6 @@ func (conn *dockerConnector) CopyFile(
 	remotePath string,
 	permissions string,
 ) error {
-	conn.mu.Lock()
-	containerID := conn.containerID
-	conn.mu.Unlock()
-
 	tarredContents, err := archive.TarWithOptions(filepath.Dir(localPath), &archive.TarOptions{
 		IncludeFiles:     []string{filepath.Base(localPath)},
 		Compression:      compression.Gzip,
@@ -527,9 +532,16 @@ func (conn *dockerConnector) CopyFile(
 
 	slog.DebugContext(ctx, "copying file in tar to container", "remote_path", remotePath)
 
-	if _, copyErr := conn.dockerClient.CopyToContainer(
+	defer tarredContents.Close()
+
+	dockerClient, err := conn.engine.client()
+	if err != nil {
+		return err
+	}
+
+	if _, copyErr := dockerClient.CopyToContainer(
 		ctx,
-		containerID,
+		conn.currentContainerID(),
 		client.CopyToContainerOptions{
 			DestinationPath: filepath.Dir(remotePath),
 			Content:         tarredContents,
@@ -553,218 +565,154 @@ func (conn *dockerConnector) CopyFile(
 	return nil
 }
 
-// RunOneShotCommand runs a command via the docker client.
+// RunOneShotCommand runs a command in a shell in the container and returns its stdout. The error for a
+// command that fails has its stdout and stderr.
 func (conn *dockerConnector) RunOneShotCommand(
 	ctx context.Context,
 	command string,
 ) (string, error) {
-	return conn.runOneShotCommand(ctx, command, true)
-}
+	slog.DebugContext(ctx, "running docker command", "command", command)
 
-// runOneShotCommand starts a [RunningCommand] for docker, waits for it to stop, and returns its output.
-//
-// TODO(erd): Redesign to avoid RunningCommand interface; current approach creates unnecessary complexity
-// in signal handling and output extraction.
-func (conn *dockerConnector) runOneShotCommand(
-	ctx context.Context,
-	command string,
-	// TODO(erd): The shouldStop parameter is confusing; if we only ever set it to false for a kill itself,
-	// this should be a separate command.
-	shouldStop bool,
-) (string, error) {
-	runningCmd, err := conn.runContainerExec(
-		ctx,
-		dockerOneShotArgv(command),
-		true,
-	)
+	execID, attached, err := conn.startExec(ctx, []string{defaultShellPath, "-c", command}, false)
+	if err != nil {
+		return "", err
+	}
+	defer attached.Close()
+
+	// Reading the output takes no context. Closing the connection ends it.
+	stopCloseOnDone := context.AfterFunc(ctx, attached.Close)
+	defer stopCloseOnDone()
+
+	var stdout, stderr bytes.Buffer
+
+	if _, copyErr := stdcopy.StdCopy(&stdout, &stderr, attached.Reader); copyErr != nil {
+		if ctx.Err() != nil {
+			return "", errors.Wrap(context.Cause(ctx))
+		}
+
+		return "", errors.Wrap(copyErr)
+	}
+
+	exitStatus, err := conn.waitExec(ctx, execID)
 	if err != nil {
 		return "", err
 	}
 
-	// Note(erd): this pid is the wrapped command pid, not the command itself
-	slog.DebugContext(ctx, "command running", "command", command)
-
-	if shouldStop {
-		defer func() {
-			if _, stopErr := StopCommand(runningCmd); stopErr != nil {
-				slog.DebugContext(ctx, "error stopping command", "error", stopErr)
-			}
-		}()
-	}
-
-	if closeErr := runningCmd.Stdin().Close(); closeErr != nil {
-		return "", errors.Wrap(closeErr)
-	}
-
-	var (
-		stderr    []byte
-		stderrErr error
-	)
-
-	stderrReadDone := make(chan struct{})
-
-	go func() {
-		stderr, stderrErr = io.ReadAll(runningCmd.Stderr())
-
-		close(stderrReadDone)
-	}()
-
-	var (
-		stdout    []byte
-		stdoutErr error
-	)
-
-	stdoutReadDone := make(chan struct{})
-
-	go func() {
-		stdout, stdoutErr = io.ReadAll(runningCmd.Stdout())
-
-		close(stdoutReadDone)
-	}()
-
-	<-stdoutReadDone
-	<-stderrReadDone
-
-	exitStatus, err := runningCmd.Wait()
-	if err != nil {
-		return "", err
-	}
-
-	// TODO(erd): Consider separating stdout and stderr instead of concatenating.
-	finalOutput := string(stdout) + string(stderr)
-
-	finalErr := errors.Join(stdoutErr, stderrErr)
 	if exitStatus != 0 {
-		return "", errors.Join(errors.Errorf("exit-status %d: %s", exitStatus, finalOutput), finalErr)
+		return "", errors.Errorf("exit-status %d: %s%s", exitStatus, stdout.String(), stderr.String())
 	}
 
-	return finalOutput, finalErr
+	if stderr.Len() != 0 {
+		slog.DebugContext(ctx, "docker command wrote to stderr", "command", command, "stderr", stderr.String())
+	}
+
+	return stdout.String(), nil
 }
 
-// dockerOneShotArgv returns the words that run command in a shell once dockerWrapper joins them.
-func dockerOneShotArgv(command string) []string {
-	return []string{defaultShellPath, "-c", quoteForShell(command)}
-}
-
-// dockerWrapper is used to run a command while grabing the docker native PID (so it can be later killed).
-//
-// Note(erd): I wrote this and barely understand the redirection. It may be better done through a small C
-// program. AFAIK, we need to do the subcommand to grab the PID and then because we do the subcommand, we
-// need to do this crazy fifo pipe thing to extract stdout/err separately. I think this is very much worth
-// revisiting in the future and I wouldn't be surprised if it causes some bugs.
-//
-// Another motivator for something in C/go is that this relies on some shell-fu and we may not have shell.
-var dockerWrapper = `mkdir -p /tmp
-stdout=$(mktemp -u)
-mkfifo -m 600 "$stdout"
-stderr=$(mktemp -u)
-mkfifo -m 600 "$stderr"
-{ %s <&3 3<&- 1>$stdout 2>$stderr & } 3<&0
-PID=$!
-echo $!
-cat $stdout &
-cat $stderr 1>&2 &
-wait $PID
-`
-
-// runContainerExec takes a command and actually executes it on the docker container via ExecCreate (docker container exec).
-// A [RunningCommand] is returned that can be used to handle the input/output.
-func (conn *dockerConnector) runContainerExec(
+// startExec starts a process in the container and returns its exec ID and a connection to its output, and
+// to its stdin if withStdin is set. Docker has no way to signal the process.
+func (conn *dockerConnector) startExec(
 	ctx context.Context,
 	cmd []string,
-	oneShot bool,
-) (*DockerRunningCommand, error) {
-	conn.mu.Lock()
-	dockerClient := conn.dockerClient
-	conn.mu.Unlock()
+	withStdin bool,
+) (string, client.HijackedResponse, error) {
+	dockerClient, err := conn.engine.client()
+	if err != nil {
+		return "", client.HijackedResponse{}, err
+	}
 
-	wrappedCmd := []string{defaultShellPath, "-c", fmt.Sprintf(dockerWrapper, strings.Join(cmd, " "))}
-
-	cmdExec, err := dockerClient.ExecCreate(ctx, conn.containerID, client.ExecCreateOptions{
-		AttachStdin:  !oneShot,
+	created, err := dockerClient.ExecCreate(ctx, conn.currentContainerID(), client.ExecCreateOptions{
+		AttachStdin:  withStdin,
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          wrappedCmd,
-		// TODO(erd): Determine whether to preserve parent environment variables.
+		Cmd:          cmd,
+		// Docker adds these to the environment of the container.
 		Env: []string{"TERM=xterm-256color"},
 	})
 	if err != nil {
-		return nil, errors.Wrap(err)
+		return "", client.HijackedResponse{}, errors.Wrap(err)
 	}
 
-	hijacked, err := dockerClient.ExecAttach(ctx, cmdExec.ID, client.ExecAttachOptions{})
+	attached, err := dockerClient.ExecAttach(ctx, created.ID, client.ExecAttachOptions{})
 	if err != nil {
-		return nil, errors.Wrap(err)
+		return "", client.HijackedResponse{}, errors.Wrap(err)
 	}
 
-	var stdin io.WriteCloser
-	if oneShot {
-		stdin = noopWriteCloser{io.Discard}
-	} else {
-		stdin = hijacked.Conn
-	}
+	return created.ID, attached.HijackedResponse, nil
+}
 
-	// TODO(erd): Passing function callbacks suggests RunningCommand is the wrong interface for docker exec.
-	runningCmd, err := NewDockerRunningCommand(
-		hijacked.HijackedResponse,
-		//nolint:contextcheck // parent ctx will die
-		func() (client.ExecInspectResult, error) {
-			return dockerClient.ExecInspect(context.Background(), cmdExec.ID, client.ExecInspectOptions{})
-		},
-		//nolint:contextcheck // parent ctx will die
-		func(opts client.ContainerResizeOptions) error {
-			if _, resizeErr := dockerClient.ExecResize(context.Background(), cmdExec.ID, client.ExecResizeOptions(opts)); resizeErr != nil {
-				return errors.Wrap(resizeErr)
-			}
-
-			return nil
-		},
-		//nolint:contextcheck // parent ctx will die
-		func(sig, pid string) (string, error) {
-			// TODO(erd): Use Docker API directly for signal handling instead of runOneShotCommand.
-			return conn.runOneShotCommand(context.Background(), fmt.Sprintf("kill -s %s %s", sig, pid), false)
-		},
-		stdin,
-		false,
-	)
+// waitExec waits for a process started by startExec to exit and returns its exit status.
+func (conn *dockerConnector) waitExec(ctx context.Context, execID string) (int, error) {
+	dockerClient, err := conn.engine.client()
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
 
-	return runningCmd, nil
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		inspected, err := dockerClient.ExecInspect(ctx, execID, client.ExecInspectOptions{})
+		if err != nil {
+			return -1, errors.Wrap(err)
+		}
+
+		if !inspected.Running {
+			return inspected.ExitCode, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return -1, errors.Wrap(context.Cause(ctx))
+		case <-ticker.C:
+		}
+	}
 }
 
 func (conn *dockerConnector) StateFields() []any {
 	return nil
 }
 
-// DeinitializeRemote closes the connection and removes the underlying container.
-// Removes by containerID if known, otherwise falls back to removing by
-// containerName so partially initialized containers aren't leaked.
+// DeinitializeRemote removes the container. It does not start the docker engine to do so. If the ID of the
+// container is not known, it removes the container that has the name if InitializeRemote created it.
 func (conn *dockerConnector) DeinitializeRemote(ctx context.Context) error {
 	conn.mu.Lock()
 	containerID := conn.containerID
 	conn.containerID = ""
-	containerName := conn.containerName
+	creationID := conn.creationID
+	conn.creationID = ""
 	conn.mu.Unlock()
 
-	target := containerID
-	if target == "" {
-		target = containerName
-	}
-
-	if target == "" {
+	if containerID == "" && creationID == "" {
 		return nil
 	}
 
-	if _, err := conn.dockerClient.ContainerRemove(ctx, target, client.ContainerRemoveOptions{
-		RemoveVolumes: true,
-		Force:         true,
-	}); err != nil {
-		if strings.Contains(err.Error(), "No such container") {
+	dockerClient, err := conn.engine.client()
+	if err != nil {
+		return err
+	}
+
+	if containerID == "" {
+		inspectResp, err := dockerClient.ContainerInspect(ctx, conn.containerName, client.ContainerInspectOptions{})
+		if cerrdefs.IsNotFound(err) {
 			return nil
 		}
 
+		if err != nil {
+			return errors.WrapPrefix(err, "error looking for container to remove")
+		}
+
+		if inspectResp.Container.Config.Labels[dockerCreationLabel] != creationID {
+			return nil
+		}
+
+		containerID = inspectResp.Container.ID
+	}
+
+	if _, err := dockerClient.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{
+		RemoveVolumes: true,
+		Force:         true,
+	}); err != nil && !cerrdefs.IsNotFound(err) {
 		return errors.WrapPrefix(err, "error removing container")
 	}
 

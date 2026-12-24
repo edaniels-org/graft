@@ -92,7 +92,7 @@ func rawForwarderForRemote(identity string) {
 		os.Exit(1)
 	}
 
-	conn, err := net.Dial("unix", sockPath) //nolint:noctx
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
 	if err != nil {
 		fmt.Fprint(os.Stderr, err.Error())
 		os.Exit(1)
@@ -101,8 +101,12 @@ func rawForwarderForRemote(identity string) {
 	//nolint:printf // okay
 	fmt.Fprintf(os.Stdout, "ACK")
 
+	// The daemon closes the connection once stdin ends, which ends this process.
 	//nolint:errcheck
-	go io.Copy(conn, os.Stdin)
+	go func() {
+		io.Copy(conn, os.Stdin)
+		conn.CloseWrite()
+	}()
 	//nolint:errcheck
 	io.Copy(os.Stdout, conn)
 }

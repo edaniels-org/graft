@@ -2,8 +2,6 @@ package graft
 
 import (
 	"io"
-
-	"github.com/edaniels/graft/errors"
 )
 
 // A RunningCommand is the interface for consuming a command as a client. This direction is important
@@ -32,18 +30,4 @@ type RunningCommand interface {
 	// NotifyWindowChange informs the underlying pty that the window size of the client has changed. This is
 	// critical for applications like top that are rendering their text based on the size of the window.
 	NotifyWindowChange(h, w int) error
-}
-
-// StopCommand is a helper for terminating a command and waiting for it to stop.
-func StopCommand(runningCmd RunningCommand) (int, error) {
-	if err := runningCmd.Signal(SignalTerminate); err != nil {
-		return -1, errors.WrapPrefix(err, "error sending singal")
-	}
-
-	status, err := runningCmd.Wait()
-	if err != nil {
-		return -1, errors.WrapPrefix(err, "error waiting")
-	}
-
-	return status, nil
 }

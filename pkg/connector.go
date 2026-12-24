@@ -9,6 +9,7 @@ import (
 
 // A ConnectorFactory creates transport-level connectors for a given destination.
 // Connectors are shared across all connections to the same remote host via remoteDaemon.
+// CreateConnector does no I/O. InitializeRemote is what reaches the destination.
 type ConnectorFactory interface {
 	CreateConnector(
 		ctx context.Context,
@@ -36,7 +37,7 @@ type RemoteConnector interface {
 	Identity() string
 
 	// InitializeRemote does connector specific initialization prior to daemon installation. If the
-	// remote is already initialized, true is returned.
+	// remote is already initialized, true is returned, even along with an error.
 	InitializeRemote(initCtx context.Context) (bool, error)
 	DeinitializeRemote(ctx context.Context) error
 
