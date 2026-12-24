@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -15,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/exp/jsonrpc2"
 
@@ -22,10 +25,8 @@ import (
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
-var (
-	clientRequestsWaiting atomic.Int32
-	serverRequestsWaiting atomic.Int32
-)
+// lspShutdownGrace is how long a language server gets to exit by itself once its stdin is closed.
+const lspShutdownGrace = 5 * time.Second
 
 // URI scheme, method, and capability names for serving remote-only file content.
 // Files outside every path remapping (e.g. cargo registry or toolchain sources)
@@ -50,6 +51,7 @@ func (client *LocalClient) ServeLSP(ctx context.Context, executable string) erro
 
 	selectResp, err := client.selectConnection(ctx)
 	if err != nil {
+		client.logger.DebugContext(ctx, "error selecting connection for LSP", "cwd", client.cwd, "error", err)
 		fmt.Fprintln(os.Stderr, "failed to select connection; running locally")
 
 		return ExecLocalLSP(executable)
@@ -64,7 +66,9 @@ func (client *LocalClient) ServeLSP(ctx context.Context, executable string) erro
 	if err != nil || !slices.ContainsFunc(availResp.GetCommands(), func(cmd string) bool {
 		return filepath.Base(cmd) == executable
 	}) {
-		fmt.Fprintln(os.Stderr, client.cwd, selectResp.GetConnectionName(), availResp.GetCommands())
+		client.logger.DebugContext(ctx, "language server not available on connection",
+			"executable", executable, "connection", selectResp.GetConnectionName(),
+			"available_commands", len(availResp.GetCommands()), "error", err)
 		fmt.Fprintln(os.Stderr, "failed to find remote lsp; running locally")
 
 		return ExecLocalLSP(executable)
@@ -72,9 +76,12 @@ func (client *LocalClient) ServeLSP(ctx context.Context, executable string) erro
 
 	fmt.Fprintln(os.Stderr, "will run remote lsp")
 
+	// The connection is named because graft run would otherwise select one for
+	// its own parent, this process, which has none of the session's pins.
+	serverCommand := []string{os.Args[0], "run", "--to", selectResp.GetConnectionName(), executable}
+
 	var lspArgs lspRewriterArgs
 
-	lspArgs.Executable = executable
 	lspArgs.ConnectionName = selectResp.GetConnectionName()
 	lspArgs.ClientSupportsContent = new(atomic.Bool)
 	lspArgs.Remappings = selectResp.GetPathRemappings()
@@ -89,534 +96,457 @@ func (client *LocalClient) ServeLSP(ctx context.Context, executable string) erro
 		lspArgs.ConnectionName = ""
 	}
 
-	capIn := io.Discard
-	capOut := io.Discard
-
-	binder := &lspBinder{
-		args: lspArgs,
-	}
-	defer binder.bindings.Wait()
-
-	server, err := jsonrpc2.Serve(ctx, &stdioPipeListener{
-		in:        io.TeeReader(os.Stdin, capIn),
-		out:       io.MultiWriter(client.outWriter, capOut),
-		outCloser: client.outWriter.Close,
-	}, binder)
-	if err != nil {
-		return client.handleError(err)
+	proxy := &lspProxy{
+		args:     lspArgs,
+		logger:   client.logger,
+		toClient: jsonrpc2.HeaderFramer().Writer(client.outWriter),
+		readFile: func(ctx context.Context, path string) (string, error) {
+			return readRemoteFile(ctx, lspArgs.ConnectionName, path)
+		},
 	}
 
-	if err := server.Wait(); err != nil {
+	if err := proxy.serve(ctx, serverCommand, os.Stdin, lspShutdownGrace); err != nil {
 		return client.handleError(err)
 	}
 
 	return nil
 }
 
-type readerWriterPipe struct {
-	reader io.ReadCloser
-	writer io.Writer
-	closer func()
-}
-
-func (p readerWriterPipe) Read(data []byte) (int, error) {
-	n, err := p.reader.Read(data)
-	if err != nil {
-		return n, errors.Wrap(err)
-	}
-
-	return n, nil
-}
-
-func (p readerWriterPipe) Write(data []byte) (int, error) {
-	n, err := p.writer.Write(data)
-	if err != nil {
-		return n, errors.Wrap(err)
-	}
-
-	return n, nil
-}
-
-func (p readerWriterPipe) Close() error {
-	p.closer()
-
-	return nil
-}
-
-type stdioPipeListener struct {
-	acceptOnce sync.Once
-	in         io.Reader
-	out        io.Writer
-	outCloser  func() error
-}
-
-func (l *stdioPipeListener) Accept(_ context.Context) (io.ReadWriteCloser, error) {
-	var rwc io.ReadWriteCloser
-
-	l.acceptOnce.Do(func() {
-		inR, inW := io.Pipe()
-		rwc = readerWriterPipe{
-			// reader: l.in,
-			reader: inR,
-			writer: l.out,
-			closer: func() {
-				inW.Close()
-				inR.Close()
-				errors.Unchecked(l.outCloser())
-			},
-		}
-
-		go func() {
-			// transfer stdin EOF to pipe
-			defer inW.Close()
-
-			// copy until eof
-			errors.UncheckedValue(io.Copy(inW, l.in))
-		}()
-	})
-
-	_ = errors.Errorf
-
-	if rwc != nil {
-		return rwc, nil
-	}
-
-	return nil, io.ErrClosedPipe
-}
-
-func (l *stdioPipeListener) Dialer() jsonrpc2.Dialer {
-	return nil
-}
-
-func (l *stdioPipeListener) Close() error {
-	return nil
-}
-
-type lspBinder struct {
+// lspProxy relays messages between an LSP client and a language server.
+//
+// Each direction is a loop that reads one message, rewrites its paths, and
+// writes it to the other side. Messages keep their order and their request IDs,
+// so nothing is tracked about the requests in flight.
+//
+// LSP relies on both. A partial result must arrive before the final response, an
+// edit before the response that depends on it, and a $/cancelRequest must name a
+// request that its receiver knows. That is why neither side is a
+// [jsonrpc2.Connection], which assigns its own IDs to calls and delivers
+// responses ahead of queued requests.
+type lspProxy struct {
 	args     lspRewriterArgs
-	bindings sync.WaitGroup
+	logger   *slog.Logger
+	readFile func(ctx context.Context, path string) (string, error)
+
+	// toServer is only written to by the client's relay loop.
+	toServer jsonrpc2.Writer
+
+	// clientMu keeps frames from the server and from served file content whole.
+	clientMu sync.Mutex
+	toClient jsonrpc2.Writer
+
+	// initializeID identifies the response that carries the server's capabilities.
+	initializeID atomic.Pointer[jsonrpc2.ID]
 }
 
-//nolint:gocognit // TODO(erd): too early to refactor
-func (l *lspBinder) Bind(ctx context.Context, conn *jsonrpc2.Connection) (jsonrpc2.ConnectionOptions, error) {
-	// TODO(erd): when to close?
-	bindCtx, cancelBindCtx := context.WithCancel(ctx)
+// serve starts the language server and relays messages until it exits. When the
+// client's stream ends the server's stdin is closed, and a server that is still
+// running after shutdownGrace is terminated.
+//
+// An error is returned if the server fails while the client is still connected.
+func (p *lspProxy) serve(ctx context.Context, command []string, fromClient io.Reader, shutdownGrace time.Duration) error {
+	serverCtx, terminate := context.WithCancel(ctx)
+	defer terminate()
 
 	//nolint:gosec // input is trusted
-	execCmd := exec.CommandContext(bindCtx, os.Args[0], "run", l.args.Executable)
+	serverCmd := exec.CommandContext(serverCtx, command[0], command[1:]...)
+	serverCmd.Stderr = os.Stderr
+	// graft run forwards SIGTERM to the remote command.
+	serverCmd.Cancel = func() error { return serverCmd.Process.Signal(syscall.SIGTERM) }
+	serverCmd.WaitDelay = shutdownGrace
 
-	stdinPipe, err := execCmd.StdinPipe()
+	serverIn, err := serverCmd.StdinPipe()
 	if err != nil {
-		cancelBindCtx()
-
-		return jsonrpc2.ConnectionOptions{}, errors.Wrap(err)
+		return errors.Wrap(err)
 	}
 
-	stdoutPipe, err := execCmd.StdoutPipe()
+	serverOut, err := serverCmd.StdoutPipe()
 	if err != nil {
-		cancelBindCtx()
-
-		return jsonrpc2.ConnectionOptions{}, errors.Wrap(err)
+		return errors.Wrap(err)
 	}
 
-	stderrPipe, err := execCmd.StderrPipe()
-	if err != nil {
-		cancelBindCtx()
-
-		return jsonrpc2.ConnectionOptions{}, errors.Wrap(err)
+	if err := serverCmd.Start(); err != nil {
+		return errors.Wrap(err)
 	}
 
-	var activeWorkers sync.WaitGroup
+	p.toServer = jsonrpc2.HeaderFramer().Writer(serverIn)
 
-	activeWorkers.Go(
-		func() { errors.UncheckedValue(io.Copy(os.Stderr, stderrPipe)) },
-	)
+	stopServer := sync.OnceFunc(func() {
+		errors.Unchecked(serverIn.Close())
+		time.AfterFunc(shutdownGrace, terminate)
+	})
 
-	if err := execCmd.Start(); err != nil {
-		cancelBindCtx()
+	var clientGone atomic.Bool
 
-		return jsonrpc2.ConnectionOptions{}, errors.Wrap(err)
-	}
+	go func() {
+		relayErr := relayLSPMessages(serverCtx, fromClient, p.handleClientMessage)
+		p.logger.DebugContext(ctx, "LSP client stream ended", "error", relayErr)
+		// An error can also mean that the server is the one that is gone.
+		clientGone.Store(relayErr == nil)
+		stopServer()
+	}()
 
-	headerFramer := jsonrpc2.HeaderFramer()
+	// Wait closes stdout, so everything the server wrote is relayed first.
+	relayErr := relayLSPMessages(serverCtx, serverOut, p.handleServerMessage)
+	p.logger.DebugContext(ctx, "language server stream ended", "error", relayErr)
+	stopServer()
 
-	// A frame is written as multiple pipe writes and both the reader goroutine
-	// (responses to server requests) and the client handler (forwarded client
-	// requests) write to the server's stdin, so whole frames must be serialized.
-	var stdinMu sync.Mutex
+	waitErr := serverCmd.Wait()
+	p.logger.DebugContext(ctx, "language server exited", "error", waitErr)
 
-	stdinWriter := headerFramer.Writer(stdinPipe)
-
-	writeToServer := func(msg jsonrpc2.Message) error {
-		stdinMu.Lock()
-		defer stdinMu.Unlock()
-
-		if _, err := stdinWriter.Write(bindCtx, msg); err != nil {
-			return errors.Wrap(err)
-		}
-
+	if clientGone.Load() || ctx.Err() != nil {
 		return nil
 	}
 
-	// TODO(erd): trim over time
-	// TODO(erd): cant we just use a jsonrpc2.Connection instead as the abstraction to the command? probably
-	var inflightMu sync.Mutex
+	if relayErr != nil {
+		return relayErr
+	}
 
-	inflightClientRequests := map[any]chan any{}
-
-	activeWorkers.Go(func() {
-		frameReader := headerFramer.Reader(stdoutPipe)
-
-		for {
-			msg, _, err := frameReader.Read(bindCtx)
-			if err != nil {
-				return
-			}
-
-			switch v := msg.(type) {
-			case *jsonrpc2.Request:
-				serverRequestsWaiting.Add(1)
-
-				var params any
-				if err := json.Unmarshal(v.Params, &params); err != nil {
-					serverRequestsWaiting.Add(-1)
-
-					errors.Unchecked(writeToServer(&jsonrpc2.Response{ID: v.ID, Error: err}))
-
-					continue
-				}
-
-				rewriteLocalRemoteURIs(params, l.args, false)
-				// TODO(erd): do rewriting?
-
-				if !v.ID.IsValid() {
-					serverRequestsWaiting.Add(-1)
-
-					errors.Unchecked(conn.Notify(bindCtx, v.Method, params))
-
-					continue
-				}
-
-				clientResp := conn.Call(bindCtx, v.Method, params)
-				// TODO(erd): maybe do a list instead
-				inflightMu.Lock()
-
-				if bindCtx.Err() != nil {
-					inflightMu.Unlock()
-
-					return
-				}
-
-				activeWorkers.Go(func() {
-					defer serverRequestsWaiting.Add(-1)
-
-					var result any
-					if err := clientResp.Await(bindCtx, &result); err != nil {
-						errors.Unchecked(writeToServer(&jsonrpc2.Response{ID: v.ID, Error: err}))
-
-						return
-					}
-
-					rewriteLocalRemoteURIs(result, l.args, true)
-
-					md, err := json.Marshal(result)
-					if err != nil {
-						return
-					}
-
-					errors.Unchecked(writeToServer(&jsonrpc2.Response{ID: v.ID, Result: md}))
-				})
-				inflightMu.Unlock()
-			case *jsonrpc2.Response:
-				inflightMu.Lock()
-
-				respCh, ok := inflightClientRequests[v.ID]
-				delete(inflightClientRequests, v.ID)
-				inflightMu.Unlock()
-
-				if ok {
-					if v.Error != nil {
-						respCh <- v.Error
-
-						continue
-					}
-
-					var results any
-					if err := json.Unmarshal(v.Result, &results); err != nil {
-						continue
-					}
-
-					rewriteLocalRemoteURIs(results, l.args, false)
-					// md, err := json.Marshal(results)
-					// if err != nil {
-					// 	continue
-					// }
-					if results == nil {
-						// we do this because the jsonrpc2 library gets mad with nil, nil for result, err
-						results = nilJSONValue{}
-					}
-
-					respCh <- results
-				}
-			default:
-			}
-		}
-	})
-
-	// Close the connection if the command is done
-	// TODO(erd): Add debug logging for LSP connection failures.
-	l.bindings.Go(func() {
-		errors.Unchecked(execCmd.Wait())
-
-		inflightMu.Lock()
-		cancelBindCtx()
-		inflightMu.Unlock()
-		activeWorkers.Wait()
-
-		errors.Unchecked(conn.Close())
-	})
-
-	return jsonrpc2.ConnectionOptions{
-		Handler: jsonrpc2.HandlerFunc(func(_ context.Context, req *jsonrpc2.Request) (any, error) {
-			clientRequestsWaiting.Add(1)
-
-			var params any
-			if err := json.Unmarshal(req.Params, &params); err != nil {
-				clientRequestsWaiting.Add(-1)
-
-				return nil, errors.Wrap(err)
-			}
-
-			if req.Method == methodInitialize && l.args.ClientSupportsContent != nil &&
-				clientDeclaresTextDocumentContent(params) {
-				l.args.ClientSupportsContent.Store(true)
-			}
-
-			if isGraftDocumentEdit(req.Method, params) {
-				clientRequestsWaiting.Add(-1)
-
-				// Swallow edits to read-only graft documents; requests
-				// (willSaveWaitUntil) get a null result, notifications nothing.
-				//nolint:nilnil // deliberate null response
-				return nil, nil
-			}
-
-			if req.Method == methodTextDocumentContent && paramsURIScheme(params) == graftURIScheme {
-				// The language server does not know our scheme; serve the content
-				// ourselves from the remote side of the connection. Other schemes
-				// fall through to the server, which may natively support them.
-				if !req.ID.IsValid() {
-					clientRequestsWaiting.Add(-1)
-
-					//nolint:nilnil // a notification gets no response
-					return nil, nil
-				}
-
-				// Respond off the delivery goroutine so a slow transfer does not
-				// stall unrelated client traffic behind it.
-				go func() {
-					defer clientRequestsWaiting.Add(-1)
-
-					result, err := handleTextDocumentContent(params, l.args, func(path string) (string, error) {
-						return readRemoteFile(bindCtx, l.args.ConnectionName, path)
-					})
-					errors.Unchecked(conn.Respond(req.ID, result, err))
-				}()
-
-				return nil, jsonrpc2.ErrAsyncResponse
-			}
-
-			rewriteLocalRemoteURIs(params, l.args, true)
-
-			md, err := json.Marshal(params)
-			if err != nil {
-				clientRequestsWaiting.Add(-1)
-
-				return nil, errors.Wrap(err)
-			}
-
-			req.Params = md
-
-			var respCh chan any
-			if req.ID.IsValid() {
-				// this is a request, not a notification
-				// TODO(erd): dupe detection
-				respCh = make(chan any, 1) // buffered since we don't need blocking
-
-				inflightMu.Lock()
-
-				inflightClientRequests[req.ID] = respCh
-
-				inflightMu.Unlock()
-			}
-
-			if err := writeToServer(req); err != nil {
-				clientRequestsWaiting.Add(-1)
-
-				if respCh != nil {
-					inflightMu.Lock()
-					delete(inflightClientRequests, req.ID)
-					inflightMu.Unlock()
-				}
-
-				return nil, errors.Wrap(err)
-			}
-
-			if respCh == nil {
-				clientRequestsWaiting.Add(-1)
-
-				//nolint:nilnil // notification means no response or error
-				return nil, nil
-			}
-
-			// Await the server's response off the delivery goroutine so one slow
-			// request does not serialize every other client request behind it.
-			go func() {
-				defer clientRequestsWaiting.Add(-1)
-
-				select {
-				case <-bindCtx.Done():
-					errors.Unchecked(conn.Respond(req.ID, nil, bindCtx.Err()))
-				case resp := <-respCh:
-					if err, ok := resp.(error); ok {
-						errors.Unchecked(conn.Respond(req.ID, nil, errors.Wrap(err)))
-
-						return
-					}
-
-					if req.Method == methodInitialize && l.args.ConnectionName != "" &&
-						l.args.ClientSupportsContent != nil && l.args.ClientSupportsContent.Load() {
-						injectTextDocumentContentCapability(resp)
-					}
-
-					errors.Unchecked(conn.Respond(req.ID, resp, nil))
-				}
-			}()
-
-			return nil, jsonrpc2.ErrAsyncResponse
-		}),
-	}, nil
+	return errors.Wrap(waitErr)
 }
 
-type nilJSONValue struct{}
+// relayLSPMessages passes each message read from a stream to handle. It returns
+// nil at the end of the stream.
+func relayLSPMessages(
+	ctx context.Context,
+	from io.Reader,
+	handle func(ctx context.Context, msg jsonrpc2.Message) error,
+) error {
+	reader := jsonrpc2.HeaderFramer().Reader(from)
 
-func (v nilJSONValue) MarshalJSON() ([]byte, error) {
-	md, err := json.Marshal(nil)
-	if err != nil {
+	for {
+		msg, _, err := reader.Read(ctx)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+
+		if err != nil {
+			return errors.Wrap(err)
+		}
+
+		if err := handle(ctx, msg); err != nil {
+			return err
+		}
+	}
+}
+
+func (p *lspProxy) handleClientMessage(ctx context.Context, msg jsonrpc2.Message) error {
+	switch v := msg.(type) {
+	case *jsonrpc2.Request:
+		params, err := decodeLSPValue(v.Params)
+		if err != nil {
+			return err
+		}
+
+		if p.answerForServer(ctx, v, params) {
+			return nil
+		}
+
+		if v.Method == methodInitialize {
+			p.noteInitialize(v.ID, params)
+		}
+
+		if v.Params, err = encodeLSPValue(rewriteForRemote(params, p.args)); err != nil {
+			return err
+		}
+	case *jsonrpc2.Response:
+		result, err := decodeLSPValue(v.Result)
+		if err != nil {
+			return err
+		}
+
+		if v.Result, err = encodeLSPValue(rewriteForRemote(result, p.args)); err != nil {
+			return err
+		}
+	}
+
+	_, err := p.toServer.Write(ctx, msg)
+
+	return errors.Wrap(err)
+}
+
+func (p *lspProxy) handleServerMessage(ctx context.Context, msg jsonrpc2.Message) error {
+	switch v := msg.(type) {
+	case *jsonrpc2.Request:
+		params, err := decodeLSPValue(v.Params)
+		if err != nil {
+			return err
+		}
+
+		if v.Params, err = encodeLSPValue(rewriteForLocal(params, p.args)); err != nil {
+			return err
+		}
+	case *jsonrpc2.Response:
+		result, err := decodeLSPValue(v.Result)
+		if err != nil {
+			return err
+		}
+
+		if id := p.initializeID.Load(); id != nil && *id == v.ID && p.args.canServeContent() {
+			injectTextDocumentContentCapability(result)
+		}
+
+		if v.Result, err = encodeLSPValue(rewriteForLocal(result, p.args)); err != nil {
+			return err
+		}
+	}
+
+	return p.writeToClient(ctx, msg)
+}
+
+func (p *lspProxy) writeToClient(ctx context.Context, msg jsonrpc2.Message) error {
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+
+	_, err := p.toClient.Write(ctx, msg)
+
+	return errors.Wrap(err)
+}
+
+// answerForServer handles the client messages about graft documents that the
+// language server must not see, and reports whether this was one. Edits to these
+// read-only documents are dropped, and requests for their content are served
+// from the remote. Content requests for other schemes are left to the server,
+// which may support them natively.
+func (p *lspProxy) answerForServer(ctx context.Context, req *jsonrpc2.Request, params any) bool {
+	isEdit := isGraftDocumentEdit(req.Method, params)
+	if !isEdit && (req.Method != methodTextDocumentContent || paramsURIScheme(params) != graftURIScheme) {
+		return false
+	}
+
+	if !req.IsCall() {
+		return true
+	}
+
+	// Answer off the relay loop so a slow transfer does not stall unrelated
+	// client traffic behind it.
+	go func() {
+		var (
+			result    any = json.RawMessage("null")
+			answerErr error
+		)
+
+		if !isEdit {
+			result, answerErr = handleTextDocumentContent(params, p.args, func(path string) (string, error) {
+				return p.readFile(ctx, path)
+			})
+		}
+
+		resp, err := jsonrpc2.NewResponse(req.ID, result, answerErr)
+		if err == nil {
+			err = p.writeToClient(ctx, resp)
+		}
+
+		p.logger.DebugContext(ctx, "answered LSP request for graft document",
+			"method", req.Method, "answer_error", answerErr, "error", err)
+	}()
+
+	return true
+}
+
+// noteInitialize records what later messages need from the client's initialize
+// request. It also clears processId, which servers poll to exit along with their
+// client, because the client's process does not exist on the remote.
+func (p *lspProxy) noteInitialize(id jsonrpc2.ID, params any) {
+	p.initializeID.Store(&id)
+
+	if clientDeclaresTextDocumentContent(params) {
+		p.args.ClientSupportsContent.Store(true)
+	}
+
+	if paramsMap, ok := params.(map[string]any); ok {
+		paramsMap["processId"] = nil
+	}
+}
+
+// decodeLSPValue decodes the params or result of a message. An absent value,
+// such as the params of a shutdown request, decodes to a nil [json.RawMessage]
+// so that [encodeLSPValue] leaves it absent rather than null. Numbers keep their
+// exact text.
+func decodeLSPValue(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		return raw, nil
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+
+	var value any
+	if err := decoder.Decode(&value); err != nil {
 		return nil, errors.Wrap(err)
 	}
 
-	return md, nil
+	return value, nil
 }
 
-//nolint:gocognit // TODO(erd): too early to refactor
-func rewriteLocalRemoteURIs(value any, args lspRewriterArgs, forRemote bool) {
+func encodeLSPValue(value any) (json.RawMessage, error) {
+	if raw, ok := value.(json.RawMessage); ok {
+		return raw, nil
+	}
+
+	encoded, err := json.Marshal(value)
+
+	return encoded, errors.Wrap(err)
+}
+
+// rewriteForRemote rewrites the local paths in a decoded client message to the
+// remote's, in place where possible, and returns the result.
+func rewriteForRemote(value any, args lspRewriterArgs) any {
+	return lspRewriter{uri: args.remoteURI, path: args.remotePath}.rewrite("", value)
+}
+
+// rewriteForLocal is the reverse of [rewriteForRemote], for server messages.
+func rewriteForLocal(value any, args lspRewriterArgs) any {
+	return lspRewriter{uri: args.localURI, path: args.localPath}.rewrite("", value)
+}
+
+// lspRewriter rewrites the paths found in a decoded message in one direction.
+type lspRewriter struct {
+	uri  func(uri string) string
+	path func(path string) (string, bool)
+}
+
+// rewrite rewrites a value found under the given object key. The elements of an
+// array count as being under the key of the array.
+func (r lspRewriter) rewrite(key string, value any) any {
 	switch v := value.(type) {
-	case []any:
-		for _, elem := range v {
-			rewriteLocalRemoteURIs(elem, args, forRemote)
-		}
-	case map[string]any:
-		for mapK, mapV := range v {
-			switch mapK {
-			case "globPattern":
-				vStr, ok := mapV.(string)
-				if !ok {
-					continue
-				}
-
-				for _, mapping := range args.Remappings {
-					var from, to string
-					if forRemote {
-						from = mapping.GetFromPrefix()
-						to = mapping.GetToPrefix()
-					} else {
-						from = mapping.GetToPrefix()
-						to = mapping.GetFromPrefix()
-					}
-
-					cutStr, found := strings.CutPrefix(vStr, from)
-					if !found || !pathBoundaryOK(cutStr) {
-						continue
-					}
-
-					v[mapK] = filepath.Join(to, cutStr)
-
-					break
-				}
-			case "uri", "rootUri", "scopeUri", "targetUri", "target":
-				vStr, ok := mapV.(string)
-				if !ok {
-					continue
-				}
-
-				parsedURL, err := url.Parse(vStr)
-				if err != nil {
-					continue
-				}
-
-				if forRemote && parsedURL.Scheme == graftURIScheme {
-					// A URI we minted for a remote file outside every remapping;
-					// hand the real path back to the server.
-					if !strings.EqualFold(parsedURL.Host, args.ConnectionName) {
-						continue
-					}
-
-					parsedURL.Scheme = fileURIScheme
-					parsedURL.Host = ""
-					parsedURL.Path = stripRemotePathSegment(parsedURL.Path, args.ConnectionName)
-					v[mapK] = parsedURL.String()
-
-					continue
-				}
-
-				if parsedURL.Scheme != fileURIScheme {
-					continue
-				}
-
-				var matched bool
-
-				for _, mapping := range args.Remappings {
-					var from, to string
-					if forRemote {
-						from = mapping.GetFromPrefix()
-						to = mapping.GetToPrefix()
-					} else {
-						from = mapping.GetToPrefix()
-						to = mapping.GetFromPrefix()
-					}
-
-					cutStr, found := strings.CutPrefix(parsedURL.Path, from)
-					if !found || !pathBoundaryOK(cutStr) {
-						continue
-					}
-
-					parsedURL.Path = filepath.Join(to, cutStr)
-					v[mapK] = parsedURL.String()
-					matched = true
-
-					break
-				}
-
-				if !matched && !forRemote && args.ConnectionName != "" &&
-					args.ClientSupportsContent != nil && args.ClientSupportsContent.Load() &&
-					!localPathExists(parsedURL.Path) {
-					// A remote-only file outside every synced tree (e.g. cargo
-					// registry or toolchain sources); point the client at our
-					// content provider. Paths that exist locally stay file URIs:
-					// they may be the client's own unmapped URIs echoed back
-					// (e.g. diagnostics for a file opened outside the sync root),
-					// which the client can read directly.
-					parsedURL.Scheme = graftURIScheme
-					parsedURL.Host = args.ConnectionName
-					parsedURL.Path = decorateRemotePathSegment(parsedURL.Path, args.ConnectionName)
-					v[mapK] = parsedURL.String()
-				}
-			default:
-				rewriteLocalRemoteURIs(mapV, args, forRemote)
+	case string:
+		switch {
+		case isURIKey(key):
+			return r.uri(v)
+		case key == "globPattern" || key == "rootPath":
+			if path, ok := r.path(v); ok {
+				return path
 			}
 		}
+	case []any:
+		for i, elem := range v {
+			v[i] = r.rewrite(key, elem)
+		}
+	case map[string]any:
+		for _, name := range slices.Collect(maps.Keys(v)) {
+			elem := r.rewrite(name, v[name])
+
+			// Objects such as WorkspaceEdit.changes are keyed by document URI.
+			delete(v, name)
+			v[r.uri(name)] = elem
+		}
 	}
+
+	return value
+}
+
+// isURIKey reports whether strings under an object key are URIs when they look
+// like one. Content such as document text is never under these keys. Command
+// arguments are included since servers pass bare document URIs in them.
+func isURIKey(key string) bool {
+	lower := strings.ToLower(key)
+
+	return strings.HasSuffix(lower, "uri") || strings.HasSuffix(lower, "uris") ||
+		key == "target" || key == "arguments"
+}
+
+// parsePathURI parses a file or graft URI and reports whether it is one.
+func parsePathURI(uri string) (*url.URL, bool) {
+	// Most strings are not URIs at all.
+	if !strings.Contains(uri, ":/") {
+		return nil, false
+	}
+
+	parsed, err := url.Parse(uri)
+	if err != nil {
+		return nil, false
+	}
+
+	return parsed, parsed.Scheme == fileURIScheme || parsed.Scheme == graftURIScheme
+}
+
+// remoteURI returns the URI by which the language server knows a client's URI.
+func (args lspRewriterArgs) remoteURI(uri string) string {
+	parsed, ok := parsePathURI(uri)
+	if !ok {
+		return uri
+	}
+
+	if parsed.Scheme == graftURIScheme {
+		// A URI we minted for a remote file outside every remapping; hand the
+		// real path back to the server.
+		if !strings.EqualFold(parsed.Host, args.ConnectionName) {
+			return uri
+		}
+
+		parsed.Scheme = fileURIScheme
+		parsed.Host = ""
+		parsed.Path = stripRemotePathSegment(parsed.Path, args.ConnectionName)
+
+		return parsed.String()
+	}
+
+	path, ok := args.remotePath(parsed.Path)
+	if !ok {
+		return uri
+	}
+
+	parsed.Path = path
+
+	return parsed.String()
+}
+
+// localURI returns the URI by which the client can open a language server's URI.
+func (args lspRewriterArgs) localURI(uri string) string {
+	parsed, ok := parsePathURI(uri)
+	if !ok || parsed.Scheme != fileURIScheme {
+		return uri
+	}
+
+	if path, ok := args.localPath(parsed.Path); ok {
+		parsed.Path = path
+
+		return parsed.String()
+	}
+
+	if !args.canServeContent() || localPathExists(parsed.Path) {
+		// Paths that exist locally stay file URIs: they may be the client's own
+		// unmapped URIs echoed back (e.g. diagnostics for a file opened outside
+		// the sync root), which the client can read directly.
+		return uri
+	}
+
+	// A remote-only file outside every synced tree (e.g. cargo registry or
+	// toolchain sources); point the client at our content provider.
+	parsed.Scheme = graftURIScheme
+	parsed.Host = args.ConnectionName
+	parsed.Path = decorateRemotePathSegment(parsed.Path, args.ConnectionName)
+
+	return parsed.String()
+}
+
+func (args lspRewriterArgs) remotePath(path string) (string, bool) {
+	return remapPath(path, args.Remappings, (*graftv1.PathRemapping).GetFromPrefix, (*graftv1.PathRemapping).GetToPrefix)
+}
+
+func (args lspRewriterArgs) localPath(path string) (string, bool) {
+	return remapPath(path, args.Remappings, (*graftv1.PathRemapping).GetToPrefix, (*graftv1.PathRemapping).GetFromPrefix)
+}
+
+// remapPath moves a path from under one side's prefix to under the other's,
+// using the most specific remapping that contains it.
+func remapPath(path string, remappings []*graftv1.PathRemapping, from, to func(*graftv1.PathRemapping) string) (string, bool) {
+	var (
+		remapped string
+		longest  = -1
+	)
+
+	for _, remapping := range remappings {
+		prefix := strings.TrimSuffix(from(remapping), "/")
+
+		if after, ok := hasPathPrefix(path, prefix); ok && len(prefix) > longest {
+			longest = len(prefix)
+			remapped = filepath.Join(to(remapping), after)
+		}
+	}
+
+	return remapped, longest >= 0
 }
 
 // injectTextDocumentContentCapability advertises that this proxy serves read-only
@@ -717,12 +647,6 @@ func connectionNameIsURIHostSafe(name string) bool {
 	}
 
 	return strings.EqualFold(parsed.Host, name)
-}
-
-// pathBoundaryOK reports whether a prefix match ended on a path boundary,
-// preventing /a/bc from matching the prefix /a/b.
-func pathBoundaryOK(rest string) bool {
-	return rest == "" || strings.HasPrefix(rest, "/")
 }
 
 // decorateRemotePathSegment marks the file name of a minted graft URI with the
@@ -829,13 +753,17 @@ func ExecLocalLSP(executable string) error {
 }
 
 type lspRewriterArgs struct {
-	Executable     string
 	ConnectionName string
 	// ClientSupportsContent is set once the client's initialize request declares
 	// the workspace.textDocumentContent capability; graft URIs are only minted
 	// for clients that can fetch their content.
 	ClientSupportsContent *atomic.Bool
 	Remappings            []*graftv1.PathRemapping
+}
+
+// canServeContent reports whether the client can open remote-only files through us.
+func (args lspRewriterArgs) canServeContent() bool {
+	return args.ConnectionName != "" && args.ClientSupportsContent != nil && args.ClientSupportsContent.Load()
 }
 
 // remoteReadCommand builds the graft run invocation (argv, then stdin payload)

@@ -303,6 +303,7 @@ This direction matters when reasoning about a compromised remote. If the remote 
 - A `WatchPorts` server stream can report ports that are not actually listening, which causes the local daemon to open local listeners and relay accepted traffic to an attacker-chosen target on the remote.
 - `ForwardPort`, `RunCommand`, and other streaming responses carry payloads that reach the local daemon's parsing and handling code; a bug there is reachable from the remote.
 - `SyncFilesToConnectionProtocol` tunnels mutagen's sync protocol, so compromise of that stream is equivalent to compromise of the mutagen peer on the local side, with the same ability to write files within the configured sync roots.
+- A language server that `graft lsp` runs on the remote talks to the local editor. Graft passes its edits on, also for local files outside the synced directories, and what happens then is up to the editor. Run `graft lsp` only with a remote that you trust to edit your local files.
 
 The blast radius is bounded by what the local daemon does with remote responses. A compromised remote cannot run arbitrary commands on the local machine.
 
