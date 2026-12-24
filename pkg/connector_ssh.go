@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -12,10 +13,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/bramvdbogaerde/go-scp"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"google.golang.org/grpc"
@@ -28,6 +29,14 @@ const (
 
 	// defaultAgentTimeout is generous for an agent that lists its keys from memory.
 	defaultAgentTimeout = 5 * time.Second
+
+	// sshPingInterval is how often the server is asked for a reply, so that a live connection
+	// always has something to receive.
+	sshPingInterval = 10 * time.Second
+
+	// sshSilenceLimit is how long a connection may receive nothing before it is closed. A network
+	// stall shorter than this does not end the file syncs and commands on the connection.
+	sshSilenceLimit = 30 * time.Second
 )
 
 type sshConnectorFactory struct {
@@ -213,7 +222,9 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 		sshConn.Close()
 	})
 
-	sshClientConn, chans, reqs, err := ssh.NewClientConn(sshConn, resolvedDestination, clientConfig)
+	watchedConn := newReceiveWatchedConn(sshConn)
+
+	sshClientConn, chans, reqs, err := ssh.NewClientConn(watchedConn, resolvedDestination, clientConfig)
 	if !stopCloseOnDone() {
 		err = context.Cause(initCtx)
 	}
@@ -242,6 +253,7 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 	}
 
 	client := ssh.NewClient(sshClientConn, chans, reqs)
+	go closeWhenSilent(logger, client, watchedConn)
 
 	conn.sshClientMu.Lock()
 	previousClient := conn.sshClient
@@ -270,6 +282,76 @@ func (conn *sshConnector) ConnectAs(requested, agreedKey string) error {
 	return nil
 }
 
+// receiveWatchedConn is a net.Conn that records when it last received data.
+type receiveWatchedConn struct {
+	net.Conn
+
+	openedAt time.Time
+	// receivedAfter is the time from openedAt to the last receive, in nanoseconds.
+	receivedAfter atomic.Int64
+}
+
+func newReceiveWatchedConn(conn net.Conn) *receiveWatchedConn {
+	return &receiveWatchedConn{Conn: conn, openedAt: time.Now()}
+}
+
+func (c *receiveWatchedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.receivedAfter.Store(int64(time.Since(c.openedAt)))
+	}
+
+	return n, err //nolint:wrapcheck // the ssh package compares it to io.EOF
+}
+
+// silence returns how long ago the connection last received data.
+func (c *receiveWatchedConn) silence() time.Duration {
+	return time.Since(c.openedAt) - time.Duration(c.receivedAfter.Load())
+}
+
+// closeWhenSilent pings the server and closes conn once it has received nothing for
+// sshSilenceLimit, which ends everything that waits on client. Any received data counts, because a
+// ping can queue behind megabytes of file sync on a slow link. It returns when client is closed.
+func closeWhenSilent(logger *slog.Logger, client *ssh.Client, conn *receiveWatchedConn) {
+	closed := make(chan struct{})
+
+	go func() {
+		defer close(closed)
+
+		client.Wait() //nolint:errcheck // only the end matters
+	}()
+
+	go func() {
+		for {
+			if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+				return
+			}
+
+			select {
+			case <-closed:
+				return
+			case <-time.After(sshPingInterval):
+			}
+		}
+	}()
+
+	for {
+		remaining := sshSilenceLimit - conn.silence()
+		if remaining <= 0 {
+			logger.Warn("closing SSH connection that stopped receiving data", "silence", conn.silence().String())
+			conn.Close()
+
+			return
+		}
+
+		select {
+		case <-closed:
+			return
+		case <-time.After(remaining):
+		}
+	}
+}
+
 // untilDone returns what call returns, or the context's error if ctx ends first. The call then goes on until it
 // returns by itself, which for one on an SSH client is at the latest when the client is closed.
 func untilDone[T any](ctx context.Context, call func() (T, error)) (T, error) {
@@ -295,7 +377,8 @@ func untilDone[T any](ctx context.Context, call func() (T, error)) (T, error) {
 	}
 }
 
-// CopyFile copies over graft and starts it up as a daemon.
+// CopyFile copies localPath to remotePath with the given octal permissions. The file appears at
+// remotePath only once all of it has arrived.
 func (conn *sshConnector) CopyFile(
 	ctx context.Context,
 	localPath string,
@@ -306,30 +389,53 @@ func (conn *sshConnector) CopyFile(
 	sshClient := conn.sshClient
 	conn.sshClientMu.Unlock()
 
+	if sshClient == nil {
+		return errors.New("not connected to remote")
+	}
+
 	pathFile, err := os.Open(localPath)
 	if err != nil {
 		slog.ErrorContext(ctx, "error opening file", "error", err)
 
 		return errors.Wrap(err)
 	}
+	defer pathFile.Close()
 
-	scpClient, err := scp.NewClientBySSH(sshClient)
+	info, err := pathFile.Stat()
 	if err != nil {
-		slog.ErrorContext(ctx, "error making scp client", "error", err)
-
 		return errors.Wrap(err)
 	}
-	defer scpClient.Close()
 
-	slog.DebugContext(ctx, "copying file to remote via SCP", "local_path", localPath, "remote_path", remotePath)
+	sess, err := untilDone(ctx, sshClient.NewSession)
+	if err != nil {
+		return errors.WrapPrefix(err, "error creating SSH session to copy file")
+	}
+	defer sess.Close()
 
-	if copyErr := scpClient.CopyFile(ctx, pathFile, remotePath, "0"+permissions); copyErr != nil {
-		slog.ErrorContext(ctx, "error copying file", "error", copyErr)
+	slog.DebugContext(ctx, "copying file to remote", "local_path", localPath, "remote_path", remotePath)
 
-		return errors.Wrap(copyErr)
+	sess.Stdin = pathFile
+
+	output, err := untilDone(ctx, func() ([]byte, error) {
+		return sess.CombinedOutput(receiveFileCommand(remotePath, permissions, info.Size()))
+	})
+	if err != nil {
+		slog.ErrorContext(ctx, "error copying file", "error", err, "output", string(output))
+
+		return errors.WrapSuffix(err, string(output))
 	}
 
 	return nil
+}
+
+// receiveFileCommand returns the shell command that writes its stdin to remotePath. It fails and
+// leaves remotePath alone unless it receives exactly size bytes, since a lost connection looks like
+// the end of the file.
+func receiveFileCommand(remotePath, permissions string, size int64) string {
+	const script = `umask 077 && cat > "$1.partial" && test "$(wc -c < "$1.partial")" -eq "$3" && ` +
+		`chmod -- "$2" "$1.partial" && mv -f -- "$1.partial" "$1"`
+
+	return fmt.Sprintf("sh -c %s sh %s %s %d", quoteForShell(script), quoteForShell(remotePath), permissions, size)
 }
 
 // ConnectToRemoteDaemon attempts to establish a unix domain socket based gRPC connection to the daemon in the container.
@@ -346,9 +452,7 @@ func (conn *sshConnector) ConnectToRemoteDaemon(
 		return nil, false, errors.New("not connected to remote")
 	}
 
-	const tempDialTimeout = 3 * time.Second
-
-	tempDialCtx, cancelTempDial := context.WithTimeout(ctx, tempDialTimeout)
+	tempDialCtx, cancelTempDial := context.WithTimeout(ctx, daemonAnswerTimeout)
 	defer cancelTempDial()
 
 	const maxInitRemoteSocketAttempts = 5

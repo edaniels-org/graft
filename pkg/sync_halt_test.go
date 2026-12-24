@@ -1,0 +1,263 @@
+package graft
+
+import (
+	"context"
+	"io/fs"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mutagen-io/mutagen/pkg/selection"
+	"go.viam.com/test"
+
+	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
+)
+
+// testContainerConnector is a docker connector with this host as its container.
+type testContainerConnector struct {
+	*localHostConnector
+
+	id string
+	// nextID is the ID of the container that the next InitializeRemote makes, if set.
+	nextID string
+}
+
+func (c *testContainerConnector) Destination() string { return "docker://" + c.id + "?imageTag=i" }
+
+func (c *testContainerConnector) InitializeRemote(context.Context) (bool, error) {
+	if c.nextID == "" {
+		return true, nil
+	}
+
+	c.id, c.nextID = c.nextID, ""
+
+	return false, nil
+}
+
+// syncTest is a saved connection to a container that syncs localDir with remoteDir.
+type syncTest struct {
+	srv                 *Server
+	connector           *testContainerConnector
+	localDir, remoteDir string
+}
+
+// newSyncTest returns a syncTest whose files, by path, are on both sides.
+func newSyncTest(t *testing.T, files map[string]string) *syncTest {
+	t.Helper()
+	useTestStateHome(t)
+
+	savedBuildVersion, savedOurVersion := buildVersion, ourVersion
+
+	t.Cleanup(func() { buildVersion, ourVersion = savedBuildVersion, savedOurVersion })
+
+	buildVersion = "v1.0.0-test"
+	ourVersion = BuildVersion()
+
+	host := newLocalHostConnector(t)
+	_, _, host.stopDaemon = runTestRemoteDaemon(t)
+	writeTestBinary(workingBinary, 0o700)(t, host.binaryPath())
+
+	// The local server comes last because the one that was made last handles the sync protocol. It finds its state where
+	// the remote one has its own.
+	srv, err := NewServer(&RootConfig{Connections: []ConnectionConfig{{Name: "box", Destination: "docker://old?imageTag=i"}}},
+		ServerRoleLocal, filepath.Join(t.TempDir(), "config.yml"), false, &BufferedLineWriter{MaxLines: 10}, "", slog.LevelDebug)
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(srv.synchronizationManager.Shutdown)
+	t.Cleanup(srv.connMgr.Close)
+
+	st := &syncTest{srv, &testContainerConnector{localHostConnector: host, id: "old"}, t.TempDir(), filepath.Join(host.home, "synced")}
+	srv.connMgr.RegisterConnectorFactory(dockerSchemeName, &fakeConnectorFactory{connector: st.connector})
+
+	writeFiles(t, st.localDir, files)
+	st.connect(t)
+	test.That(t, st.sync(t, false), test.ShouldBeNil)
+	st.waitForFiles(t, files)
+
+	return st
+}
+
+// connect connects the way a daemon does when it starts.
+func (st *syncTest) connect(t *testing.T) {
+	t.Helper()
+
+	st.srv.connectSavedConnections(t.Context(), st.srv.registerSavedConnections(t.Context()))
+}
+
+func (st *syncTest) disconnect(t *testing.T) {
+	t.Helper()
+	test.That(t, st.srv.connMgr.Remove(t.Context(), "box"), test.ShouldBeNil)
+}
+
+// sync does what graft sync does.
+func (st *syncTest) sync(t *testing.T, discardHistory bool) error {
+	t.Helper()
+
+	_, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+		ToConnectionName: "box", SourceDir: st.localDir, DestDir: st.remoteDir, DiscardHistory: discardHistory,
+	})
+
+	return err
+}
+
+// waitForFiles waits until both sides have exactly these files, by path.
+func (st *syncTest) waitForFiles(t *testing.T, want map[string]string) {
+	t.Helper()
+
+	for _, dir := range []string{st.localDir, st.remoteDir} {
+		test.That(t, waitFor(t, func() bool { return maps.Equal(readFiles(t, dir), want) }), test.ShouldBeNil)
+	}
+}
+
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+
+	for path, content := range files {
+		path = filepath.Join(dir, path)
+		test.That(t, os.MkdirAll(filepath.Dir(path), 0o700), test.ShouldBeNil)
+		test.That(t, os.WriteFile(path, []byte(content), 0o600), test.ShouldBeNil)
+	}
+}
+
+// readFiles returns the files below dir, by path.
+func readFiles(t *testing.T, dir string) map[string]string {
+	t.Helper()
+
+	files := map[string]string{}
+
+	test.That(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil //nolint:nilerr // files come and go while a sync runs
+		}
+
+		content, err := os.ReadFile(path)
+		if err == nil {
+			files[strings.TrimPrefix(path, dir+"/")] = string(content)
+		}
+
+		return nil
+	}), test.ShouldBeNil)
+
+	return files
+}
+
+func TestLocalFilesWinInNewContainer(t *testing.T) {
+	for _, files := range []map[string]string{{"a": "local"}, {"a": "local", "b": "local", "c/d": "local"}} {
+		st := newSyncTest(t, files)
+
+		st.disconnect(t)
+		test.That(t, os.RemoveAll(st.remoteDir), test.ShouldBeNil)
+		writeFiles(t, st.remoteDir, map[string]string{"a": "image", "README": "image"})
+		st.connector.nextID = "new"
+		st.connect(t)
+
+		files["README"] = "image"
+		st.waitForFiles(t, files)
+
+		// The container is not new any more, so a file that is deleted while disconnected stays deleted.
+		st.disconnect(t)
+		test.That(t, os.Remove(filepath.Join(st.localDir, "README")), test.ShouldBeNil)
+		st.connect(t)
+		delete(files, "README")
+		st.waitForFiles(t, files)
+	}
+}
+
+func TestSyncHaltsWhenRemoteLosesFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		files      map[string]string
+		left       map[string]string // what the remote directory has instead
+		leftIsFile bool
+		leftIsLink bool
+		connected  bool // while the files get lost
+		wantErr    string
+	}{
+		{name: "one file", files: map[string]string{"a": "1"}, wantErr: "has none of the files that were synced"},
+		{name: "several", files: map[string]string{"a": "1", "b": "1"}, wantErr: "has none of the files that were synced"},
+		{
+			name: "ignored files left", files: map[string]string{"a": "1", "b": "1"}, left: map[string]string{".git/HEAD": ""},
+			wantErr: "has none of the files that were synced",
+		},
+		{
+			name: "another file instead", files: map[string]string{"a": "1", "b": "1"}, left: map[string]string{"build.log": ""},
+			wantErr: "has none of the files that were synced",
+		},
+		{name: "directory gone while connected", files: map[string]string{"a": "1", "b": "1"}, connected: true, wantErr: "is missing"},
+		{name: "file instead", files: map[string]string{"a": "1"}, leftIsFile: true, wantErr: "if a file is there now, move it away"},
+		{
+			name: "file instead while connected", files: map[string]string{"a": "1"}, leftIsFile: true, connected: true,
+			wantErr: "is not a directory any more",
+		},
+		{
+			name: "link instead", files: map[string]string{"a": "1"}, leftIsLink: true,
+			wantErr: "too many levels of symbolic links",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newSyncTest(t, tc.files)
+			aside := st.remoteDir + " aside"
+
+			lose := func() {
+				test.That(t, os.Rename(st.remoteDir, aside), test.ShouldBeNil)
+
+				switch {
+				case tc.leftIsFile:
+					test.That(t, os.WriteFile(st.remoteDir, nil, 0o600), test.ShouldBeNil)
+				case tc.leftIsLink:
+					test.That(t, os.Symlink(t.TempDir(), st.remoteDir), test.ShouldBeNil)
+				default:
+					writeFiles(t, st.remoteDir, tc.left)
+				}
+			}
+
+			if tc.connected {
+				lose()
+				test.That(t, waitFor(t, func() bool {
+					_, states, err := st.srv.synchronizationManager.List(t.Context(), &selection.Selection{All: true}, 0)
+					test.That(t, err, test.ShouldBeNil)
+
+					return haltReason(states[0]) != ""
+				}), test.ShouldBeNil)
+			} else {
+				st.disconnect(t)
+				lose()
+				st.connect(t)
+			}
+
+			err := st.sync(t, false)
+			test.That(t, err, test.ShouldNotBeNil)
+			test.That(t, err.Error(), test.ShouldContainSubstring, tc.wantErr)
+			test.That(t, err.Error(), test.ShouldContainSubstring, "remote directory "+st.remoteDir)
+			test.That(t, readFiles(t, st.localDir), test.ShouldResemble, tc.files)
+
+			// The files are back and one was edited there. That edit is newer than the local file.
+			test.That(t, os.RemoveAll(st.remoteDir), test.ShouldBeNil)
+			test.That(t, os.Rename(aside, st.remoteDir), test.ShouldBeNil)
+			writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+			test.That(t, st.sync(t, false), test.ShouldBeNil)
+
+			tc.files["a"] = "2"
+			st.waitForFiles(t, tc.files)
+
+			// They are lost for good.
+			st.disconnect(t)
+			lose()
+			st.connect(t)
+
+			if tc.leftIsFile || tc.leftIsLink {
+				test.That(t, st.sync(t, true), test.ShouldNotBeNil)
+				test.That(t, os.Remove(st.remoteDir), test.ShouldBeNil)
+			}
+
+			test.That(t, st.sync(t, true), test.ShouldBeNil)
+			test.That(t, waitFor(t, func() bool { return readFiles(t, st.remoteDir)["a"] == "2" }), test.ShouldBeNil)
+
+			local := readFiles(t, st.localDir)
+			delete(local, "build.log") // may have been copied from the remote by now
+			test.That(t, local, test.ShouldResemble, tc.files)
+		})
+	}
+}

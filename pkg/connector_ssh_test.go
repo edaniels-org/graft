@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -395,6 +397,60 @@ func TestSSHInitializeEndsWithContext(t *testing.T) {
 	})
 }
 
+// serveSSHCommands runs every command a client sends in a shell, as sshd does.
+func serveSSHCommands(t *testing.T) *sshConnector {
+	t.Helper()
+
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	test.That(t, err, test.ShouldBeNil)
+
+	signer, err := ssh.NewSignerFromKey(key)
+	test.That(t, err, test.ShouldBeNil)
+
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+
+	conn := sshConnectorTo(t, serveConns(t, "tcp", "127.0.0.1:0", func(netConn net.Conn) {
+		_, sessions, requests, serveErr := ssh.NewServerConn(netConn, config)
+		if serveErr != nil {
+			return
+		}
+
+		go ssh.DiscardRequests(requests)
+
+		for session := range sessions {
+			//nolint:errcheck // the client side reports the outcome
+			channel, channelRequests, _ := session.Accept()
+
+			for request := range channelRequests {
+				var command struct{ Text string }
+
+				//nolint:errcheck // the client side reports the outcome
+				ssh.Unmarshal(request.Payload, &command)
+				request.Reply(true, nil) //nolint:errcheck
+
+				shell := exec.Command("bash", "-c", command.Text) //nolint:gosec,noctx
+				shell.Stdin, shell.Stdout, shell.Stderr = channel, channel, channel.Stderr()
+
+				var status struct{ Code uint32 }
+				if shell.Run() != nil {
+					status.Code = 1
+				}
+
+				channel.SendRequest("exit-status", false, ssh.Marshal(status)) //nolint:errcheck
+				channel.Close()
+			}
+		}
+	}))
+	conn.scheme.staticSigners = []ssh.Signer{signer}
+	writeKnownHosts(t, knownhosts.Line([]string{conn.destURL.Host}, signer.PublicKey()))
+
+	_, err = conn.InitializeRemote(t.Context())
+	test.That(t, err, test.ShouldBeNil)
+
+	return conn
+}
+
 // A server that never answers would otherwise keep graft connect, and with it the lock of the daemon, forever.
 func TestSSHCommandEndsWithContext(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "")
@@ -456,4 +512,41 @@ func TestSSHCommandEndsWithContext(t *testing.T) {
 			test.That(t, conn.Close(), test.ShouldBeNil)
 		})
 	}
+}
+
+func TestSSHCopyFileTakesRemotePathLiterally(t *testing.T) {
+	conn := serveSSHCommands(t)
+
+	source := filepath.Join(t.TempDir(), "source")
+	test.That(t, os.WriteFile(source, []byte("contents"), 0o600), test.ShouldBeNil)
+
+	for _, dir := range []string{"$(echo x)", "`echo x`", "$HOME", `a "b" 'c' \d`, "-tab\tnewline\n*"} {
+		t.Run(dir, func(t *testing.T) {
+			remotePath := filepath.Join(t.TempDir(), dir, "graft")
+			test.That(t, os.Mkdir(filepath.Dir(remotePath), 0o700), test.ShouldBeNil)
+
+			test.That(t, conn.CopyFile(t.Context(), source, remotePath, "700"), test.ShouldBeNil)
+
+			copied, err := os.ReadFile(remotePath)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, string(copied), test.ShouldEqual, "contents")
+
+			info, err := os.Stat(remotePath)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, info.Mode().Perm(), test.ShouldEqual, os.FileMode(0o700))
+		})
+	}
+}
+
+func TestReceiveFileCommandKeepsFileWhenCopyIsCutShort(t *testing.T) {
+	remotePath := filepath.Join(t.TempDir(), "graft")
+	test.That(t, os.WriteFile(remotePath, []byte("old"), 0o600), test.ShouldBeNil)
+
+	receive := exec.CommandContext(t.Context(), "bash", "-c", receiveFileCommand(remotePath, "700", 100)) //nolint:gosec
+	receive.Stdin = strings.NewReader("only part of the new file")
+	test.That(t, receive.Run(), test.ShouldNotBeNil)
+
+	kept, err := os.ReadFile(remotePath)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(kept), test.ShouldEqual, "old")
 }

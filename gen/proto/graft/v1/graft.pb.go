@@ -2457,9 +2457,12 @@ type SyncFilesToConnectionRequest struct {
 	// Gitignore-style patterns for content that must sync even though
 	// .gitignore excludes it (e.g. generated protobufs): gitignored for git,
 	// still synced by graft. Applied as "!" negations over the derived ignores.
-	SyncInclude   []string `protobuf:"bytes,7,rep,name=sync_include,json=syncInclude,proto3" json:"sync_include,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SyncInclude []string `protobuf:"bytes,7,rep,name=sync_include,json=syncInclude,proto3" json:"sync_include,omitempty"`
+	// Forget what both sides had in common, so that each gets the files that
+	// only the other has. Where a file differs, the local one wins.
+	DiscardHistory bool `protobuf:"varint,8,opt,name=discard_history,json=discardHistory,proto3" json:"discard_history,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SyncFilesToConnectionRequest) Reset() {
@@ -2541,14 +2544,22 @@ func (x *SyncFilesToConnectionRequest) GetSyncInclude() []string {
 	return nil
 }
 
+func (x *SyncFilesToConnectionRequest) GetDiscardHistory() bool {
+	if x != nil {
+		return x.DiscardHistory
+	}
+	return false
+}
+
 type SyncFilesToConnectionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Human-readable warnings about the synchronization the CLI should surface
 	// to the user, e.g. a syncInclude pattern that is shadowed by a
 	// directory-level ignore and so will not take effect.
-	Warnings      []string `protobuf:"bytes,1,rep,name=warnings,proto3" json:"warnings,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Warnings         []string `protobuf:"bytes,1,rep,name=warnings,proto3" json:"warnings,omitempty"`
+	HistoryDiscarded bool     `protobuf:"varint,2,opt,name=history_discarded,json=historyDiscarded,proto3" json:"history_discarded,omitempty"` // false from a daemon that does not know discard_history
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SyncFilesToConnectionResponse) Reset() {
@@ -2586,6 +2597,13 @@ func (x *SyncFilesToConnectionResponse) GetWarnings() []string {
 		return x.Warnings
 	}
 	return nil
+}
+
+func (x *SyncFilesToConnectionResponse) GetHistoryDiscarded() bool {
+	if x != nil {
+		return x.HistoryDiscarded
+	}
+	return false
 }
 
 type SyncFilesToConnectionProtocolRequest struct {
@@ -5688,7 +5706,7 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	" SetConnectionForwardAgentRequest\x12'\n" +
 	"\x0fconnection_name\x18\x01 \x01(\tR\x0econnectionName\x12\x18\n" +
 	"\aenabled\x18\x02 \x01(\bR\aenabled\"#\n" +
-	"!SetConnectionForwardAgentResponse\"\xa6\x02\n" +
+	"!SetConnectionForwardAgentResponse\"\xcf\x02\n" +
 	"\x1cSyncFilesToConnectionRequest\x12\x1d\n" +
 	"\n" +
 	"source_dir\x18\x01 \x01(\tR\tsourceDir\x12\x19\n" +
@@ -5697,9 +5715,11 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\bsync_git\x18\x04 \x01(\bR\asyncGit\x12*\n" +
 	"\x11default_file_mode\x18\x05 \x01(\tR\x0fdefaultFileMode\x124\n" +
 	"\x16default_directory_mode\x18\x06 \x01(\tR\x14defaultDirectoryMode\x12!\n" +
-	"\fsync_include\x18\a \x03(\tR\vsyncInclude\";\n" +
+	"\fsync_include\x18\a \x03(\tR\vsyncInclude\x12'\n" +
+	"\x0fdiscard_history\x18\b \x01(\bR\x0ediscardHistory\"h\n" +
 	"\x1dSyncFilesToConnectionResponse\x12\x1a\n" +
-	"\bwarnings\x18\x01 \x03(\tR\bwarnings\":\n" +
+	"\bwarnings\x18\x01 \x03(\tR\bwarnings\x12+\n" +
+	"\x11history_discarded\x18\x02 \x01(\bR\x10historyDiscarded\":\n" +
 	"$SyncFilesToConnectionProtocolRequest\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\";\n" +
 	"%SyncFilesToConnectionProtocolResponse\x12\x12\n" +

@@ -599,6 +599,9 @@ type SyncParams struct {
 	// exists.
 	DefaultFileMode      string
 	DefaultDirectoryMode string
+	// DiscardHistory makes the sync forget what both sides had in common, so
+	// that each gets the files that only the other has.
+	DiscardHistory bool
 }
 
 // Sync sets up bidi file sync between the source directory and a connection.
@@ -613,9 +616,15 @@ func (client *LocalClient) Sync(ctx context.Context, params SyncParams) error {
 		SyncInclude:          params.SyncInclude,
 		DefaultFileMode:      params.DefaultFileMode,
 		DefaultDirectoryMode: params.DefaultDirectoryMode,
+		DiscardHistory:       params.DiscardHistory,
 	})
 	if err != nil {
 		return client.handleError(err)
+	}
+
+	if params.DiscardHistory && !resp.GetHistoryDiscarded() {
+		return client.handleError(errors.New(
+			"the history was not discarded, because the local daemon needs an update for this; run 'graft daemon restart'"))
 	}
 
 	for _, warning := range resp.GetWarnings() {

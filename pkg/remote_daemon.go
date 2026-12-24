@@ -58,6 +58,11 @@ type remoteDaemon struct {
 	runCtx context.Context
 	// beforeConnect, if set, runs before each attempt to reach the remote, which is not made if it fails.
 	beforeConnect func(ctx context.Context) error
+	// afterNewContainer, if set, runs once the connector has made a container and before anything uses it. The
+	// container counts as new until it succeeds.
+	afterNewContainer func(ctx context.Context) error
+	// knownDestination is the connector's destination, which for docker has the ID of the last container that is not new.
+	knownDestination string
 
 	mu                sync.Mutex
 	state             ConnectionState
@@ -65,6 +70,7 @@ type remoteDaemon struct {
 	closed            bool
 	reconnecting      bool
 	attempting        chan struct{} // holds an element while retry runs
+	checkPending      atomic.Bool   // set while a health check or the reconnect it caused is running
 	remoteConn        RemoteDaemonConnection
 	homeDir           string
 	remoteSocketPath  string
@@ -116,6 +122,8 @@ func newRemoteDaemon(connector RemoteConnector, logLevel slog.Level) *remoteDaem
 		portForwards:  map[string]*activePortForward{},
 		explicitPorts: map[string]PortForwardSpec{},
 		attempting:    make(chan struct{}, 1),
+
+		knownDestination: connector.Destination(),
 	}
 	d.availableCommands.Store(&[]string{})
 	d.availableCommandsByDirectory.Store(&map[string][]string{})
@@ -422,7 +430,8 @@ func (d *remoteDaemon) Initialize(ctx context.Context, afterTransport func() err
 	panic("unreachable")
 }
 
-// initializeRemote connects to the remote, unless the connections that share the daemon do not agree on how.
+// initializeRemote connects to the remote, unless the connections that share the daemon do not agree on how. It returns
+// true if the remote existed before the call.
 func (d *remoteDaemon) initializeRemote(ctx context.Context) (bool, error) {
 	if d.beforeConnect != nil {
 		if err := d.beforeConnect(ctx); err != nil {
@@ -430,7 +439,22 @@ func (d *remoteDaemon) initializeRemote(ctx context.Context) (bool, error) {
 		}
 	}
 
-	return d.connector.InitializeRemote(ctx) //nolint:wrapcheck // the callers do
+	existed, err := d.connector.InitializeRemote(ctx)
+	if err != nil {
+		return existed, err //nolint:wrapcheck // the callers do
+	}
+
+	// The ID in the destination of a docker connector changes only when it makes a container.
+	destination := d.connector.Destination()
+	if d.afterNewContainer != nil && destination != d.knownDestination && strings.HasPrefix(destination, dockerSchemeName+"://") {
+		if err := d.afterNewContainer(ctx); err != nil {
+			return existed, err
+		}
+
+		d.knownDestination = destination
+	}
+
+	return existed, nil
 }
 
 // doInitialize performs the actual initialization: transport setup, optional
@@ -722,9 +746,7 @@ func (d *remoteDaemon) startExistingDaemon(
 
 // checkReinstallNeeded returns whether the daemon should be reinstalled.
 func (d *remoteDaemon) checkReinstallNeeded(ctx context.Context, candRemoteConn RemoteDaemonConnection) (bool, error) {
-	const tempDialTimeout = 3 * time.Second
-
-	tempDialCtx, cancelTempDial := context.WithTimeout(ctx, tempDialTimeout)
+	tempDialCtx, cancelTempDial := context.WithTimeout(ctx, daemonAnswerTimeout)
 	defer cancelTempDial()
 
 	remClient := graftv1.NewGraftServiceClient(candRemoteConn.ClientConn())
@@ -846,6 +868,17 @@ func (d *remoteDaemon) startDaemon(ctx context.Context, daemonPath string) error
 }
 
 const (
+	// healthCheckTimeout is how long a remote daemon gets to answer a health check. The answer
+	// can queue behind megabytes of file sync on a slow link.
+	healthCheckTimeout = 60 * time.Second
+
+	// healthCheckWait is how long one health check holds up the checks of other daemons.
+	healthCheckWait = 5 * time.Second
+
+	// daemonAnswerTimeout is how long a remote daemon gets to answer on a new connection before
+	// it is replaced.
+	daemonAnswerTimeout = 15 * time.Second
+
 	reconnectInitialBackoff = time.Second
 	reconnectMaxBackoff     = 30 * time.Second
 )

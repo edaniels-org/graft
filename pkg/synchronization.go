@@ -338,9 +338,12 @@ func syncModesConfiguration(
 // untouched: they may deliberately carry other modes (a 0700 home directory,
 // a setgid shared tree) or be owned by another user, where a chmod would
 // fail the whole establishment. The chmod applies only to the root itself;
-// intermediate directories mkdir -p creates keep the remote umask.
+// intermediate directories mkdir -p creates keep the remote umask. Any login
+// shell can run the command, fish included.
 func makeSyncRootCommand(remotePath string, dirMode uint32) string {
-	return fmt.Sprintf("test -d %[1]s || (mkdir -p %[1]s && chmod %[2]o %[1]s)", QuotePathForShell(remotePath), dirMode)
+	const script = `test -d "$1" || { mkdir -p "$1" && chmod "$2" "$1"; }`
+
+	return fmt.Sprintf("sh -c %s sh %s %o", quoteForShell(script), QuotePathForShell(remotePath), dirMode)
 }
 
 // syncBetaConfiguration returns the beta (remote) endpoint configuration for
@@ -510,7 +513,7 @@ func (handler *mutagenSyncProtocolHandler) Connect(
 		return nil, errors.Wrap(err)
 	}
 
-	return endpoint, nil
+	return &remoteSyncEndpoint{Endpoint: endpoint}, nil
 }
 
 type binaryDataMessage interface {

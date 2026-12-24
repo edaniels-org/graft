@@ -11,12 +11,27 @@ var (
 	syncDestDir string
 	syncGit     bool
 	syncInclude []string
+	syncDiscard bool
 )
 
 var syncCmd = &cobra.Command{
 	Use:   "sync [flags] [source]",
 	Short: "Sync files to a remote connection",
-	Args:  cobra.MaximumNArgs(1),
+	Long: "Sync files to a remote connection, in both directions and from then on.\n\n" +
+		"A sync halts, without changing any file, when one side suddenly has none of its\n" +
+		"files. The reason can be a disk that is not mounted. `graft sync` then says which\n" +
+		"side it is. Once the files are back, `graft sync` goes on where it was. To fill\n" +
+		"that side from the other one instead, use --discard-history.\n\n" +
+		"The halt ends when the local daemon restarts. Files that are still missing then\n" +
+		"count as deleted if others are back, and are deleted on the other side too. So to\n" +
+		"restore files by hand, fill another directory and move it into place when it is\n" +
+		"complete.\n\n" +
+		"--discard-history loses the remote version of everything that differs: the remote\n" +
+		"content of a file that both sides have, and all files in a remote directory where\n" +
+		"there is a local file of that name. Files that were deleted on one side only come\n" +
+		"back. Do not use it while a disk is away that will come back: once it is back, its\n" +
+		"files replace newer local ones, and local files that it does not have are deleted.",
+	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx := newClient(cmd.Context(), cmd, args, true)
 		defer client.Close()
@@ -37,6 +52,7 @@ var syncCmd = &cobra.Command{
 			ToConnectionName: toConn,
 			SyncGit:          syncGit,
 			SyncInclude:      syncInclude,
+			DiscardHistory:   syncDiscard,
 		})
 	},
 }
@@ -58,6 +74,8 @@ func init() {
 	// are not split on their commas.
 	syncCmd.Flags().StringArrayVar(&syncInclude, "include-ignored", nil,
 		"Gitignore-style pattern synced bidirectionally even though .gitignore excludes it (repeatable, e.g. '**/*_pb2.py')")
+	syncCmd.Flags().BoolVar(&syncDiscard, "discard-history", false,
+		"Sync as if for the first time: each side gets the files that only the other has, and the remote version is lost where both differ")
 
 	rootCmd.AddCommand(syncCmd)
 }
