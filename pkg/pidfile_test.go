@@ -103,12 +103,23 @@ func TestKillDaemonByPIDFileLiveProcess(t *testing.T) {
 }
 
 func TestKillDaemonByPIDFileStartingProcess(t *testing.T) {
+	threadID := os.Getpid()
+
+	// Only Linux lists threads here.
+	threads, _ := os.ReadDir("/proc/self/task") //nolint:errcheck
+	for _, thread := range threads {
+		if id, err := strconv.Atoi(thread.Name()); err == nil && id != os.Getpid() {
+			threadID = id
+		}
+	}
+
 	for _, tc := range []struct {
 		name string
 		pid  int
 	}{
 		{name: "the starting daemon itself", pid: os.Getpid()},
 		{name: "the process starting the daemon", pid: os.Getppid()},
+		{name: "a thread of the starting daemon", pid: threadID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := processSignal

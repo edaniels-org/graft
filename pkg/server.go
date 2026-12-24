@@ -518,11 +518,32 @@ func (srv *Server) reconcileConnections(ctx context.Context) {
 // Callers are responsible for ensuring conn is in a state where remote calls
 // are safe (typically ConnectionStateConnected).
 func (srv *Server) applyConnectionSpec(ctx context.Context, conn *Connection, conf ConnectionConfig) {
+	srv.saveReplacedContainer(conn, conf)
 	srv.reconcileForwardCommands(ctx, conn, conf)
 	srv.reconcileEnvForward(ctx, conn, conf)
 	srv.reconcileSyncs(ctx, conn, conf)
 	srv.reconcilePortForwards(ctx, conn, conf)
 	srv.reconcileAgentForward(conn, conf)
+}
+
+// saveReplacedContainer saves the destination of a docker connection whose container was gone, so that graft made
+// another one. The saved ID would otherwise stay that of the container that is gone.
+func (srv *Server) saveReplacedContainer(conn *Connection, conf ConnectionConfig) {
+	destination := conn.lockedDaemon().Destination()
+	if !strings.HasPrefix(conf.Destination, dockerSchemeName+"://") || destination == conf.Destination {
+		return
+	}
+
+	srv.serverMu.Lock()
+	defer srv.serverMu.Unlock()
+
+	for idx := range srv.rootConfig.Connections {
+		if saved := &srv.rootConfig.Connections[idx]; saved.Name == conf.Name && saved.Destination == conf.Destination {
+			saved.Destination = destination
+
+			srv.persistConfig()
+		}
+	}
 }
 
 // cloneConnectionConfig returns a copy of conf safe to use after dropping the

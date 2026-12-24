@@ -33,7 +33,7 @@ just protos         # Lint and generate protobuf code (outputs to gen/proto/)
 - `connector_ssh.go`, `connector_docker.go` - Protocol-specific connectors
 - `session_manager.go` - Tracks local sessions by PID
 - `server_grpc_*.go` - gRPC service implementations (command, connection, session, administrative)
-- `running_command.go` - Abstracts local/remote/docker command execution
+- `running_command.go` - Abstracts local/remote command execution
 
 ### Code Style
 - **Formatting**: Never use emdashes. Use regular dashes instead.

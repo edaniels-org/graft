@@ -1,7 +1,6 @@
 package graft
 
 import (
-	"fmt"
 	"io"
 	"log/slog"
 	"net/url"
@@ -79,12 +78,10 @@ func TestCommandStartsInDirectory(t *testing.T) {
 }
 
 func TestSyncRootCommandsWithDirectoryNames(t *testing.T) {
-	// Docker wraps a one-shot command in more shell code than SSH does. The PID it prints first is cut off.
 	runOneShot := func(t *testing.T, command string) string {
 		t.Helper()
 
-		wrapped := "{ " + fmt.Sprintf(dockerWrapper, strings.Join(dockerOneShotArgv(command), " ")) + "} | sed 1d"
-		output, err := exec.CommandContext(t.Context(), "sh", "-c", wrapped).CombinedOutput()
+		output, err := exec.CommandContext(t.Context(), "sh", "-c", command).CombinedOutput()
 		test.That(t, err, test.ShouldBeNil)
 
 		return string(output)

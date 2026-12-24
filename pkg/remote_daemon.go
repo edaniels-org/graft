@@ -423,13 +423,24 @@ func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() e
 	initCtx, cancel := context.WithTimeout(ctx, initializeTimeout)
 	defer cancel()
 
-	_, err := d.connector.InitializeRemote(initCtx)
-	if err != nil {
+	alreadyInit, err := d.connector.InitializeRemote(initCtx)
+
+	// A remote that existed before this call, such as the container of a saved connection, is kept.
+	fail := func() {
 		d.setState(ConnectionStateFailed)
 
-		if deinitErr := d.connector.DeinitializeRemote(ctx); deinitErr != nil {
-			slog.ErrorContext(ctx, "error deinitializing remote", "error", deinitErr)
+		undoInit := d.connector.DeinitializeRemote
+		if alreadyInit {
+			undoInit = func(context.Context) error { return d.connector.Close() }
 		}
+
+		if undoErr := undoInit(ctx); undoErr != nil {
+			slog.ErrorContext(ctx, "error deinitializing remote", "error", undoErr)
+		}
+	}
+
+	if err != nil {
+		fail()
 
 		return errors.Wrap(err)
 	}
@@ -437,11 +448,7 @@ func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() e
 	if afterTransport != nil {
 		if err := afterTransport(); err != nil {
 			if !errors.Is(err, errDaemonSuperseded) {
-				d.setState(ConnectionStateFailed)
-
-				if deinitErr := d.connector.DeinitializeRemote(ctx); deinitErr != nil {
-					slog.ErrorContext(ctx, "error deinitializing remote", "error", deinitErr)
-				}
+				fail()
 			}
 
 			return err
@@ -449,11 +456,7 @@ func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() e
 	}
 
 	if err := d.ensureDaemon(ctx); err != nil {
-		d.setState(ConnectionStateFailed)
-
-		if deinitErr := d.connector.DeinitializeRemote(ctx); deinitErr != nil {
-			slog.ErrorContext(ctx, "error deinitializing remote", "error", deinitErr)
-		}
+		fail()
 
 		return err
 	}
@@ -812,7 +815,9 @@ func (d *remoteDaemon) startDaemon(ctx context.Context, daemonPath string) error
 
 	daemonArgs += " --replace"
 
-	cmd := fmt.Sprintf("GRAFT_LOG_LEVEL=%s bash -ic %s", d.logLevel.String(), quoteForShell(daemonArgs))
+	// The shell is interactive so that the daemon gets the environment that .bashrc sets.
+	cmd := fmt.Sprintf("GRAFT_LOG_LEVEL=%s %s -c %s", d.logLevel.String(), defaultShellPath,
+		quoteForShell("exec $(command -v bash || command -v sh) -ic "+quoteForShell(daemonArgs)))
 	slog.DebugContext(ctx, "starting daemon on remote", "cmd", cmd)
 
 	if _, runErr := d.connector.RunOneShotCommand(ctx, cmd); runErr != nil {
