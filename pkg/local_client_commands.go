@@ -604,9 +604,8 @@ func (client *LocalClient) PrintConnectionAvailableCommands(ctx context.Context,
 	return nil
 }
 
-// ReportCWD notifies the daemon of the most recent current working directory of this session (indentified by PID).
-// TODO(erd): this name makes it seem like you'd get output. maybe updatecwd.
-func (client *LocalClient) ReportCWD(ctx context.Context, pid uint64, cwd string) error {
+// UpdateSessionCWD tells the daemon the current working directory of the session identified by pid.
+func (client *LocalClient) UpdateSessionCWD(ctx context.Context, pid uint64, cwd string) error {
 	if _, err := client.SessionReportCWD(ctx, &graftv1.SessionReportCWDRequest{
 		Pid: pid,
 		Cwd: cwd,
@@ -909,6 +908,8 @@ type RunCommandGRPCClientHandler struct {
 	stderr        io.Writer
 	runningCmd    RunningCommand
 	outputWriters sync.WaitGroup
+	// signalCommand sends the named signal to the command.
+	signalCommand func(ctx context.Context, name string) error
 	// detachKey makes the detach key (see [DetachKeyHelp]) in stdin end the attachment, as
 	// closing the terminal does. Set only when stdin is a terminal in raw mode.
 	detachKey bool
@@ -954,7 +955,7 @@ func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
 		syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP,
 		syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2)
 
-	go forwardSignalsToCommand(ctx, h.runningCmd, sigForwardChan, terminated)
+	go forwardSignalsToCommand(ctx, h.signalCommand, sigForwardChan, terminated)
 
 	stdin := h.stdin
 
@@ -1031,7 +1032,7 @@ func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
 // and hanging up a kept command would defeat its persistence.
 func forwardSignalsToCommand(
 	ctx context.Context,
-	runningCmd RunningCommand,
+	signalCommand func(ctx context.Context, name string) error,
 	sigs <-chan os.Signal,
 	terminated chan<- int,
 ) {
@@ -1043,7 +1044,7 @@ func forwardSignalsToCommand(
 	}
 
 	forward := func(name string) {
-		if err := runningCmd.Signal(name); err != nil {
+		if err := signalCommand(ctx, name); err != nil {
 			slog.DebugContext(ctx, "error forwarding signal", "signal", name, "error", err)
 		}
 	}
@@ -1064,6 +1065,39 @@ func forwardSignalsToCommand(
 		case syscall.SIGHUP:
 			notifyTerminated(129) //nolint:mnd // conventional 128+SIGHUP
 		}
+	}
+}
+
+// commandSignalTimeout bounds how long a signal may take to reach a command by a request of its own.
+const commandSignalTimeout = 5 * time.Second
+
+// commandSignaler returns a func that signals a command by a request of its own. On the command's stream
+// a signal would wait behind stdin that the command does not read. The stream is the fallback, because
+// it keeps the signal until a lost connection to the remote is back.
+func (client *LocalClient) commandSignaler(
+	commandID, connectionName string,
+	runningCmd RunningCommand,
+) func(ctx context.Context, name string) error {
+	return func(ctx context.Context, name string) error {
+		if commandID == "" {
+			return errors.Wrap(runningCmd.Signal(name))
+		}
+
+		// The SIGINT being forwarded has already canceled ctx.
+		killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandSignalTimeout)
+		defer cancel()
+
+		if _, err := client.KillCommand(killCtx, &graftv1.KillCommandRequest{
+			CommandId:      commandID,
+			ConnectionName: connectionName,
+			Signal:         name,
+		}); err != nil {
+			slog.DebugContext(ctx, "error signaling command; using its stream", "signal", name, "error", err)
+
+			return errors.Wrap(runningCmd.Signal(name))
+		}
+
+		return nil
 	}
 }
 
@@ -1110,8 +1144,8 @@ func (client *LocalClient) runCommand(
 		stdoutIsTerminal = term.IsTerminal(int(f.Fd()))
 	}
 
-	// TODO(erd): we may want to offer an opt-out for this but it
-	// allows for `sudo graft run yum install htop` when not shimmed
+	// A client run as root runs the command as root, so that `sudo graft run yum install htop` works
+	// when sudo is not shimmed.
 	opts.WithSudo = opts.WithSudo || os.Geteuid() == 0
 
 	// Only allocate a pty when both stdin and stdout are terminals.
@@ -1189,9 +1223,6 @@ func (client *LocalClient) runCommand(
 
 	runningCmd := NewRemoteRunningCommand(runClient, started.Started.GetAcceptsStdinEof())
 
-	// TODO(erd): Implement signal forwarding to remote commands.
-	// term shit here
-
 	if stdinFd := int(os.Stdin.Fd()); allocatePty {
 		oldState, err := term.MakeRaw(stdinFd)
 		if err != nil {
@@ -1212,6 +1243,8 @@ func (client *LocalClient) runCommand(
 		stderr:     os.Stderr,
 		runningCmd: runningCmd,
 		detachKey:  allocatePty,
+		signalCommand: client.commandSignaler(
+			started.Started.GetCommandId(), started.Started.GetConnectionName(), runningCmd),
 	}
 
 	code, handleErr := handler.Handle(ctx)
@@ -1229,15 +1262,13 @@ func (client *LocalClient) runCommand(
 
 // ForwardCommands updates the commands to forward for the connection associated with the connection name.
 func (client *LocalClient) ForwardCommands(ctx context.Context, commands []string, connectionName string, withPrefix bool) error {
-	commandsToFwd := checkForwardCommands(commands, withPrefix, connectionName)
-	if len(commandsToFwd) == 0 {
+	if len(commands) == 0 {
 		return nil
 	}
 
 	if _, err := client.UpdateConnectionForwardCommands(ctx, &graftv1.UpdateConnectionForwardCommandsRequest{
 		ConnectionName: connectionName,
-		Commands:       commandsToFwd,
-		// TODO(erd): why do we forward these and then also have the prefix bool still? bug?
+		Commands:       commands,
 		PrefixCommands: withPrefix,
 	}); err != nil {
 		return client.handleError(err)
@@ -1575,40 +1606,6 @@ func (client *LocalClient) DumpLogs(ctx context.Context, connectionName string) 
 	fmt.Fprintf(client.outWriter, "STDERR:\n %s\n\n", resp.GetStderr())
 
 	return nil
-}
-
-// checkForwardCommands returns a filtered set of commands to forward to a connection. Any
-// commands being forwarded that are already in the PATH require user confirmation in order
-// to avoid cloberring and confusion.
-func checkForwardCommands(commands []string, prefix bool, to string) []string {
-	commandsToFwd := make([]string, 0, len(commands))
-
-	for _, command := range commands {
-		_ = prefix
-		_ = to
-		// TODO(erd): replace this later if there's a v2 of huh to use
-		// checkCmd := command
-		// if prefix {
-		// 	checkCmd = fmt.Sprintf("%s-%s", to, checkCmd)
-		// }
-		// if path, err := exec.LookPath(checkCmd); err == nil {
-		// 	var confirm bool
-		// 	//nolint:errcheck
-		// 	huh.NewConfirm().
-		// 		Title(fmt.Sprintf("this will override %s, is that okay?", path)).
-		// 		Affirmative("Yes").
-		// 		Negative("No, skip it").
-		// 		Value(&confirm).
-		// 		Run()
-
-		// 	if !confirm {
-		// 		continue
-		// 	}
-		// }
-		commandsToFwd = append(commandsToFwd, command)
-	}
-
-	return commandsToFwd
 }
 
 // sortConnectionNames sorts connection names with the current connection first,

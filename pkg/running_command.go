@@ -19,8 +19,8 @@ type RunningCommand interface {
 	// Otherwise, for redirected stream cases, this is probably set to a real reader.
 	Stderr() io.Reader
 
-	// Signal sends a signal to the process.
-	// TODO(erd): should sig be enum?
+	// Signal sends the signal with the given name, such as [SignalTerminate], to the process. It is a
+	// name because daemons send it to each other, and signal numbers differ between systems.
 	Signal(sig string) error
 
 	// Wait blocks until the command is finished and returns its exit status.
@@ -28,10 +28,6 @@ type RunningCommand interface {
 
 	// Release cleans up most remaining resources without waiting.
 	Release()
-
-	// SetEnvVar tells the process to set a single environment variable.
-	// TODO(erd): Consider splitting SetEnvVar into a separate interface since not all implementations support it.
-	SetEnvVar(key, value string) error
 
 	// NotifyWindowChange informs the underlying pty that the window size of the client has changed. This is
 	// critical for applications like top that are rendering their text based on the size of the window.

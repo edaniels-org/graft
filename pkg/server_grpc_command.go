@@ -14,7 +14,7 @@ import (
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
-var errUnknownSignal = errors.NewBare("do not know how to handle singal")
+var errUnknownSignal = errors.NewBare("do not know how to handle signal")
 
 // RunCommand runs the given command on the daemon (locally or forwarded to remote) and exposes std[in/out/err] streams to use.
 //
@@ -58,7 +58,6 @@ func (srv *Server) runCommandFromStart(
 		return srv.runManagedLocalCommand(server, startReqStart)
 	}
 
-	// TODO(erd): Consider standardizing CWD handling via request headers earlier in the processing pipeline.
 	updateErr := srv.sessMgr.UpdateSessionCWD(server.Context(),
 		startReqStart.GetPid(), startReqStart.GetCwd())
 	if updateErr != nil {
@@ -103,7 +102,7 @@ func (srv *Server) runCommandFromStart(
 	}
 
 	slog.DebugContext(server.Context(), "handling running command")
-	err = srv.handleRunningCommand(runningCmd, server)
+	err = serveRunningCommand(runningCmd, server)
 	slog.DebugContext(server.Context(), "handled running command", "error", err)
 
 	return err
@@ -310,7 +309,7 @@ func (srv *Server) forwardAttachCommand(
 		return errors.Wrap(sendErr)
 	}
 
-	return srv.handleRunningCommand(runningCmd, server)
+	return serveRunningCommand(runningCmd, server)
 }
 
 // serveManagedCommand streams a managed command to one attached client:
@@ -345,8 +344,8 @@ func (srv *Server) serveManagedCommand(
 		closeStop()
 	}()
 
-	// Forward stdin and out-of-band messages into the command.
-	// TODO(erd): add to global active goroutines since we can't interrupt recv
+	// Forward stdin and out-of-band messages into the command. Nothing waits for this goroutine, because
+	// its Recv fails once this handler returns and ends the stream.
 	go forwardManagedCommandInput(server, managed, handle, closeStop)
 
 	var sendMu sync.Mutex
@@ -440,27 +439,43 @@ func forwardManagedCommandInput(
 			return
 		}
 
-		switch data := req.GetData().(type) {
-		case *graftv1.RunCommandRequest_Stdin:
-			if _, err := managed.Stdin().Write(data.Stdin); err != nil {
-				slog.DebugContext(server.Context(), "error doing stdin write", "error", err)
-			}
-		case *graftv1.RunCommandRequest_StdinEof:
-			closeStdin()
-		case *graftv1.RunCommandRequest_Signal:
-			if err := managed.Signal(data.Signal); err != nil {
-				slog.DebugContext(server.Context(), "error doing signal", "error", err)
-			}
-		case *graftv1.RunCommandRequest_EnvVar:
-			if err := managed.SetEnvVar(data.EnvVar.GetKey(), data.EnvVar.GetValue()); err != nil {
-				slog.DebugContext(server.Context(), "error doing env var", "error", err)
-			}
-		case *graftv1.RunCommandRequest_WindowChange:
-			if err := managed.NotifyWindowChange(int(data.WindowChange.GetHeight()), int(data.WindowChange.GetWidth())); err != nil {
-				slog.DebugContext(server.Context(), "error doing window change", "error", err)
-			}
-		case *graftv1.RunCommandRequest_Ack:
-			managed.AckOutput(data.Ack.GetStdoutOffset(), data.Ack.GetStderrOffset())
+		if ack := req.GetAck(); ack != nil {
+			managed.AckOutput(ack.GetStdoutOffset(), ack.GetStderrOffset())
+
+			continue
+		}
+
+		applyCommandInput(server.Context(), managed, closeStdin, req)
+	}
+}
+
+// commandInput is the part of a command that a client's messages act on.
+type commandInput interface {
+	Stdin() io.WriteCloser
+	Signal(sig string) error
+	NotifyWindowChange(h, w int) error
+}
+
+// applyCommandInput applies one client message to a command. Input ends with closeStdin.
+//
+// Failures are only logged. They mean that the command has exited, has closed its stdin or has no
+// terminal to resize, none of which changes its output or its exit status, and later messages, such as
+// a signal, can still reach it.
+func applyCommandInput(ctx context.Context, cmd commandInput, closeStdin func(), req *graftv1.RunCommandRequest) {
+	switch data := req.GetData().(type) {
+	case *graftv1.RunCommandRequest_Stdin:
+		if _, err := cmd.Stdin().Write(data.Stdin); err != nil {
+			slog.DebugContext(ctx, "error writing command stdin", "error", err)
+		}
+	case *graftv1.RunCommandRequest_StdinEof:
+		closeStdin()
+	case *graftv1.RunCommandRequest_Signal:
+		if err := cmd.Signal(data.Signal); err != nil {
+			slog.DebugContext(ctx, "error signaling command", "signal", data.Signal, "error", err)
+		}
+	case *graftv1.RunCommandRequest_WindowChange:
+		if err := cmd.NotifyWindowChange(int(data.WindowChange.GetHeight()), int(data.WindowChange.GetWidth())); err != nil {
+			slog.DebugContext(ctx, "error resizing command terminal", "error", err)
 		}
 	}
 }
@@ -521,112 +536,75 @@ func tailManagedCommandOutput(
 	pumps.Wait()
 }
 
-// RunCommandGRPCServerHandler processes a running command on the server side of a RunCommand. That means
-// the [RunningCommand] is coming from another daemon being forwarded by this one.
-type RunCommandGRPCServerHandler struct {
-	runServer    graftv1.GraftService_RunCommandServer
-	runningCmd   RunningCommand
-	inputReaders sync.WaitGroup
-	sendMu       sync.Mutex
-}
+// serveRunningCommand forwards a command running on another daemon to one client, in both directions,
+// until the command exits and the client has its output and exit status.
+func serveRunningCommand(runningCmd RunningCommand, server graftv1.GraftService_RunCommandServer) error {
+	defer runningCmd.Release()
 
-// Serve processes the command by forwarding stdin/out/err/oob back and forth until the command is finished.
-func (h *RunCommandGRPCServerHandler) Serve(ctx context.Context) error {
-	defer h.runningCmd.Release()
+	// Nothing waits for this goroutine, because its Recv fails once this handler returns and ends the stream.
+	go forwardRunningCommandInput(server, runningCmd)
 
-	h.handleInputStreams()
-	h.handleOutputStream(ctx)
+	var (
+		sendMu  sync.Mutex
+		outputs sync.WaitGroup
+	)
 
-	waitStatus, waitErr := h.runningCmd.Wait()
-	slog.DebugContext(ctx, "done serving command", "status", waitStatus, "error", waitErr)
+	sendResp := func(resp *graftv1.RunCommandResponse) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
 
-	// unblock anything waiting on stdin
-	h.runningCmd.Stdin().Close()
+		return errors.Wrap(server.Send(resp))
+	}
 
-	// wait to process stdout/err
-	h.inputReaders.Wait()
-
-	if waitErr == nil {
-		sendErr := h.runServer.Send(&graftv1.RunCommandResponse{
-			Data: &graftv1.RunCommandResponse_ExitStatus{
-				ExitStatus: int64(waitStatus),
-			},
+	outputs.Go(func() {
+		forwardCommandOutput(runningCmd.Stdout(), func(data []byte) error {
+			return sendResp(&graftv1.RunCommandResponse{Data: &graftv1.RunCommandResponse_Stdout{Stdout: data}})
 		})
-		if sendErr != nil {
-			slog.ErrorContext(ctx, "error sending exit status", "error", sendErr)
+	})
+	outputs.Go(func() {
+		forwardCommandOutput(runningCmd.Stderr(), func(data []byte) error {
+			return sendResp(&graftv1.RunCommandResponse{Data: &graftv1.RunCommandResponse_Stderr{Stderr: data}})
+		})
+	})
+
+	waitStatus, waitErr := runningCmd.Wait()
+
+	// Unblock a pending stdin write, then let the rest of the output through.
+	runningCmd.Stdin().Close()
+	outputs.Wait()
+
+	if waitErr != nil {
+		return errors.Wrap(waitErr)
+	}
+
+	return sendResp(&graftv1.RunCommandResponse{
+		Data: &graftv1.RunCommandResponse_ExitStatus{ExitStatus: int64(waitStatus)},
+	})
+}
+
+// forwardRunningCommandInput forwards a client's stdin and out-of-band messages into a command until the
+// client's stream ends.
+func forwardRunningCommandInput(server graftv1.GraftService_RunCommandServer, runningCmd RunningCommand) {
+	closeStdin := func() {
+		if err := runningCmd.Stdin().Close(); err != nil {
+			slog.DebugContext(server.Context(), "error closing stdin", "error", err)
+		}
+	}
+	defer closeStdin()
+
+	for {
+		req, err := server.Recv()
+		if err != nil {
+			return
 		}
 
-		return nil
-	}
-
-	return errors.Wrap(waitErr)
-}
-
-func (h *RunCommandGRPCServerHandler) handleInputStreams() {
-	// simlply forward both stdout and stderr
-	if h.runningCmd.Stdout() != nil {
-		h.inputReaders.Go(func() { h.handleReadStream(h.runningCmd.Stdout(), true) })
-	}
-
-	if h.runningCmd.Stdout() != h.runningCmd.Stderr() {
-		// dont read from stdout twice
-		h.inputReaders.Go(func() { h.handleReadStream(h.runningCmd.Stderr(), false) })
+		applyCommandInput(server.Context(), runningCmd, closeStdin, req)
 	}
 }
 
-func (h *RunCommandGRPCServerHandler) handleOutputStream(ctx context.Context) {
-	// TODO(erd): add to global active goroutines since we can't interrupt recv
-	// forward stdin but also any signals/env-vars/window-changes
-	go func() {
-		defer h.runningCmd.Stdin().Close()
-
-		for {
-			req, err := h.runServer.Recv()
-			if err != nil {
-				return
-			}
-
-			switch data := req.GetData().(type) {
-			case *graftv1.RunCommandRequest_Stdin:
-				if _, err := h.runningCmd.Stdin().Write(data.Stdin); err != nil {
-					slog.ErrorContext(ctx, "error doing stdin write", "error", err)
-					// TODO(erd): Determine if this error should be reported to the client via the gRPC stream.
-					return
-				}
-			case *graftv1.RunCommandRequest_StdinEof:
-				if err := h.runningCmd.Stdin().Close(); err != nil {
-					slog.DebugContext(ctx, "error closing stdin", "error", err)
-				}
-			case *graftv1.RunCommandRequest_Signal:
-				err := h.runningCmd.Signal(data.Signal)
-				if err != nil {
-					slog.ErrorContext(ctx, "error doing signal", "error", err)
-					// TODO(erd): Determine if this error should be reported to the client via the gRPC stream.
-					// TODO(erd): Evaluate whether returning here is correct or if error should propagate to client.
-					return
-				}
-			case *graftv1.RunCommandRequest_EnvVar:
-				err := h.runningCmd.SetEnvVar(data.EnvVar.GetKey(), data.EnvVar.GetValue())
-				if err != nil {
-					slog.ErrorContext(ctx, "error doing env var", "error", err)
-					// TODO(erd): Determine if this error should be reported to the client via the gRPC stream.
-					// TODO(erd): Evaluate whether returning here is correct or if error should propagate to client.
-					return
-				}
-			case *graftv1.RunCommandRequest_WindowChange:
-				err := h.runningCmd.NotifyWindowChange(int(data.WindowChange.GetHeight()), int(data.WindowChange.GetWidth()))
-				if err != nil {
-					slog.ErrorContext(ctx, "error doing window change", "error", err)
-					// TODO(erd): Determine if this error should be reported to the client via the gRPC stream.
-					// TODO(erd): Evaluate whether returning here is correct or if error should propagate to client.
-					return
-				}
-			}
-		}
-	}()
-}
-
-func (h *RunCommandGRPCServerHandler) handleReadStream(reader io.Reader, stdout bool) {
+// forwardCommandOutput sends a command's output stream until it ends. It ends early only when the
+// client is gone.
+func forwardCommandOutput(reader io.Reader, send func([]byte) error) {
 	var buf [1024]byte
 
 	for {
@@ -635,43 +613,10 @@ func (h *RunCommandGRPCServerHandler) handleReadStream(reader io.Reader, stdout 
 			return
 		}
 
-		var resp *graftv1.RunCommandResponse
-
-		data := buf[:n]
-		if stdout {
-			resp = &graftv1.RunCommandResponse{
-				Data: &graftv1.RunCommandResponse_Stdout{
-					Stdout: data,
-				},
-			}
-		} else {
-			resp = &graftv1.RunCommandResponse{
-				Data: &graftv1.RunCommandResponse_Stderr{
-					Stderr: data,
-				},
-			}
-		}
-
-		h.sendMu.Lock()
-
-		if err := h.runServer.Send(resp); err != nil {
-			h.sendMu.Unlock()
-
+		if err := send(buf[:n]); err != nil {
 			return
 		}
-
-		h.sendMu.Unlock()
 	}
-}
-
-// handleRunningCommand is a bidirectional forwarder of a running command. This gets used by a local client to a local daemon
-// as well as a local daemon to a remote daemon (by way of a Connection).
-// TODO(erd): simplify this; it's handling a running command (local/remote) but as a server (so the remote one is like a client).
-func (srv *Server) handleRunningCommand(runningCmd RunningCommand, runServer graftv1.GraftService_RunCommandServer) error {
-	runCtx := runServer.Context()
-	handler := RunCommandGRPCServerHandler{runServer: runServer, runningCmd: runningCmd}
-
-	return handler.Serve(runCtx)
 }
 
 // runLocalCommand is the last mile for running command. This should only ever run on the remote daemon. Given the request
@@ -731,7 +676,8 @@ func (srv *Server) localCommandLine(cmdReq *graftv1.StartCommand) ([]string, []s
 	if sockPath != "" {
 		extraEnv = append(extraEnv, "SSH_AUTH_SOCK="+sockPath)
 
-		// TODO(erd): this is definitely better expressed by the user
+		// With an agent forwarded, git reaches GitHub over SSH. The client's own environment is added
+		// after this and wins, so GIT_CONFIG_COUNT=0 turns it off.
 		extraEnv = append(extraEnv, `GIT_CONFIG_COUNT=1`)
 		extraEnv = append(extraEnv, `GIT_CONFIG_KEY_0=url.ssh://git@github.com/.insteadOf`)
 		extraEnv = append(extraEnv, `GIT_CONFIG_VALUE_0=https://github.com/`)

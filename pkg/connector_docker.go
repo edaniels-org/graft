@@ -734,14 +734,6 @@ func (conn *dockerConnector) runContainerExec(
 	return runningCmd, nil
 }
 
-type noopWriteCloser struct {
-	io.Writer
-}
-
-func (w noopWriteCloser) Close() error {
-	return nil
-}
-
 func (conn *dockerConnector) StateFields() []any {
 	return nil
 }

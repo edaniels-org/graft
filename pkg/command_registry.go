@@ -134,7 +134,6 @@ type managedProcess interface {
 	PID() int
 	Stdin() io.WriteCloser
 	Signal(sig string) error
-	SetEnvVar(key, value string) error
 	NotifyWindowChange(h, w int) error
 	Wait() (int, error)
 	ForceCloseOutputs()
@@ -252,11 +251,6 @@ func (mc *ManagedCommand) errRing() *outputRing { return mc.stderrRing }
 
 // Signal signals the command's process group.
 func (mc *ManagedCommand) Signal(sig string) error { return errors.Wrap(mc.cmd.Signal(sig)) }
-
-// SetEnvVar delegates to the underlying command.
-func (mc *ManagedCommand) SetEnvVar(key, value string) error {
-	return errors.Wrap(mc.cmd.SetEnvVar(key, value))
-}
 
 // NotifyWindowChange delegates to the underlying command's pty.
 func (mc *ManagedCommand) NotifyWindowChange(h, w int) error {

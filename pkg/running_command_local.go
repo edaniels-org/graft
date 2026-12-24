@@ -12,7 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
-	"runtime"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,7 +25,7 @@ import (
 
 // A LocalRunningCommand is a command running natively on a daemon that started by some client's request.
 // Each input/output stream is directly tied to a native process unless redirected. Out-of-band events like
-// signal, env var changes, and window changes, are pushed directly via syscalls to the underlying pty.
+// signals and window changes, are pushed directly via syscalls to the underlying pty.
 //
 // Compared to a [RemoteRunningCommand], you won't see any background processing done here because that's
 // simply handled by the process running itself and the input/output streams being handled by the OS.
@@ -148,12 +148,17 @@ func (rc *LocalRunningCommand) PID() int {
 
 // Wait simply waits on the underlying process to finish, cleans up any
 // resources it created after waiting, and returns either the exit status or an unexpected error.
+// Like in a shell, the status of a process that a signal ended is 128 plus the signal's number.
 func (rc *LocalRunningCommand) Wait() (int, error) {
 	defer errors.UncheckedFunc(rc.childCloser)
 
 	state, err := rc.execCmd.Process.Wait()
 	if err != nil {
 		return -1, errors.Wrap(err)
+	}
+
+	if waitStatus, ok := state.Sys().(syscall.WaitStatus); ok && waitStatus.Signaled() {
+		return 128 + int(waitStatus.Signal()), nil
 	}
 
 	return state.ExitCode(), nil
@@ -178,10 +183,6 @@ func (rc *LocalRunningCommand) ForceCloseOutputs() {
 	if closer, ok := rc.stderrR.(io.Closer); ok {
 		_ = closer.Close()
 	}
-}
-
-func (rc *LocalRunningCommand) SetEnvVar(_, _ string) error {
-	return errors.New("cannot set env var after start")
 }
 
 func (rc *LocalRunningCommand) NotifyWindowChange(h, w int) error {
@@ -226,15 +227,6 @@ func ExecuteLocalCommand(
 	}
 
 	execCmd.Env = append(execCmd.Env, extraEnv...)
-
-	if runtime.GOOS == osDarwin && redirectStdout && redirectStderr {
-		// We need at least one of the outputs to be the pty FD so that
-		// the process can close it and terminate. This only happens on macOS
-		// so far and I haven't bothered to figure it out because it feels
-		// pretty hard to debug. Either way the process turns into
-		// E: "the process is trying to exit" state when this happens.
-		return nil, errors.New("cannot do double redirection on macOS")
-	}
 
 	var (
 		stdoutR, stderrR io.Reader
@@ -321,6 +313,16 @@ func ExecuteLocalCommand(
 		}
 
 		stdin = ptyFile
+
+		if redirectStdout && redirectStderr {
+			// Nobody else reads the pty then, but the echo of what is written to stdin still arrives there.
+			// macOS does not let the last process using a pty exit before all of its output was read.
+			go func() {
+				defer ptyFile.Close()
+
+				_, _ = io.Copy(io.Discard, ptyFile) //nolint:errcheck // Linux ends it with an error when the command exits
+			}()
+		}
 
 		// Check this before stdout since we rely on the value of stdout.
 		if stderrR == nil {
@@ -557,6 +559,64 @@ func makeShellCommand(shellPath string, cwd string) []string {
 	return append(cmd, "-c", fmt.Sprintf("cd %s && %s", QuotePathForShell(cwd), QuotePathForShell(shellPath)))
 }
 
+// bashSignalTraps makes bash exit with the status of the command it runs when a signal, which goes to the
+// whole process group, reaches both. Without a trap bash dies from the signal and hides how the command
+// ended. With one it first waits for the command. It handles SIGINT that way by itself.
+//
+// SIGUSR1 and SIGUSR2 do not end the shell unless they ended the command. When the shell was running a
+// builtin instead of a command, or the code of bashDebugTrap, it exits as if the signal had ended it. That
+// code records which it was, because bash 3.2 does not have the command in BASH_COMMAND once another trap runs.
+//
+// Bash runs these traps only between commands. A signal that arrives while bash starts a command is held back until the
+// command ends, so that a second signal is needed to end it sooner. A builtin that waits would hold it back until there
+// is input, so _graft_disarm takes the traps away before one, and a signal ends bash at once. It leaves alone the traps
+// that the command itself has set in their place, and _graft_arm sets only those again that were taken away. The colon
+// is a command before which bash runs the trap of a signal that has just arrived. Taking the trap away would drop it.
+// If the command has set an EXIT trap, _graft_disarm does nothing, because a signal that ends bash at once skips that trap.
+// Bash 5.2 loses a signal that arrives while it reads the text of a $(...), which it does each time it runs one, unless
+// the signal ends bash at once. What runs before a command has backquotes instead, which bash does not read that way.
+//
+// _graft_skip_assignments removes the assignments in front of the command in _graft_start, whose values can have
+// spaces in quotes or in $(...). Bash needs seconds to take a large text apart, so an assignment with 1,000 or more
+// characters from it to the end of the command counts as a read, whatever comes after it. If a signal ends a
+// program there, graft reports the status of the signal and not that of the program.
+var bashSignalTraps = `_graft_on_signal() { local status=$?; ` +
+	`[[ ! $_graft_command || $status == 0 && " builtin keyword " == *" $(type -t "${_graft_command%% *}") "* ]] && ` +
+	`status=$((128 + $(kill -l $1))); ` +
+	`[[ $1 == USR? && $status -le 128 ]] || exit $status; }; ` +
+	`_graft_arm() { local signal; [[ ! $_graft_disarmed ]] || for signal in TERM HUP QUIT USR1 USR2; do ` +
+	`[[ $_graft_disarmed != *$signal* ]] || trap "_graft_on_signal $signal" $signal; done; _graft_disarmed=; }; ` +
+	"_graft_disarm() { local signal traps=`trap -p TERM HUP QUIT USR1 USR2 EXIT`; :; " + `[[ $traps != *" EXIT" ]] || return 0; ` +
+	`for signal in TERM HUP QUIT USR1 USR2; do ` +
+	`[[ $traps != *"'_graft_on_signal $signal'"* ]] || { trap - $signal; _graft_disarmed+=" $signal"; }; done; }; ` +
+	`_graft_skip_assignments() { local quote name=${_graft_start%%=*}; ` +
+	`while [[ $_graft_start == *=* && $name == [a-zA-Z_]* && ${name%+} != *[!a-zA-Z0-9_]* ]]; do ` +
+	`[[ ${#_graft_start} -lt 1000 ]] || { _graft_start=read; return 0; }; _graft_start=${_graft_start#*=}; ` +
+	"while [[ $_graft_start == [!\\ ]* ]]; do case $_graft_start in " +
+	"[\\'\\\"\\`]*) quote=${_graft_start:0:1}; _graft_start=${_graft_start#?}; _graft_start=${_graft_start#*\"$quote\"} ;; " +
+	`"\$("*) _graft_start=${_graft_start#??}; _graft_start=${_graft_start#*")"} ;; ` +
+	`"\\"*) _graft_start=${_graft_start#?}; _graft_start=${_graft_start#?} ;; ` +
+	`*) _graft_start=${_graft_start#?}; _graft_start=${_graft_start#"${_graft_start%%[!a-zA-Z0-9_/.:,-]*}"} ;; esac; done; ` +
+	`_graft_start=${_graft_start# }; name=${_graft_start%%=*}; done; }; ` +
+	`_graft_disarmed="TERM HUP QUIT USR1 USR2"; _graft_arm; ` + bashDebugTrap("")
+
+// bashDebugTrap returns shell code that makes bash run hook before each command, for shells with bashSignalTraps. It
+// records the command once nothing is left to do before it, and none until then. It records none for a builtin that waits,
+// because a signal that reaches bash there is what ends it, whatever $? is. A signal ends bash at once while hook
+// runs. The hook is in a function because bash reads the text of a trap each time, with the $(...) in it.
+func bashDebugTrap(hook string) string {
+	var define, run string
+	if hook != "" {
+		define, run = "_graft_hook() { _graft_disarm; "+hook+"; }; ", "_graft_hook; "
+	}
+
+	return define + `trap 'case $BASH_COMMAND in _graft_on_signal*) ;; *) _graft_next=$BASH_COMMAND; _graft_command=; ` + run +
+		`_graft_start=$_graft_next; case $_graft_next in *=*) ` +
+		`case $_graft_next in *" read"*|*" mapfile"*|*" wait"*) _graft_skip_assignments ;; esac ;; esac; ` +
+		`case $_graft_start in read|"read "*|mapfile*|readarray*|wait|"wait "*|"select "*) _graft_disarm; _graft_next= ;; ` +
+		`*) _graft_arm ;; esac; _graft_command=$_graft_next ;; esac' DEBUG; `
+}
+
 // makeCommandWrappedInShell sets up a command to for running a command in a chosen shell starting in a CWD.
 func makeCommandWrappedInShell(
 	shellPath string,
@@ -567,6 +627,17 @@ func makeCommandWrappedInShell(
 	shellHookPrefix string,
 ) []string {
 	wrappedCmd := make([]string, 0, 1)
+
+	if filepath.Base(shellPath) == "bash" {
+		if shellHookPrefix == "" {
+			// Bash 4.4 and later replaces itself with the command on the last line unless it has traps. The command
+			// then reports its own status, and on Linux gets the signal that the kernel sends when the daemon dies.
+			wrappedCmd = append(wrappedCmd, "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) || { "+bashSignalTraps+"}\n")
+		} else {
+			wrappedCmd = append(wrappedCmd, bashSignalTraps)
+		}
+	}
+
 	if shellHookPrefix != "" {
 		wrappedCmd = append(wrappedCmd, shellHookPrefix)
 	}
@@ -590,6 +661,13 @@ func makeCommandWrappedInShell(
 		wrappedCmd = append(wrappedCmd, " "+arg)
 	}
 
-	// TODO(erd): flags based on type of shell?
 	return []string{shellPath, "-c", strings.Join(wrappedCmd, "")}
+}
+
+type noopWriteCloser struct {
+	io.Writer
+}
+
+func (w noopWriteCloser) Close() error {
+	return nil
 }

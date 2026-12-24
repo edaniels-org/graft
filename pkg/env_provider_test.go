@@ -7,6 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -230,47 +234,173 @@ func TestShellHookPrefix(t *testing.T) {
 	test.That(t, prefix, test.ShouldContainSubstring, "MISE_TRUSTED_CONFIG_PATHS=/project/root")
 }
 
-func TestShellHookPrefixOnInterrupt(t *testing.T) {
+// TestCommandExitStatusAfterSignal signals the whole process group of a command in its shell, with and
+// without the mise hook. Both outputs are redirected, as they are for a client without a terminal.
+func TestCommandExitStatusAfterSignal(t *testing.T) {
+	binDir := t.TempDir()
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"),
+		[]byte("#!/bin/sh\n[ \"$1\" = run ] && shift && exec \"$@\"\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms), test.ShouldBeNil)
+	test.That(t, os.WriteFile(filepath.Join(binDir, "handler"), []byte(`#!/bin/sh
+trap 'exit $1' INT TERM
+trap 'exit 9' USR1
+echo up
+sleep 10 >/dev/null 2>&1 &
+wait
+`), ExecFilePerms), test.ShouldBeNil)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	shellPaths := findShellPaths(t, "bash", "zsh")
+	if !slices.Contains(shellPaths, "/bin/bash") {
+		shellPaths = append(shellPaths, "/bin/bash") // bash 3.2 on macOS, whatever is first in $PATH
+	}
+
+	for _, shellPath := range shellPaths {
+		for _, hook := range []string{"", NewEnvProviderSet().ShellHookPrefix(shellPath)} {
+			for _, tc := range []struct {
+				script, signal, output string
+				exitStatus             int
+			}{
+				{"cd / && handler 42", SignalInterrupt, "up\n", 42},
+				{"cd / && A=1 handler 42 read it", SignalTerminate, "up\n", 42},
+				{"cd / && handler 0", SignalTerminate, "up\n", 0},
+				{"cd / && handler 42", SignalUser1, "up\n", 9},
+				{"cd / && mise run handler 42", SignalInterrupt, "up\n", 42},
+				{"cd / && mise run handler 42", SignalTerminate, "up\n", 42},
+				{"sh -c 'echo up; exec sleep 300'; echo second", SignalInterrupt, "up\n", 130},
+				{"sh -c 'echo up; exec sleep 300'; echo second", SignalTerminate, "up\n", 143},
+				{"echo up; while :; do :; done", SignalTerminate, "up\n", 143},
+				{"echo up; read line", SignalTerminate, "up\n", 143},
+				{"trap 'echo cleanup; exit 5' TERM; sh -c 'echo up; exec sleep 300' & wait", SignalTerminate, "up\ncleanup\n", 5},
+				{"f() { trap 'echo cleanup; exit 5' TERM; }; f; sh -c 'echo up; exec sleep 300'", SignalTerminate, "up\ncleanup\n", 5},
+				{"trap 'echo cleanup' EXIT; sh -c 'echo up; exec sleep 300' & wait", SignalTerminate, "up\ncleanup\n", 143},
+				{"trap 'echo cleanup' EXIT; echo up; read line", SignalTerminate, "up\ncleanup\n", 143},
+				{"trap 'echo cleanup' EXIT; echo up; false; A=$(: 1) B=2\\ 3 IFS=' ' read line", SignalTerminate, "up\ncleanup\n", 143},
+			} {
+				if strings.HasSuffix(shellPath, "zsh") && strings.Contains(tc.script, "EXIT") {
+					continue // zsh does not run it after a signal
+				}
+
+				t.Run(fmt.Sprintf("%s hook=%t %s %s", shellPath, hook != "", tc.script, tc.signal), func(t *testing.T) {
+					cmd, err := ExecuteLocalCommand(t.Context(),
+						makeCommandWrappedInShell(shellPath, "", tc.script, nil, false, hook), false, true, true)
+					test.That(t, err, test.ShouldBeNil)
+					t.Cleanup(cmd.Release)
+
+					first := make([]byte, len("up\n"))
+					_, err = io.ReadFull(cmd.Stdout(), first)
+					test.That(t, err, test.ShouldBeNil)
+
+					// Bash itself dies from a SIGINT between starting a command and waiting for it. A loop never waits.
+					if !strings.HasSuffix(tc.script, "done") {
+						waitForSleepingShell(t, cmd.PID(), strings.HasSuffix(tc.script, "read line"))
+					}
+
+					test.That(t, cmd.Signal(tc.signal), test.ShouldBeNil)
+
+					rest, err := io.ReadAll(cmd.Stdout())
+					test.That(t, err, test.ShouldBeNil)
+					test.That(t, string(first)+string(rest), test.ShouldEqual, tc.output)
+
+					exitStatus, err := cmd.Wait()
+					test.That(t, err, test.ShouldBeNil)
+					test.That(t, exitStatus, test.ShouldEqual, tc.exitStatus)
+				})
+			}
+		}
+	}
+}
+
+// waitForSleepingShell waits until the process that leads a group waits for something, and with alone until it is also the
+// only one in the group.
+func waitForSleepingShell(t *testing.T, pgid int, alone bool) {
+	t.Helper()
+
+	test.That(t, waitFor(t, func() bool {
+		output, err := exec.CommandContext(t.Context(), "ps", "-A", "-o", "pgid=", "-o", "pid=", "-o", "stat=").Output()
+		test.That(t, err, test.ShouldBeNil)
+
+		var sleeps bool
+
+		others := 0
+
+		for line := range strings.Lines(string(output)) {
+			fields := strings.Fields(line)
+			if len(fields) != 3 || fields[0] != strconv.Itoa(pgid) {
+				continue
+			}
+
+			if fields[1] == fields[0] {
+				sleeps = strings.HasPrefix(fields[2], "S")
+			} else {
+				others++
+			}
+		}
+
+		return sleeps && (!alone || others == 0)
+	}), test.ShouldBeNil)
+}
+
+// Bash runs mise before each command. A signal that arrives meanwhile has to end the command as if it had started.
+func TestSignalWhileMiseHookRuns(t *testing.T) {
+	binDir := t.TempDir()
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"),
+		[]byte("#!/bin/sh\n[ -z \"$READY\" ] || { echo > \"$READY\"; exec sleep 300; }\n"), ExecFilePerms), test.ShouldBeNil)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ready := filepath.Join(binDir, "ready")
+	test.That(t, syscall.Mkfifo(ready, 0o600), test.ShouldBeNil)
+
+	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash"), "/bin/bash")) {
+		for _, command := range []string{"sleep 300", "read line"} {
+			cmd, err := ExecuteLocalCommand(t.Context(), makeCommandWrappedInShell(shellPath, "", "export READY="+ready+"; "+command,
+				nil, false, NewEnvProviderSet().ShellHookPrefix(shellPath)), false, true, true)
+			test.That(t, err, test.ShouldBeNil)
+			t.Cleanup(cmd.Release)
+
+			// Returns once the hook that runs before the command has written.
+			_, err = os.ReadFile(ready)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, cmd.Signal(SignalTerminate), test.ShouldBeNil)
+
+			exitStatus, err := cmd.Wait()
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, exitStatus, test.ShouldEqual, 143)
+		}
+	}
+}
+
+// The kernel tells only the daemon's own child that the daemon died, so that has to be the command.
+func TestBashReplacesItselfWithCommand(t *testing.T) {
+	for _, shellPath := range findShellPaths(t, "bash") {
+		if exec.CommandContext(t.Context(), shellPath, "-c", "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))").Run() != nil {
+			t.Skip("bash before 4.4 stays the parent of the command")
+		}
+
+		cmd, err := ExecuteLocalCommand(t.Context(),
+			makeCommandWrappedInShell(shellPath, "/", "sh -c 'echo $$'", nil, false, ""), false, true, true)
+		test.That(t, err, test.ShouldBeNil)
+		t.Cleanup(cmd.Release)
+
+		output, err := io.ReadAll(cmd.Stdout())
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, strings.TrimSpace(string(output)), test.ShouldEqual, strconv.Itoa(cmd.PID()))
+
+		_, err = cmd.Wait()
+		test.That(t, err, test.ShouldBeNil)
+	}
+}
+
+func TestShellHookPrefixRunsAfterCD(t *testing.T) {
 	binDir := t.TempDir()
 	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"),
 		[]byte("#!/bin/sh\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms), test.ShouldBeNil)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, shellPath := range findShellPaths(t, "bash", "zsh") {
-		for name, tc := range map[string]struct {
-			script, output string
-			exitStatus     int // not checked if zero, when the SIGINT ends the shell itself
-		}{
-			// The outer shell expands HOOK_DIR, so it shows the hook ran after the cd.
-			"keeps the exit status": {
-				`cd / && sh -c "trap 'exit 42' INT; sleep 10 >/dev/null 2>&1 & echo $HOOK_DIR; wait"`, "/\n", 42,
-			},
-			"stops a list": {"sh -c 'echo up; exec sleep 300'; echo second", "up\n", 0},
-		} {
-			t.Run(filepath.Base(shellPath)+" "+name, func(t *testing.T) {
-				cmd, err := ExecuteLocalCommand(t.Context(),
-					makeCommandWrappedInShell(shellPath, "", tc.script, nil, false, NewEnvProviderSet().ShellHookPrefix(shellPath)),
-					false, false, false)
-				test.That(t, err, test.ShouldBeNil)
-				t.Cleanup(cmd.Release)
-
-				first := make([]byte, len(tc.output))
-				_, err = io.ReadFull(cmd.Stdout(), first)
-				test.That(t, err, test.ShouldBeNil)
-				test.That(t, cmd.Signal(SignalInterrupt), test.ShouldBeNil)
-
-				rest, err := io.ReadAll(cmd.Stdout())
-				test.That(t, err, test.ShouldBeNil)
-				test.That(t, string(first)+string(rest), test.ShouldEqual, tc.output)
-
-				exitStatus, err := cmd.Wait()
-				test.That(t, err, test.ShouldBeNil)
-
-				if tc.exitStatus != 0 {
-					test.That(t, exitStatus, test.ShouldEqual, tc.exitStatus)
-				}
-			})
-		}
+		argv := makeCommandWrappedInShell(shellPath, "/", "echo $HOOK_DIR", nil, false, NewEnvProviderSet().ShellHookPrefix(shellPath))
+		output, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).Output() //nolint:gosec // test command
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, string(output), test.ShouldEqual, "/\n")
 	}
 }
 

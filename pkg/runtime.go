@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/edaniels/graft/errors"
@@ -108,14 +109,26 @@ func nextCapture(command string, interval time.Duration, err error) time.Time {
 	return time.Now().Add(interval)
 }
 
+// newCaptureCommand returns a command whose output is captured. When ctx ends, every process it started is
+// killed with it, so that a startup file that hangs leaves nothing behind however often it is run again.
+// Processes left by a command that exits by itself keep running.
+func newCaptureCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	// A session of its own also keeps an interactive shell away from the daemon's terminal.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error { return errors.Wrap(syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)) }
+	cmd.WaitDelay = backgroundOutputDelay
+
+	return cmd
+}
+
 // refreshPATHShellRunner is the function used to invoke the user's shell.
 // Tests may replace this to stub the subshell.
 var refreshPATHShellRunner = defaultRefreshPATHShellRunner
 
 func defaultRefreshPATHShellRunner(ctx context.Context, shell string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, shell, args...)
+	cmd := newCaptureCommand(ctx, shell, args...)
 	cmd.Stderr = io.Discard
-	cmd.WaitDelay = backgroundOutputDelay
 
 	out, err := cmd.Output()
 	if err != nil {

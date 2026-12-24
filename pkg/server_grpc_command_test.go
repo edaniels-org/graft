@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,4 +439,52 @@ func TestRunCommandSignalAfterStdinEOF(t *testing.T) {
 		})
 		signalAfterEOF(t, rc)
 	})
+}
+
+// TestCommandSignalerPassesUnreadStdin checks that a signal reaches a command that does not read its stdin
+// while more stdin is waiting than the streams on the way can hold.
+func TestCommandSignalerPassesUnreadStdin(t *testing.T) {
+	t.Setenv("SHELL", "/bin/bash")
+
+	daemon := connectToTestLocalDaemon(t, startTestRemoteDaemon(t))
+	resp, rc := openRunningCommand(t, daemon,
+		startShellRequest("trap 'exit 42' INT; echo up; sleep 10 >/dev/null 2>&1 & wait", "conn1"))
+
+	_, err := io.ReadFull(rc.Stdout(), make([]byte, len("up\n")))
+	test.That(t, err, test.ShouldBeNil)
+
+	// Each write returns once the previous one was sent, so one that does not return is a full stream.
+	var written atomic.Int64
+
+	go func() {
+		for {
+			if _, writeErr := rc.Stdin().Write(make([]byte, 64<<10)); writeErr != nil {
+				return
+			}
+
+			written.Add(1)
+		}
+	}()
+
+	last := int64(-1)
+
+	test.That(t, waitFor(t, func() bool {
+		full := written.Load() > 0 && written.Load() == last
+		last = written.Load()
+
+		return full
+	}), test.ShouldBeNil)
+
+	// The context has ended, as it has in a client that got a SIGINT.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	client := &LocalClient{GraftServiceClient: daemon}
+	started := resp.GetStarted()
+	signalCommand := client.commandSignaler(started.GetCommandId(), started.GetConnectionName(), rc)
+	test.That(t, signalCommand(ctx, SignalInterrupt), test.ShouldBeNil)
+
+	exitStatus, err := rc.Wait()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, exitStatus, test.ShouldEqual, 42)
 }

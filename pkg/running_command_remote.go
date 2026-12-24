@@ -38,7 +38,7 @@ const (
 
 // A RemoteRunningCommand is a command running over gRPC that started by a client's request.
 // Each input/output stream is reflected by gRPC sends/recvs. Out-of-band gRPC messages are used
-// for signal, env var changes, and window changes.
+// for signals and window changes.
 //
 // When constructed with a reattach function and command ID, the command is
 // resumable: a broken transport does not end it. Instead, output offsets are
@@ -320,21 +320,6 @@ func (rc *RemoteRunningCommand) Wait() (int, error) {
 
 // Release does nothing to cleanup resources since it is handled in process.
 func (rc *RemoteRunningCommand) Release() {
-}
-
-func (rc *RemoteRunningCommand) SetEnvVar(key, value string) error {
-	if err := rc.sendOOB(&graftv1.RunCommandRequest{
-		Data: &graftv1.RunCommandRequest_EnvVar{
-			EnvVar: &graftv1.SetEnvVar{
-				Key:   key,
-				Value: value,
-			},
-		},
-	}); err != nil {
-		return errors.WrapPrefix(err, "error setting env var over gRPC")
-	}
-
-	return nil
 }
 
 func (rc *RemoteRunningCommand) NotifyWindowChange(h, w int) error {
