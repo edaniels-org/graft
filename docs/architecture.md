@@ -131,7 +131,9 @@ stateDiagram-v2
 
 ### Daemon sharing
 
-Multiple connections to the same host share a single remote daemon via reference counting. When the last connection to a host is removed, the daemon is destroyed.
+Multiple connections to the same host share a single remote daemon via reference counting. When the last connection to a host is removed, the local daemon closes the channel to it. On an SSH host the remote daemon keeps running, because it owns the commands that were left running for a later attach. A Docker container is removed, and its daemon with it.
+
+SSH connections share only while the ssh config gives their destinations the same host, user and settings, since the settings decide which host keys are trusted. The config is read again before each attempt to connect. If it then differs between the connections, the attempt is refused, and `graft daemon restart` connects each with its own settings.
 
 ### Configuration
 
@@ -292,7 +294,7 @@ The local daemon listens on a Unix socket at `~/.local/state/graft/local/graftd.
 
 With those two checks in place, only the user who started the daemon can reach it. Graft does not sandbox or authenticate individual clients beyond that, however, so any process running under that user (a shell, a language SDK, a compromised package) has the same level of access the user does.
 
-The remote daemon (`graft daemon --as-remote`) reuses the same startup path, so the same permission story applies to its socket at `~/.local/state/graft/remote/graftd.sock` on the remote machine. The SSH agent forwarding bridge in `pkg/server_grpc_connection.go` creates a short-lived socket under `/tmp` and goes through the same `listenUnixSocket` helper, so the world-accessible `/tmp` parent directory does not weaken the restriction; the socket file itself is still owner-only.
+The remote daemon (`graft daemon --as-remote`) reuses the same startup path, so the same permission story applies to its socket at `~/.local/state/graft/remote/graftd.sock` on the remote machine. The SSH agent forwarding bridge in `pkg/server_grpc_connection.go` creates its sockets in a private `agent` directory next to the daemon's socket and goes through the same `listenUnixSocket` helper, so no other user can reach or replace them.
 
 ### Direction of RPCs
 
@@ -304,8 +306,9 @@ This direction matters when reasoning about a compromised remote. If the remote 
 - `ForwardPort`, `RunCommand`, and other streaming responses carry payloads that reach the local daemon's parsing and handling code; a bug there is reachable from the remote.
 - `SyncFilesToConnectionProtocol` tunnels mutagen's sync protocol, so compromise of that stream is equivalent to compromise of the mutagen peer on the local side, with the same ability to write files within the configured sync roots.
 - A language server that `graft lsp` runs on the remote talks to the local editor. Graft passes its edits on, also for local files outside the synced directories, and what happens then is up to the editor. Run `graft lsp` only with a remote that you trust to edit your local files.
+- Error messages, names and logs from the remote are shown to the user. Graft replaces the characters that control a terminal in them, but not in the output of commands. The Claude Code `SessionStart` hook leaves out the reason why a connection is down, which can quote the remote.
 
-The blast radius is bounded by what the local daemon does with remote responses. A compromised remote cannot run arbitrary commands on the local machine.
+The blast radius is bounded by what the local daemon, the CLI and the editor do with remote responses. Graft itself runs no command on the local machine because a remote asked for it. A remote that can change files, through a sync or an editor, can still change ones that are run locally later.
 
 ### File synchronization
 
@@ -320,6 +323,26 @@ The remaining exposure is inherent to the model: any locally-private (`0600`) fi
 ### Authentication
 
 Graft does no authentication of its own. It relies on operating-system permissions at each end of a connection, and on SSH (or Docker) for the channel between them.
+
+### SSH host keys
+
+Graft checks the host key of an SSH server against the known_hosts files, following OpenSSH (see `pkg/ssh_host_key.go`), for `graft connect`, every reconnect and `graft doctor`. File copies, port forwards, syncs and commands all run over that one checked connection.
+
+It takes the settings for a host from `ssh -G`, so `Match`, `Include` and `ProxyJump` apply, and honors `UserKnownHostsFile`, `GlobalKnownHostsFile`, `HostKeyAlias`, `HostKeyAlgorithms`, `HashKnownHosts` and `StrictHostKeyChecking`. The known_hosts files can have hashed names, patterns, `@cert-authority` and `@revoked` lines. With a `ProxyJump` or a `ProxyCommand` that runs `ssh`, that `ssh` checks the jump host's key.
+
+| The server's key is | What graft does |
+|---|---|
+| in a known_hosts file, or in a certificate from a trusted authority | connects |
+| different from the ones on file, also in type, or revoked | refuses and names the file and line, whatever `StrictHostKeyChecking` says |
+| not on file | `ask` (the default): `graft connect` shows the fingerprint and asks. `yes`: refuses. `accept-new` and `no`: saves the key and connects |
+
+Graft is stricter than OpenSSH for a changed or revoked key. OpenSSH connects to such a server when `StrictHostKeyChecking` is `no`, but turns off agent and port forwarding, which graft depends on.
+
+The daemon has no terminal, so it sends the unknown key back to the CLI, which asks, adds the key to the first `UserKnownHostsFile` and tries again. The second attempt reads the file again, so only the key that was approved is trusted. Without a terminal, and for automatic reconnects, graft does not ask. The error, which `graft status` also shows, has an `ssh` command that asks about the key and saves it. The daemon keeps retrying and connects once the key is there.
+
+A known_hosts file or `~/.ssh/config` that exists but cannot be read stops the connection. On macOS this can happen when it is a link into a cloud folder such as Dropbox, which the system can keep a background process out of. Allow graft under **Privacy & Security > Files & Folders** in System Settings, or keep the file outside that folder.
+
+`RevokedHostKeys` is not supported, and graft refuses to connect to a host that sets it. `KnownHostsCommand` and `VerifyHostKeyDNS` have no effect, so a host known only through them counts as unknown.
 
 ## Key directories
 

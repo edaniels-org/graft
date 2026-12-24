@@ -1,9 +1,11 @@
 package graft
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mutagen-io/mutagen/pkg/logging"
@@ -24,9 +27,8 @@ import (
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
-// A Server in graft is what implements the GraftService monolith.
-//
-// TODO(erd): Consider splitting the server into a gRPC transport layer and a services layer.
+// A Server in graft is what implements the GraftService monolith. Its RPC methods, in the server_grpc files,
+// are the transport layer over the services it owns, such as the ConnectionManager and the SessionManager.
 type Server struct {
 	graftv1.UnimplementedGraftServiceServer
 
@@ -48,7 +50,7 @@ type Server struct {
 	serverMu               sync.Mutex
 	oobListenersMu         sync.Mutex
 	closed                 bool
-	restartRequested       bool
+	restartRequested       atomic.Bool
 	buffLineWriter         *BufferedLineWriter
 
 	identity string
@@ -268,6 +270,19 @@ func (srv *Server) Run(runCtx context.Context) error {
 	srv.runCtx = runCtx
 	srv.serverMu.Unlock()
 
+	// Bind before starting any work, so that a failure leaves nothing running. A client that connects from here
+	// on waits for Serve below.
+	listener, err := listenUnixSocket(srv.sockPath)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	if err := os.WriteFile(srv.pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		listener.Close()
+
+		return errors.Wrap(err)
+	}
+
 	if srv.role == ServerRoleRemote {
 		// Clean up command groups a previous daemon incarnation left behind,
 		// adopt the held commands it left running, then periodically forget
@@ -280,6 +295,8 @@ func (srv *Server) Run(runCtx context.Context) error {
 	}
 
 	if srv.role == ServerRoleLocal {
+		saved := srv.registerSavedConnections(runCtx)
+
 		srv.activeWorkers.Go(func() {
 			srv.connMgr.Run(runCtx)
 		})
@@ -287,28 +304,11 @@ func (srv *Server) Run(runCtx context.Context) error {
 			srv.sessMgr.Run(runCtx)
 		})
 		srv.activeWorkers.Go(func() {
-			err := srv.restore(runCtx)
-			if err != nil {
-				if !IsCanceledError(err) {
-					slog.ErrorContext(runCtx, "error restoring server", "error", err)
-				}
-			}
+			srv.connectSavedConnections(runCtx, saved)
 		})
 		srv.activeWorkers.Go(func() {
 			srv.reconcileLoop(runCtx)
 		})
-	}
-
-	listener, err := listenUnixSocket(srv.sockPath)
-	if err != nil {
-		// TODO(erd): Listen failure may leave restore goroutine blocked indefinitely.
-		return errors.Wrap(err)
-	}
-
-	if err := os.WriteFile(srv.pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
-		listener.Close()
-
-		return errors.Wrap(err)
 	}
 
 	slog.InfoContext(runCtx, "serving", "address", listener.Addr().String())
@@ -363,85 +363,74 @@ func (srv *Server) connectionConfigsSnapshot() []ConnectionConfig {
 	return snapshot
 }
 
-// restore is a critical step of server startup. All connections specified in the config are reestablished here.
-func (srv *Server) restore(runCtx context.Context) error {
+// savedConnection is a connection from the config that is registered and not yet connected.
+type savedConnection struct {
+	conn    *Connection
+	destURL *url.URL
+}
+
+// registerSavedConnections registers every connection in the config, so that they all exist before the server
+// takes requests. It connects none of them, which is up to connectSavedConnections. It logs and skips the ones
+// that are not valid.
+func (srv *Server) registerSavedConnections(ctx context.Context) []savedConnection {
 	connConfigs := srv.connectionConfigsSnapshot()
-	errs := make(chan error, len(connConfigs))
+	saved := make([]savedConnection, 0, len(connConfigs))
 
-	// restore each connection in parallel (no limit).
-	for _, connConfig := range connConfigs {
-		go func(conf ConnectionConfig) {
-			// TODO(erd): conditionally re-install
-			slog.DebugContext(runCtx, "restoring", "name", conf.Name)
+	for _, conf := range connConfigs {
+		destURL, err := ParseDestination(conf.Destination)
+		if err != nil {
+			slog.ErrorContext(ctx, "error restoring connection", "name", conf.Name, "error", err)
 
-			destURL, err := ParseDestination(conf.Destination)
-			if err != nil {
-				errs <- err
+			continue
+		}
 
-				return
+		conn, err := srv.connMgr.Register(ctx, conf.Name, destURL, conf.LocalRoot, conf.RemoteRoot, srv.identity, conf.Background)
+		if err != nil {
+			slog.ErrorContext(ctx, "error restoring connection", "name", conf.Name, "error", err)
+
+			continue
+		}
+
+		for _, portSpec := range conf.Ports {
+			if _, err := ParsePortSpec(portSpec); err != nil {
+				slog.ErrorContext(ctx, "invalid port spec in config, skipping", "name", conf.Name, "spec", portSpec, "error", err)
 			}
+		}
 
-			// TODO(erd): the restoration of this could probably be similar to initialization so that we don't
-			// need to write duplicate code.
-			_, err = srv.connMgr.Restore(
-				runCtx, conf.Name, destURL, conf.LocalRoot, conf.RemoteRoot, srv.identity, conf.Background)
-			if err != nil {
-				slog.ErrorContext(runCtx, "error restoring connection", "name", conf.Name, "error", err)
+		saved = append(saved, savedConnection{conn: conn, destURL: destURL})
+	}
 
-				errs <- err
+	return saved
+}
 
-				return
-			}
+// connectSavedConnections connects the registered connections in parallel (no limit) and applies their config.
+// The reconcile loop does the latter for the ones that only connect later.
+func (srv *Server) connectSavedConnections(runCtx context.Context, saved []savedConnection) {
+	var connecting sync.WaitGroup
+	defer connecting.Wait()
 
-			var fwdIntents []ForwardCommandIntent
-			for _, fwd := range conf.Forward {
-				fwdIntents = append(fwdIntents, ForwardCommandIntent{Name: fwd, Prefix: false})
-			}
+	for _, restoring := range saved {
+		connecting.Go(func() {
+			name := restoring.conn.Name()
 
-			for _, fwd := range conf.PrefixForward {
-				fwdIntents = append(fwdIntents, ForwardCommandIntent{Name: fwd, Prefix: true})
-			}
-
-			if err := srv.connMgr.UpdateForwardCommands(conf.Name, fwdIntents); err != nil {
-				slog.ErrorContext(runCtx, "error updating forward commands for connection", "name", conf.Name, "error", err)
-
-				errs <- err
-
-				return
-			}
-
-			for _, syncIntent := range conf.Synchronizations {
-				shadowed, err := srv.connMgr.EstablishSynchronization(
-					runCtx,
-					conf.Name,
-					SynchronizationIntentFromConfig(syncIntent),
-					srv.synchronizationManager,
-				)
-				if err != nil {
-					slog.ErrorContext(runCtx, "error re-establishing synchronization for connection", "name", conf.Name, "error", err)
-
-					errs <- err
-
-					return
+			if err := srv.connMgr.Connect(runCtx, restoring.conn, restoring.destURL, srv.identity); err != nil {
+				if !IsCanceledError(err) {
+					slog.ErrorContext(runCtx, "error restoring connection", "name", name, "error", err)
 				}
 
-				logShadowedSyncIncludes(runCtx, conf.Name, syncIntent.FromLocal, shadowed)
+				return
 			}
 
-			srv.restorePortForwards(runCtx, conf)
+			// The config can have changed while connecting.
+			for _, conf := range srv.connectionConfigsSnapshot() {
+				if conf.Name == name {
+					srv.applyConnectionSpec(runCtx, restoring.conn, conf)
+				}
+			}
 
-			slog.DebugContext(runCtx, "restored connection", "name", conf.Name)
-
-			errs <- nil
-		}(connConfig)
+			slog.DebugContext(runCtx, "restored connection", "name", name)
+		})
 	}
-
-	allErrs := make([]error, 0, len(connConfigs))
-	for range connConfigs {
-		allErrs = append(allErrs, <-errs)
-	}
-
-	return errors.Join(allErrs...)
 }
 
 // reconcileInterval is how often the server reconciles desired connection state
@@ -543,6 +532,21 @@ func (srv *Server) saveReplacedContainer(conn *Connection, conf ConnectionConfig
 
 			srv.persistConfig()
 		}
+	}
+}
+
+// contextUntilStopped returns ctx, which also ends when the server stops. Must be called with serverMu held.
+func (srv *Server) contextUntilStopped(ctx context.Context) (context.Context, func()) {
+	if srv.runCtx == nil {
+		return ctx, func() {}
+	}
+
+	stoppable, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(srv.runCtx, func() { cancel(context.Cause(srv.runCtx)) })
+
+	return stoppable, func() {
+		stop()
+		cancel(nil)
 	}
 }
 
@@ -808,35 +812,15 @@ func computeMissingEnvForward(desired, active []string) []string {
 	return missing
 }
 
-func (srv *Server) restorePortForwards(ctx context.Context, conf ConnectionConfig) {
-	if len(conf.Ports) == 0 {
-		return
+// saveNewConnection adds a connection to the config and persists it. Connecting again under the same name keeps
+// what is saved. Must be called with serverMu held.
+func (srv *Server) saveNewConnection(conf ConnectionConfig) {
+	isSaved := func(saved ConnectionConfig) bool { return saved.Name == conf.Name }
+	if !slices.ContainsFunc(srv.rootConfig.Connections, isSaved) {
+		srv.rootConfig.Connections = append(srv.rootConfig.Connections, conf)
 	}
 
-	conn, err := srv.connMgr.Connection(conf.Name)
-	if err != nil {
-		slog.ErrorContext(ctx, "error getting connection for port restore",
-			"name", conf.Name, "error", err)
-
-		return
-	}
-
-	daemon := conn.lockedDaemon()
-
-	for _, portSpec := range conf.Ports {
-		parsed, parseErr := ParsePortSpec(portSpec)
-		if parseErr != nil {
-			slog.ErrorContext(ctx, "invalid port spec in config, skipping",
-				"name", conf.Name, "spec", portSpec, "error", parseErr)
-
-			continue
-		}
-
-		if fwdErr := daemon.AddExplicitPortForward(ctx, parsed); fwdErr != nil {
-			slog.ErrorContext(ctx, "error restoring explicit port forward",
-				"name", conf.Name, "spec", portSpec, "error", fwdErr)
-		}
-	}
+	srv.persistConfig()
 }
 
 func (srv *Server) persistConfig() {
@@ -863,14 +847,13 @@ func (srv *Server) UpdateForwardCommands(commands []ForwardCommandIntent, toDest
 	for idx, connConfig := range srv.rootConfig.Connections {
 		if connConfig.Name == conn.Name() {
 			for _, cmd := range commands {
-				// TODO(erd): Prevent duplicate command entries; currently appends without dedup.
 				if cmd.Prefix {
-					connConfig.PrefixForward = append(connConfig.PrefixForward, cmd.Name)
+					connConfig.PrefixForward = appendMissing(connConfig.PrefixForward, cmd.Name)
 
 					continue
 				}
 
-				connConfig.Forward = append(connConfig.Forward, cmd.Name)
+				connConfig.Forward = appendMissing(connConfig.Forward, cmd.Name)
 			}
 
 			srv.rootConfig.Connections[idx] = connConfig
@@ -942,23 +925,13 @@ func (srv *Server) UpdateEnvForward(names []string, toDestination string) error 
 		return err
 	}
 
-	// Skip names already forwarded: ConnectionConfig.Validate rejects
-	// duplicate EnvForward entries, so blindly appending here would corrupt
-	// rootConfig in memory the moment the same name is added twice (a
-	// perfectly natural thing to do), permanently failing every future
-	// persistConfig call (for any feature) until the daemon restarts.
-	missing := computeMissingEnvForward(names, conn.EnvForwardNames())
-	if len(missing) == 0 {
-		return nil
-	}
-
-	if err := srv.connMgr.UpdateEnvForward(conn.Name(), missing); err != nil {
+	if err := srv.connMgr.UpdateEnvForward(conn.Name(), names); err != nil {
 		return err
 	}
 
 	for idx, connConfig := range srv.rootConfig.Connections {
 		if connConfig.Name == conn.Name() {
-			connConfig.EnvForward = append(connConfig.EnvForward, missing...)
+			connConfig.EnvForward = appendMissing(connConfig.EnvForward, names...)
 			srv.rootConfig.Connections[idx] = connConfig
 
 			break
@@ -1054,12 +1027,9 @@ func (srv *Server) SetForwardAgent(enabled bool, toDestination string) error {
 	return nil
 }
 
-// UpdateSynchronizations updates the connection associated with the destination label with the latest
-// synchronization info.
-//
-// TODO(erd): this method seems a little weird compared to UpdateForwardCommands considering it looks at
-// the connection for state instead of providing it state.
-func (srv *Server) UpdateSynchronizations(forConn string) error {
+// UpdateSynchronization saves the active synchronization of fromLocal, as the connection resolved it, and then
+// persists the config. Other synchronizations in the config stay, whether or not they are active yet.
+func (srv *Server) UpdateSynchronization(forConn, fromLocal string) error {
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
@@ -1070,14 +1040,19 @@ func (srv *Server) UpdateSynchronizations(forConn string) error {
 
 	for idx, connConfig := range srv.rootConfig.Connections {
 		if connConfig.Name == conn.Name() {
-			intents := conn.Synchronizations()
-
-			intentConfigs := make([]SynchronizationIntentConfig, 0, len(intents))
 			for _, intent := range conn.Synchronizations() {
-				intentConfigs = append(intentConfigs, intent.AsConfig())
+				if intent.FromLocal != fromLocal {
+					continue
+				}
+
+				isSaved := func(saved SynchronizationIntentConfig) bool {
+					return canonicalFromLocal(connConfig.LocalRoot, saved.FromLocal) == fromLocal
+				}
+				connConfig.Synchronizations = append(
+					slices.DeleteFunc(connConfig.Synchronizations, isSaved), intent.AsConfig())
 			}
 
-			connConfig.Synchronizations = intentConfigs
+			connConfig.RemoteRoot = cmp.Or(connConfig.RemoteRoot, conn.RemoteRoot())
 			srv.rootConfig.Connections[idx] = connConfig
 
 			break
@@ -1104,11 +1079,12 @@ func (srv *Server) Close() {
 	defer os.Remove(srv.sockPath)
 	defer os.Remove(srv.pidPath)
 
-	if srv.runCtx == nil {
+	started := srv.runCtx != nil
+	srv.serverMu.Unlock()
+
+	if !started {
 		return
 	}
-
-	srv.serverMu.Unlock()
 
 	// Close connections before Shutdown. Shutdown halts the controllers,
 	// after which Pause fails with "controller disabled" and never flips the
@@ -1162,8 +1138,5 @@ func (r ServerRole) String() string {
 
 // RestartRequested returns whether or not the server has been asked to restart.
 func (srv *Server) RestartRequested() bool {
-	srv.serverMu.Lock()
-	defer srv.serverMu.Unlock()
-
-	return srv.restartRequested
+	return srv.restartRequested.Load()
 }

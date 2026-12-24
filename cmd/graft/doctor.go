@@ -82,10 +82,10 @@ func printResult(r graft.CheckResult) {
 		tag = color.RedString("[FAIL]")
 	}
 
-	fmt.Fprintf(os.Stderr, "%s %s: %s\n", tag, r.Name, r.Message)
+	fmt.Fprintf(os.Stderr, "%s %s: %s\n", tag, r.Name, graft.Printable(r.Message))
 
 	for _, d := range r.Details {
-		fmt.Fprintf(os.Stderr, "       %s\n", d)
+		fmt.Fprintf(os.Stderr, "       %s\n", graft.Printable(d))
 	}
 }
 
@@ -143,6 +143,7 @@ func runRemoteChecks(ctx context.Context, destination string) bool {
 	}
 
 	sshDetails := graft.ResolveSSHDetails(
+		ctx,
 		destURL.Hostname(),
 		destURL.Port(),
 		destUser,
@@ -162,7 +163,7 @@ func runRemoteChecks(ctx context.Context, destination string) bool {
 	}
 
 	// Connect to remote.
-	factory := graft.NewSSHConnectorFactory()
+	factory := graft.NewReadOnlySSHConnectorFactory()
 
 	connector, err := factory.CreateConnector(ctx, destURL, identity)
 	if err != nil {

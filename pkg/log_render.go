@@ -42,7 +42,7 @@ func RenderJSONLogLine(w io.Writer, line string) {
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
 		// Not valid JSON; write raw line.
-		fmt.Fprintln(w, line)
+		fmt.Fprintln(w, Printable(line))
 
 		return
 	}
@@ -93,7 +93,7 @@ func RenderJSONLogLine(w io.Writer, line string) {
 	// Time - faint.
 	if timeStr != "" {
 		buf.WriteString(ansiFaint)
-		buf.WriteString(timeStr)
+		buf.WriteString(PrintableLine(timeStr))
 		buf.WriteString(ansiNormalIntensity)
 		buf.WriteByte(' ')
 	}
@@ -101,7 +101,7 @@ func RenderJSONLogLine(w io.Writer, line string) {
 	// Level - colored, padded to 5 chars.
 	levelColor := levelANSIColor(level)
 	buf.WriteString(levelColor)
-	buf.WriteString(padLevel(level))
+	buf.WriteString(padLevel(PrintableLine(level)))
 	buf.WriteString(ansiReset)
 	buf.WriteByte(' ')
 
@@ -109,13 +109,13 @@ func RenderJSONLogLine(w io.Writer, line string) {
 	if source != "" {
 		buf.WriteString(ansiFgBlue)
 		buf.WriteString(ansiUnderline)
-		buf.WriteString(source)
+		buf.WriteString(PrintableLine(source))
 		buf.WriteString(ansiReset)
 		buf.WriteByte(' ')
 	}
 
 	// Message - plain.
-	buf.WriteString(msg)
+	buf.WriteString(Printable(msg))
 	buf.WriteByte(' ')
 
 	// Attributes - faint+bold key, cyan/red value.
@@ -129,7 +129,7 @@ func RenderJSONLogLine(w io.Writer, line string) {
 			buf.WriteString(ansiFgRed)
 		}
 
-		buf.WriteString(a.key)
+		buf.WriteString(PrintableLine(a.key))
 		buf.WriteByte('=')
 		buf.WriteString(ansiNormalIntensity)
 
@@ -137,7 +137,7 @@ func RenderJSONLogLine(w io.Writer, line string) {
 			buf.WriteString(ansiFgCyan)
 		}
 
-		buf.WriteString(a.val)
+		buf.WriteString(Printable(a.val))
 		buf.WriteString(ansiReset)
 		buf.WriteByte(' ')
 	}

@@ -56,12 +56,15 @@ type remoteDaemon struct {
 
 	//nolint:containedctx // long-lived context for monitoring goroutines; set by ConnectionManager
 	runCtx context.Context
+	// beforeConnect, if set, runs before each attempt to reach the remote, which is not made if it fails.
+	beforeConnect func(ctx context.Context) error
 
 	mu                sync.Mutex
 	state             ConnectionState
 	stateReason       string
 	closed            bool
 	reconnecting      bool
+	attempting        chan struct{} // holds an element while retry runs
 	remoteConn        RemoteDaemonConnection
 	homeDir           string
 	remoteSocketPath  string
@@ -100,8 +103,9 @@ type remoteDaemon struct {
 	initErr      error         // result stored by the first Initialize caller
 	supersededBy *remoteDaemon // set when an existing daemon already handles this destination
 
-	mapKey   string // key in ConnectionManager.daemons; managed under connMgrMu
-	refCount int    // managed by ConnectionManager under connMgrMu
+	mapKey    string // key in ConnectionManager.daemons; managed under connMgrMu
+	connectAs string // requested destination that the connector looks up in the ssh config; managed under connMgrMu
+	refCount  int    // managed by ConnectionManager under connMgrMu
 }
 
 // newRemoteDaemon creates a remoteDaemon that owns the given connector.
@@ -111,6 +115,7 @@ func newRemoteDaemon(connector RemoteConnector, logLevel slog.Level) *remoteDaem
 		logLevel:      logLevel,
 		portForwards:  map[string]*activePortForward{},
 		explicitPorts: map[string]PortForwardSpec{},
+		attempting:    make(chan struct{}, 1),
 	}
 	d.availableCommands.Store(&[]string{})
 	d.availableCommandsByDirectory.Store(&map[string][]string{})
@@ -136,11 +141,11 @@ func (d *remoteDaemon) setState(newState ConnectionState) {
 	d.setStateWithReason(newState, "")
 }
 
-// setStateWithReason sets the daemon into a new state with a reason.
+// setStateWithReason sets the daemon into a new state with a reason, which can have text that the remote chose.
 func (d *remoteDaemon) setStateWithReason(newState ConnectionState, reason string) {
 	d.mu.Lock()
 	d.state = newState
-	d.stateReason = reason
+	d.stateReason = PrintableLine(reason)
 	d.mu.Unlock()
 }
 
@@ -417,17 +422,28 @@ func (d *remoteDaemon) Initialize(ctx context.Context, afterTransport func() err
 	panic("unreachable")
 }
 
+// initializeRemote connects to the remote, unless the connections that share the daemon do not agree on how.
+func (d *remoteDaemon) initializeRemote(ctx context.Context) (bool, error) {
+	if d.beforeConnect != nil {
+		if err := d.beforeConnect(ctx); err != nil {
+			return false, err
+		}
+	}
+
+	return d.connector.InitializeRemote(ctx) //nolint:wrapcheck // the callers do
+}
+
 // doInitialize performs the actual initialization: transport setup, optional
 // callback, and daemon installation.
 func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() error) error {
 	initCtx, cancel := context.WithTimeout(ctx, initializeTimeout)
 	defer cancel()
 
-	alreadyInit, err := d.connector.InitializeRemote(initCtx)
+	alreadyInit, err := d.initializeRemote(initCtx)
 
 	// A remote that existed before this call, such as the container of a saved connection, is kept.
-	fail := func() {
-		d.setState(ConnectionStateFailed)
+	fail := func(cause error) {
+		d.setStateWithReason(ConnectionStateFailed, cause.Error())
 
 		undoInit := d.connector.DeinitializeRemote
 		if alreadyInit {
@@ -440,7 +456,7 @@ func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() e
 	}
 
 	if err != nil {
-		fail()
+		fail(err)
 
 		return errors.Wrap(err)
 	}
@@ -448,7 +464,7 @@ func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() e
 	if afterTransport != nil {
 		if err := afterTransport(); err != nil {
 			if !errors.Is(err, errDaemonSuperseded) {
-				fail()
+				fail(err)
 			}
 
 			return err
@@ -456,7 +472,7 @@ func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() e
 	}
 
 	if err := d.ensureDaemon(ctx); err != nil {
-		fail()
+		fail(err)
 
 		return err
 	}
@@ -877,15 +893,25 @@ func (d *remoteDaemon) teardownForReconnect(ctx context.Context) {
 	}
 }
 
-// reconnectOnce tries a single reconnect attempt.
-func (d *remoteDaemon) reconnectOnce(ctx context.Context) bool {
+// setReconnectReason records why the daemon is still down, for status output.
+func (d *remoteDaemon) setReconnectReason(reason string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.state == ConnectionStateReconnecting || d.state == ConnectionStateFailed {
+		d.stateReason = PrintableLine(reason)
+	}
+}
+
+// reconnectOnce connects to the remote again and makes sure that its daemon runs.
+func (d *remoteDaemon) reconnectOnce(ctx context.Context) error {
 	initCtx, cancel := context.WithTimeout(ctx, initializeTimeout)
 	defer cancel()
 
-	if _, err := d.connector.InitializeRemote(initCtx); err != nil {
+	if _, err := d.initializeRemote(initCtx); err != nil {
 		slog.ErrorContext(ctx, "error re-initializing transport during reconnect", "error", err)
 
-		return false
+		return errors.Wrap(err)
 	}
 
 	d.resetDiscovery()
@@ -893,10 +919,74 @@ func (d *remoteDaemon) reconnectOnce(ctx context.Context) bool {
 	if err := d.ensureDaemon(ctx); err != nil {
 		slog.ErrorContext(ctx, "error ensuring daemon during reconnect", "error", err)
 
-		return false
+		return err
 	}
 
-	return true
+	return nil
+}
+
+var errDaemonConnectionClosed = errors.NewBare("connection closed")
+
+// retry makes one attempt to connect a daemon that is down. Attempts run one at a time, and it makes none if an
+// earlier one connected the daemon meanwhile. It returns errDaemonConnectionClosed if the daemon is closed.
+func (d *remoteDaemon) retry(ctx context.Context) error {
+	select {
+	case d.attempting <- struct{}{}:
+		defer func() { <-d.attempting }()
+	case <-ctx.Done():
+		return errors.Wrap(context.Cause(ctx))
+	}
+
+	d.mu.Lock()
+	state, closed := d.state, d.closed
+	d.mu.Unlock()
+
+	if closed {
+		return errors.Wrap(errDaemonConnectionClosed)
+	}
+
+	if state == ConnectionStateConnected {
+		return nil
+	}
+
+	if err := d.reconnectOnce(ctx); err != nil {
+		d.setReconnectReason(err.Error())
+
+		return err
+	}
+
+	d.mu.Lock()
+
+	if d.closed {
+		d.mu.Unlock()
+
+		return errors.Wrap(errDaemonConnectionClosed)
+	}
+
+	d.state = ConnectionStateConnected
+	d.stateReason = ""
+	d.mu.Unlock()
+
+	slog.InfoContext(ctx, "reconnected successfully", "destination", d.connector.Destination())
+
+	d.monitor()
+	d.monitorPorts()
+
+	return nil
+}
+
+// failedToInitialize returns whether Initialize ran and failed, after which it returns the same error forever.
+func (d *remoteDaemon) failedToInitialize() bool {
+	d.mu.Lock()
+	done := d.initDone
+	d.mu.Unlock()
+
+	select {
+	case <-done:
+		return d.initErr != nil && !errors.Is(d.initErr, errDaemonSuperseded)
+	default:
+		return false
+	}
 }
 
 // Reconnect attempts to re-establish a broken connection, retrying with
@@ -914,43 +1004,36 @@ func (d *remoteDaemon) Reconnect(runCtx context.Context) bool {
 	d.state = ConnectionStateReconnecting
 	d.mu.Unlock()
 
-	d.teardownForReconnect(runCtx)
+	defer func() {
+		d.mu.Lock()
+		d.reconnecting = false
+		d.mu.Unlock()
+	}()
+
+	// An attempt that is running may connect the daemon, which must then stay connected.
+	select {
+	case d.attempting <- struct{}{}:
+	case <-runCtx.Done():
+		return false
+	}
+
+	if state, _ := d.State(); state == ConnectionStateReconnecting {
+		d.teardownForReconnect(runCtx)
+	}
+
+	<-d.attempting
 
 	backoff := reconnectInitialBackoff
 
 	for {
-		if d.reconnectOnce(runCtx) {
-			d.mu.Lock()
-
-			if d.closed {
-				d.reconnecting = false
-				d.mu.Unlock()
-
-				return false
-			}
-
-			d.state = ConnectionStateConnected
-			d.reconnecting = false
-			d.mu.Unlock()
-
-			slog.InfoContext(runCtx, "reconnected successfully", "destination", d.connector.Destination())
-
-			d.monitor()
-			d.monitorPorts()
-
+		err := d.retry(runCtx)
+		if err == nil {
 			return true
 		}
 
-		d.mu.Lock()
-
-		if d.closed {
-			d.reconnecting = false
-			d.mu.Unlock()
-
+		if errors.Is(err, errDaemonConnectionClosed) {
 			return false
 		}
-
-		d.mu.Unlock()
 
 		slog.WarnContext(runCtx, "reconnect attempt failed, retrying",
 			"destination", d.connector.Destination(), "backoff", backoff)
@@ -959,10 +1042,6 @@ func (d *remoteDaemon) Reconnect(runCtx context.Context) bool {
 		case <-time.After(backoff):
 			backoff = min(backoff*2, reconnectMaxBackoff) //nolint:mnd // exponential backoff doubling
 		case <-runCtx.Done():
-			d.mu.Lock()
-			d.reconnecting = false
-			d.mu.Unlock()
-
 			return false
 		}
 	}
@@ -1386,6 +1465,11 @@ func (d *remoteDaemon) reconcilePortForwards(ctx context.Context, remotePorts []
 
 	remoteSet := make(map[string]*graftv1.PortInfo, len(remotePorts))
 	for _, p := range remotePorts {
+		// The protocol is shown to the user and to agents, so it must not be any text the remote likes.
+		if p.GetProtocol() != ProtocolTCP && p.GetProtocol() != ProtocolUDP {
+			continue
+		}
+
 		remoteSet[portForwardKey(p.GetProtocol(), p.GetPort())] = p
 	}
 

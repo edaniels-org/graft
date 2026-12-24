@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -92,6 +93,23 @@ func newTestSessionManager(t *testing.T, conns map[string]*Connection) (*Session
 	}
 
 	return mgr, sessionsRoot
+}
+
+// newTestServer returns a local daemon that is not running, with saved connections and with conns.
+func newTestServer(t *testing.T, saved []ConnectionConfig, conns ...*Connection) *Server {
+	t.Helper()
+
+	t.Setenv("GRAFT_STATE_HOME", mkShortTempDir(t, "sess-"))
+
+	srv, err := NewServer(&RootConfig{Connections: saved}, ServerRoleLocal, "", true, &BufferedLineWriter{MaxLines: 10}, "", slog.LevelDebug)
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(srv.Close)
+
+	for _, conn := range conns {
+		srv.connMgr.connections[conn.Name()] = conn
+	}
+
+	return srv
 }
 
 func TestUpdateSessionCWDReconciles(t *testing.T) {

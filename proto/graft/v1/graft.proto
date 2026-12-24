@@ -16,9 +16,8 @@ option go_package = "github.com/edaniels/graft/gen/proto/graftv1";
 // also it's entirely possible for a local daemon to service a client as a remote
 // daemon, albeit probably pointless.
 //
-// For now, we'll keep the service combined and you will notice many method that utilize
-// presence/non-presenec of pids and connection names to distinguish where the command
-// is intended to be processed.
+// The service is combined, so many methods use the presence or absence of pids and
+// connection names to distinguish where the command is intended to be processed.
 service GraftService {
   //
   // Administrative commands
@@ -43,8 +42,9 @@ service GraftService {
   // progress information while an RPC command is running instead of creating complicated
   // streaming protos that provide this information.
   //
-  // TODO(erd): Evaluate if the correlation id concept is needed. It doesn't seem like it is
-  // and the demuxing could be eliminated without it.
+  // Every subscriber gets the messages of all clients. A client sends a correlation id in the co_id header
+  // of its other RPCs and prints only the messages that carry it, so that it does not show the progress of
+  // a command running in another terminal.
   rpc OOBMessages(OOBMessagesRequest) returns (stream OOBMessagesResponse) {}
 
   //
@@ -72,8 +72,7 @@ service GraftService {
   rpc GetConnectionAvailableCommands(GetConnectionAvailableCommandsRequest) returns (GetConnectionAvailableCommandsResponse) {}
 
   // UpdateConnectionForwardCommands adds the specified commands to be forwarded for a connection.
-  //
-  // TODO(erd): should this be replace or insert?
+  // Commands that are already forwarded stay forwarded, and adding one again changes nothing.
   rpc UpdateConnectionForwardCommands(UpdateConnectionForwardCommandsRequest) returns (UpdateConnectionForwardCommandsResponse) {}
 
   // RemoveConnectionForwardCommands removes the specified commands from being forwarded for a connection.
@@ -110,10 +109,12 @@ service GraftService {
   // - allows us to move away from mutagen if needed
   //
   // The protocol is binary/opaque to us. It's a protobuf based protocol but not gRPC. We could actually
-  // implement the idea of local/remote endpoints but it's a lot easier to just pass it through for now.
+  // implement the idea of local/remote endpoints but it's a lot easier to just pass it through.
   rpc SyncFilesToConnectionProtocol(stream SyncFilesToConnectionProtocolRequest) returns (stream SyncFilesToConnectionProtocolResponse) {}
 
-  // TODO(erd): Consider integrating ForwardSSHAgent into connection initialization.
+  // ForwardSSHAgent carries the SSH agent protocol to a connection's remote daemon, which offers it to
+  // commands as SSH_AUTH_SOCK for as long as the stream is open. The local daemon opens the stream on its own
+  // for connections with agent forwarding enabled (see SetConnectionForwardAgent).
   rpc ForwardSSHAgent(stream ForwardSSHAgentRequest) returns (stream ForwardSSHAgentResponse) {}
 
   //
@@ -326,11 +327,13 @@ message InitializeSSHConnectionRequest {
   string local_root = 6;
   string remote_root = 7;
   bool background = 8;
-  bool will_sync = 9; // in a separate command that would likely be better here
+  bool will_sync = 9; // SyncFilesToConnection follows, and until then no command runs in sync_source_dir
+  string sync_source_dir = 10; // with will_sync, the local directory it will sync, or empty if not known
 }
 
 message InitializeSSHConnectionResponse {
   string name = 1;
+  string note = 2; // something the user should know about the connection, or empty
 }
 
 message InitializeContainerConnectionRequest {
@@ -342,7 +345,8 @@ message InitializeContainerConnectionRequest {
   string local_root = 6;
   string remote_root = 7;
   bool background = 8;
-  bool will_sync = 9; // in a separate command that would likely be better here
+  bool will_sync = 9; // SyncFilesToConnection follows, and until then no command runs in sync_source_dir
+  string sync_source_dir = 10; // with will_sync, the local directory it will sync, or empty if not known
 }
 
 message InitializeContainerConnectionResponse {

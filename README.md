@@ -346,7 +346,7 @@ See [docs/architecture.md](docs/architecture.md) for how graft works internally.
 
 ## Security
 
-See [docs/architecture.md#security-model](docs/architecture.md#security-model).
+Graft checks SSH host keys against your known_hosts files and asks about new hosts, as `ssh` does. See [docs/architecture.md#security-model](docs/architecture.md#security-model).
 
 ## Contributing
 

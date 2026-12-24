@@ -322,7 +322,7 @@ func resolveProjectConnectParams(in resolveProjectConnectInput) graft.ConnectPar
 	// narrower project sync redundant.
 	if in.syncWorkspace && in.workspaceDir != "" {
 		relPath, err := filepath.Rel(in.workspaceDir, in.projectDir)
-		if err == nil && relPath != "." {
+		if err == nil && in.destConfig.SyncTo != "" {
 			params.RemoteRoot = filepath.Join(in.destConfig.SyncTo, relPath)
 		}
 

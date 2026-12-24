@@ -118,7 +118,8 @@ func formatConnectionHintContext(hint string) string {
 
 // formatClaudeSessionStartContext formats a connection's resolved state,
 // shimmed commands, and port forwards as text for a Claude Code
-// SessionStart hook's additional context.
+// SessionStart hook's additional context. It leaves out the reason for the
+// state, which can have text that the remote chose.
 func formatClaudeSessionStartContext(
 	connName string,
 	cs *graftv1.ConnectionStatus,
@@ -128,10 +129,6 @@ func formatClaudeSessionStartContext(
 
 	fmt.Fprintf(&buf, "graft: this directory is connected to %q (%s) [%s]",
 		connName, cs.GetSafeDestination(), claudeConnectionStateText(cs.GetState()))
-
-	if reason := cs.GetStateReason(); reason != "" {
-		fmt.Fprintf(&buf, ": %s", reason)
-	}
 
 	buf.WriteString(".\n")
 

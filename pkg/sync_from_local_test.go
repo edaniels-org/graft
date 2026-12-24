@@ -299,7 +299,7 @@ func TestSyncFilesToConnectionResolvesRelativeSourceDir(t *testing.T) {
 
 	daemon.remoteConn = &fakeRemoteDaemonConn{cc: cc}
 
-	conn, err := connMgr.createConnection("c", localRoot, "/remote", daemon, false)
+	conn, err := connMgr.createConnection("c", localRoot, "", daemon, false)
 	test.That(t, err, test.ShouldBeNil)
 
 	t.Setenv("MUTAGEN_DATA_DIRECTORY", t.TempDir())
@@ -316,9 +316,8 @@ func TestSyncFilesToConnectionResolvesRelativeSourceDir(t *testing.T) {
 	srv := &Server{
 		connMgr: connMgr,
 		rootConfig: &RootConfig{Connections: []ConnectionConfig{{
-			Name:       "c",
-			LocalRoot:  localRoot,
-			RemoteRoot: "/remote",
+			Name:      "c",
+			LocalRoot: localRoot,
 		}}},
 		synchronizationManager: syncMgr,
 	}
@@ -333,6 +332,9 @@ func TestSyncFilesToConnectionResolvesRelativeSourceDir(t *testing.T) {
 	syncs := conn.Synchronizations()
 	test.That(t, len(syncs), test.ShouldEqual, 1)
 	test.That(t, syncs[0].FromLocal, test.ShouldEqual, localRoot)
+
+	// A connection without a remote root takes the one that its local root is synchronized to.
+	test.That(t, conn.RemoteRoot(), test.ShouldEqual, "/remote/x")
 
 	// The persisted config intent is canonical too, so restarts find the same
 	// session instead of creating a differently-named duplicate.

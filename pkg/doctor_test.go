@@ -140,7 +140,7 @@ func TestDoctorResolveSSHDetails(t *testing.T) {
 				},
 			},
 		}
-		details := ResolveSSHDetails("myhost", "", "", resolver)
+		details := ResolveSSHDetails(t.Context(), "myhost", "", "", resolver)
 		detailMap := detailsToMap(details)
 		test.That(t, detailMap["Hostname"], test.ShouldEqual, "actual.host.com")
 		test.That(t, detailMap["Port"], test.ShouldEqual, "2222")
@@ -153,7 +153,7 @@ func TestDoctorResolveSSHDetails(t *testing.T) {
 			values:    map[string]map[string]string{},
 			allValues: map[string]map[string][]string{},
 		}
-		details := ResolveSSHDetails("myhost", "3333", "myuser", resolver)
+		details := ResolveSSHDetails(t.Context(), "myhost", "3333", "myuser", resolver)
 		detailMap := detailsToMap(details)
 		test.That(t, detailMap["Hostname"], test.ShouldEqual, "myhost")
 		test.That(t, detailMap["Port"], test.ShouldEqual, "3333")

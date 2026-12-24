@@ -1,6 +1,8 @@
 package graft
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -111,9 +113,10 @@ func (client *LocalClient) GetStatus(ctx context.Context) (string, error) {
 
 		for _, syncStatus := range status.GetSyncStatuses() {
 			if syncStatus.GetGitReplica() {
-				fmt.Fprintf(&buf, "\n  Replicating %s -> %s (read-only git)", syncStatus.GetFromLocal(), syncStatus.GetToRemote())
+				fmt.Fprintf(&buf, "\n  Replicating %s -> %s (read-only git)",
+					syncStatus.GetFromLocal(), PrintableLine(syncStatus.GetToRemote()))
 			} else {
-				fmt.Fprintf(&buf, "\n  Synchronizing %s -> %s", syncStatus.GetFromLocal(), syncStatus.GetToRemote())
+				fmt.Fprintf(&buf, "\n  Synchronizing %s -> %s", syncStatus.GetFromLocal(), PrintableLine(syncStatus.GetToRemote()))
 
 				if includes := syncStatus.GetSyncInclude(); len(includes) != 0 {
 					fmt.Fprintf(&buf, " (including: %s)", strings.Join(includes, ", "))
@@ -236,7 +239,7 @@ func (client *LocalClient) PrintDaemonStatus(ctx context.Context, connectionName
 	}
 
 	fmt.Fprintf(w, "Daemon:  %s\n", color.GreenString("running"))
-	fmt.Fprintf(w, "Version: %s\n", versionString(resp.GetVersionInfo()))
+	fmt.Fprintf(w, "Version: %s\n", PrintableLine(versionString(resp.GetVersionInfo())))
 	fmt.Fprintf(w, "Health:  %s\n", healthy)
 	fmt.Fprintf(w, "Uptime:  %s\n", resp.GetUptime().AsDuration().String())
 
@@ -392,6 +395,11 @@ type ConnectParams struct {
 	Background bool
 }
 
+// syncSource returns the local directory that connecting synchronizes, if WithSync is set.
+func (params ConnectParams) syncSource() string {
+	return cmp.Or(params.SyncSource, params.LocalRoot)
+}
+
 // InitializeRemoteConnection sets up an SSH based connection.
 func (client *LocalClient) InitializeRemoteConnection(ctx context.Context, params ConnectParams) error {
 	if params.LocalRoot != "" {
@@ -407,21 +415,76 @@ func (client *LocalClient) InitializeRemoteConnection(ctx context.Context, param
 
 	fmt.Fprintf(client.outWriter, "initializing %s\n", params.Destination)
 
-	resp, err := client.InitializeSSHConnection(ctx, &graftv1.InitializeSSHConnectionRequest{
-		Name:        params.Name,
-		Destination: params.Destination,
-		UserName:    params.Username,
-		Pid:         client.ppid,
-		LocalRoot:   params.LocalRoot,
-		RemoteRoot:  params.RemoteRoot,
-		Background:  params.Background,
-		WillSync:    params.WithSync,
+	resp, err := client.initializeSSHAskingAboutHostKey(ctx, &graftv1.InitializeSSHConnectionRequest{
+		Name:          params.Name,
+		Destination:   params.Destination,
+		UserName:      params.Username,
+		Pid:           client.ppid,
+		LocalRoot:     params.LocalRoot,
+		RemoteRoot:    params.RemoteRoot,
+		Background:    params.Background,
+		WillSync:      params.WithSync,
+		SyncSourceDir: params.syncSource(),
 	})
 	if err != nil {
 		return client.handleError(err)
 	}
 
+	if note := resp.GetNote(); note != "" {
+		fmt.Fprintf(client.errWriter, "note: %s\n", Printable(note))
+	}
+
 	return client.postInitConnection(ctx, resp.GetName(), params)
+}
+
+// initializeSSHAskingAboutHostKey initializes an SSH connection. If the server's host key is unknown and
+// there is a terminal, it asks the user, saves an approved key and tries again. The second attempt only
+// trusts the key that was saved.
+func (client *LocalClient) initializeSSHAskingAboutHostKey(
+	ctx context.Context, req *graftv1.InitializeSSHConnectionRequest,
+) (*graftv1.InitializeSSHConnectionResponse, error) {
+	resp, err := client.InitializeSSHConnection(ctx, req)
+
+	unknown := unknownHostKeyFromError(err)
+	if unknown == nil || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return resp, errors.Wrap(err)
+	}
+
+	stdin := bufio.NewReader(os.Stdin)
+
+	if approveErr := unknown.approve(func(question string) (string, error) {
+		fmt.Fprint(client.errWriter, question)
+
+		return readLine(ctx, stdin)
+	}); approveErr != nil {
+		return nil, approveErr
+	}
+
+	resp, err = client.InitializeSSHConnection(ctx, req)
+
+	return resp, errors.Wrap(err)
+}
+
+// readLine reads a line, or returns the context's error if ctx ends first.
+func readLine(ctx context.Context, reader *bufio.Reader) (string, error) {
+	type result struct {
+		line string
+		err  error
+	}
+
+	results := make(chan result, 1)
+
+	go func() {
+		line, err := reader.ReadString('\n')
+		results <- result{line, err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", errors.Wrap(context.Cause(ctx))
+	case read := <-results:
+		return read.line, errors.Wrap(read.err)
+	}
 }
 
 // InitializeDockerConnection sets up a docker based connection by creating a new container.
@@ -438,6 +501,7 @@ func (client *LocalClient) InitializeDockerConnection(ctx context.Context, param
 		RemoteRoot:      params.RemoteRoot,
 		Background:      params.Background,
 		WillSync:        params.WithSync,
+		SyncSourceDir:   params.syncSource(),
 	})
 	if err != nil {
 		return client.handleError(err)
@@ -472,19 +536,14 @@ func (client *LocalClient) postInitConnection(
 	}
 
 	if params.WithSync {
-		syncSource := params.LocalRoot
 		syncDest := params.RemoteRoot
-
-		if params.SyncSource != "" {
-			syncSource = params.SyncSource
-		}
 
 		if params.SyncDest != "" {
 			syncDest = params.SyncDest
 		}
 
 		syncParams := SyncParams{
-			SourceDir:            syncSource,
+			SourceDir:            params.syncSource(),
 			DestDir:              syncDest,
 			ToConnectionName:     resolvedConnectionName,
 			SyncGit:              params.SyncGit,
@@ -598,7 +657,7 @@ func (client *LocalClient) PrintConnectionAvailableCommands(ctx context.Context,
 	}
 
 	for _, cmd := range resp.GetCommands() {
-		fmt.Fprintln(client.outWriter, cmd)
+		fmt.Fprintln(client.outWriter, PrintableLine(cmd))
 	}
 
 	return nil
@@ -705,7 +764,7 @@ func (client *LocalClient) RunCommandMultiTarget(
 			code, err := client.runCommandOnTarget(ctx, connName, command, arguments, stdin, &writeMu)
 			if err != nil {
 				writeMu.Lock()
-				fmt.Fprintf(client.errWriter, "[%s] error: %v\n", connName, err)
+				fmt.Fprintf(client.errWriter, "[%s] error: %s\n", connName, Printable(err.Error()))
 				writeMu.Unlock()
 
 				code = 1
@@ -1530,7 +1589,7 @@ func (client *LocalClient) Which(ctx context.Context, cmd string) error {
 		return client.handleError(err)
 	}
 
-	fmt.Fprintf(client.outWriter, "%s: %s\n", resp.GetConnectionName(), resp.GetRemotePath())
+	fmt.Fprintf(client.outWriter, "%s: %s\n", resp.GetConnectionName(), PrintableLine(resp.GetRemotePath()))
 
 	return nil
 }
@@ -1585,7 +1644,7 @@ func (client *LocalClient) SelectConnection(ctx context.Context) error {
 	}
 
 	for _, remapping := range selectResp.GetPathRemappings() {
-		fmt.Fprintf(client.outWriter, "\nRemapping %s->%s", remapping.GetFromPrefix(), remapping.GetToPrefix())
+		fmt.Fprintf(client.outWriter, "\nRemapping %s->%s", remapping.GetFromPrefix(), PrintableLine(remapping.GetToPrefix()))
 	}
 
 	fmt.Fprintln(client.outWriter)
@@ -1602,8 +1661,8 @@ func (client *LocalClient) DumpLogs(ctx context.Context, connectionName string) 
 		return client.handleError(err)
 	}
 
-	fmt.Fprintf(client.outWriter, "STDOUT:\n %s\n\n", resp.GetStdout())
-	fmt.Fprintf(client.outWriter, "STDERR:\n %s\n\n", resp.GetStderr())
+	fmt.Fprintf(client.outWriter, "STDOUT:\n %s\n\n", Printable(resp.GetStdout()))
+	fmt.Fprintf(client.outWriter, "STDERR:\n %s\n\n", Printable(resp.GetStderr()))
 
 	return nil
 }

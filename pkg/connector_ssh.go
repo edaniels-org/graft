@@ -8,8 +8,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -36,6 +37,8 @@ type sshConnectorFactory struct {
 	staticSigners []ssh.Signer
 	// agentTimeout is how long the ssh-agent gets to list its keys before it is skipped.
 	agentTimeout time.Duration
+	// readOnlyKnownHosts keeps accepted host keys from being saved.
+	readOnlyKnownHosts bool
 }
 
 func newSSHConnectorFactory() ConnectorFactory {
@@ -55,35 +58,47 @@ func (s *sshConnectorFactory) CreateConnector(
 type sshConnector struct {
 	identity string
 	scheme   *sshConnectorFactory
-	// requestedURL is the destination as it was given, before the ssh config resolved it into destURL.
-	requestedURL url.URL
-	destURL      *url.URL
 
+	// sshClientMu guards the fields below.
 	sshClientMu sync.Mutex
 	sshClient   *ssh.Client
+	// requestedURL is the destination as it was given, before the ssh config resolved it into destURL.
+	requestedURL url.URL
+	destURL      url.URL
+	// agreedKey is the [resolvedKey] that requestedURL must have to connect, or "" if any will do.
+	agreedKey string
 }
+
+var _ sharedConnector = (*sshConnector)(nil)
 
 // newSSHConnector returns an uninitialized ssh based [RemoteConnector].
 func (s *sshConnectorFactory) newSSHConnector(destURL *url.URL, identity string) RemoteConnector {
 	return &sshConnector{
 		identity:     identity,
 		requestedURL: *destURL,
-		destURL:      destURL,
+		destURL:      *destURL,
 		scheme:       s,
 	}
 }
 
 func (conn *sshConnector) Destination() string {
+	conn.sshClientMu.Lock()
+	defer conn.sshClientMu.Unlock()
+
 	return conn.destURL.String()
 }
 
 func (conn *sshConnector) SafeDestination() string {
-	host := conn.destURL.Hostname()
-	port := conn.destURL.Port()
+	conn.sshClientMu.Lock()
+	destURL := conn.destURL
+	conn.sshClientMu.Unlock()
+
+	host := destURL.Hostname()
+	port := destURL.Port()
 
 	var user string
-	if conn.destURL.User != nil {
-		user = conn.destURL.User.Username()
+	if destURL.User != nil {
+		user = destURL.User.Username()
 	}
 
 	result := host
@@ -126,55 +141,51 @@ func (conn *sshConnector) ProbeUDS(ctx context.Context) error {
 	return nil
 }
 
-// InitializeRemote connects to the remote destination over SSH. It returns the context's error if
-// initCtx ends first, even while the server or the ssh-agent is not answering.
-//
-// TODO(erd): utilize already init?
+// InitializeRemote connects to the remote destination over SSH, replacing any earlier connection. It
+// returns the context's error if initCtx ends first, even while the server or the ssh-agent is not
+// answering, and a *hostKeyError if the server's host key is not trusted.
 func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error) {
-	hostAlias := conn.requestedURL.Hostname()
-	explicitPort := conn.requestedURL.Port()
+	conn.sshClientMu.Lock()
+	requestedURL, agreedKey := conn.requestedURL, conn.agreedKey
+	conn.sshClientMu.Unlock()
 
-	var explicitUser string
-	if conn.requestedURL.User != nil {
-		explicitUser = conn.requestedURL.User.Username()
-	}
-
-	resolved, err := resolveSSHConfig(conn.scheme.sshConfigLookup, hostAlias, explicitPort, explicitUser)
+	resolved, err := conn.scheme.resolveRequested(initCtx, &requestedURL)
 	if err != nil {
 		return false, err
 	}
 
-	if resolved.User == "" {
-		currentUser, userErr := user.Current()
-		if userErr != nil {
-			return false, errors.WrapPrefix(userErr, "error determining current user")
-		}
-
-		resolved.User = currentUser.Username
-	}
-
 	// Update destURL to the fully resolved destination so that Destination()
 	// and daemon key matching produce consistent, canonical values.
-	conn.destURL.Host = net.JoinHostPort(resolved.Hostname, resolved.Port)
-	conn.destURL.User = url.User(resolved.User)
+	destination := resolved.destination()
 
-	resolvedDestination := net.JoinHostPort(resolved.Hostname, resolved.Port)
+	if agreedKey != "" && agreedKey != daemonKey(destination, conn.identity)+"::"+resolved.settingsDigest() {
+		return false, errors.Errorf("the ssh config for %s changed while connecting: connect again", &requestedURL)
+	}
 
-	logger := slog.With("destination", conn.destURL.String())
+	conn.sshClientMu.Lock()
+	conn.destURL.Host = destination.Host
+	conn.destURL.User = destination.User
+	conn.sshClientMu.Unlock()
 
-	signers, closeAgent := conn.scheme.getAllSSHSigners(initCtx)
+	resolvedDestination := destination.Host
+
+	logger := slog.With("destination", conn.Destination())
+
+	hostKeys, err := newSSHHostKeyChecker(resolved, sshCommand(&requestedURL), conn.scheme.readOnlyKnownHosts)
+	if err != nil {
+		return false, err
+	}
+
+	signers, closeAgent := conn.scheme.getAllSSHSigners(initCtx, logger, resolved.IdentityFiles)
 	defer closeAgent()
-
-	signers = append(signers, conn.scheme.getIdentityFileSigners(logger, resolved.IdentityFiles)...)
 
 	clientConfig := &ssh.ClientConfig{
 		User: resolved.User,
 		Auth: []ssh.AuthMethod{
 			ssh.PublicKeys(signers...),
 		},
-		// TODO(erd): use host keys
-		//nolint:gosec
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback:   hostKeys.check,
+		HostKeyAlgorithms: hostKeys.algorithms(),
 	}
 	clientConfig.SetDefaults()
 
@@ -209,6 +220,22 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 
 	if err != nil {
 		sshConn.Close()
+
+		// The key's own error says all there is to say, without the handshake it failed in.
+		var keyErr *hostKeyError
+		if errors.As(err, &keyErr) {
+			slog.WarnContext(initCtx, "host key not trusted", "error", keyErr)
+
+			return false, errors.Wrap(keyErr)
+		}
+
+		if proxyConn, ok := sshConn.(*proxyCommandConn); ok && initCtx.Err() == nil {
+			if output := proxyConn.errorOutput(); output != "" {
+				err = errors.WrapSuffix(err, "ProxyCommand: "+output+
+					" (graft cannot answer its questions: to do that yourself, run: "+sshCommand(&requestedURL)+")")
+			}
+		}
+
 		slog.ErrorContext(initCtx, "error making new ssh client connection", "error", err)
 
 		return false, errors.Wrap(err)
@@ -217,10 +244,55 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 	client := ssh.NewClient(sshClientConn, chans, reqs)
 
 	conn.sshClientMu.Lock()
+	previousClient := conn.sshClient
 	conn.sshClient = client
 	conn.sshClientMu.Unlock()
 
+	if previousClient != nil {
+		previousClient.Close()
+	}
+
 	return false, nil
+}
+
+// ConnectAs implements [sharedConnector].
+func (conn *sshConnector) ConnectAs(requested, agreedKey string) error {
+	requestedURL, err := url.Parse(requested)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	conn.sshClientMu.Lock()
+	defer conn.sshClientMu.Unlock()
+
+	conn.requestedURL, conn.agreedKey = *requestedURL, agreedKey
+
+	return nil
+}
+
+// untilDone returns what call returns, or the context's error if ctx ends first. The call then goes on until it
+// returns by itself, which for one on an SSH client is at the latest when the client is closed.
+func untilDone[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	type result struct {
+		value T
+		err   error
+	}
+
+	results := make(chan result, 1)
+
+	go func() {
+		value, err := call()
+		results <- result{value, err}
+	}()
+
+	select {
+	case returned := <-results:
+		return returned.value, returned.err
+	case <-ctx.Done():
+		var none T
+
+		return none, errors.Wrap(context.Cause(ctx))
+	}
 }
 
 // CopyFile copies over graft and starts it up as a daemon.
@@ -305,9 +377,16 @@ func (conn *sshConnector) ConnectToRemoteDaemon(
 			//exhaustive:enforce
 			switch chanErr.Reason {
 			case ssh.ConnectionFailed:
-				// TODO(erd): need to check for "(open failed)" substring or is this enough?
-				// daemon is unavailable; this could trigger a reinstall
-				return nil, false, nil
+				// OpenSSH answers the same when nothing listens on the socket and when
+				// AllowStreamLocalForwarding is off, so only the tunnel can tell whether the daemon runs.
+				remoteDaemonConn, online, tunnelErr := conn.connectViaStdioTunnel(tempDialCtx, sshClient, remoteBinPath)
+				if tunnelErr != nil {
+					slog.DebugContext(ctx, "remote daemon is unavailable", "error", tunnelErr)
+
+					return nil, false, nil
+				}
+
+				return remoteDaemonConn, online, nil
 			case ssh.Prohibited, ssh.UnknownChannelType:
 				// Server doesn't support Unix socket forwarding.
 				// Fall back to connecting via an SSH exec session.
@@ -348,7 +427,7 @@ func (conn *sshConnector) connectViaStdioTunnel(
 	sshClient *ssh.Client,
 	remoteBinPath string,
 ) (RemoteDaemonConnection, bool, error) {
-	sess, err := sshClient.NewSession()
+	sess, err := untilDone(ctx, sshClient.NewSession)
 	if err != nil {
 		return nil, false, errors.WrapPrefix(err, "error creating SSH session for stdio tunnel")
 	}
@@ -372,16 +451,24 @@ func (conn *sshConnector) connectViaStdioTunnel(
 		rawCmd += " " + conn.identity
 	}
 
-	if err := sess.Start(rawCmd); err != nil {
+	if _, err = untilDone(ctx, func() (struct{}, error) { return struct{}{}, sess.Start(rawCmd) }); err != nil {
 		sess.Close()
 
 		return nil, false, errors.WrapPrefix(err, "error starting raw tunnel")
 	}
 
-	if err := readRawForwarderACK(stdoutPipe); err != nil {
+	// The read takes no context. Closing the session ends it.
+	stopCloseOnDone := context.AfterFunc(ctx, func() { sess.Close() })
+
+	err = readRawForwarderACK(stdoutPipe)
+	if !stopCloseOnDone() {
+		err = context.Cause(ctx)
+	}
+
+	if err != nil {
 		sess.Close()
 
-		return nil, false, err
+		return nil, false, errors.Wrap(err)
 	}
 
 	slog.DebugContext(ctx, "established stdio tunnel to remote daemon via raw forwarder")
@@ -482,15 +569,16 @@ func (conn *sshConnector) Close() error {
 	return nil
 }
 
-// DeinitializeRemote just closes the connection for now, but does not destroy the daemon.
+// DeinitializeRemote closes the connection. The remote daemon keeps running, because it owns the
+// commands that were left running there, which a later connection can attach to again.
 func (conn *sshConnector) DeinitializeRemote(_ context.Context) error {
-	// TODO(erd): Determine if remote daemon should also be destroyed on disconnect.
 	return conn.Close()
 }
 
-// RunOneShotCommand runs a command via the ssh client.
+// RunOneShotCommand runs a command via the ssh client. It returns the context's error if ctx ends first, even
+// while the server is not answering.
 func (conn *sshConnector) RunOneShotCommand(
-	_ context.Context,
+	ctx context.Context,
 	command string,
 ) (string, error) {
 	conn.sshClientMu.Lock()
@@ -501,13 +589,13 @@ func (conn *sshConnector) RunOneShotCommand(
 		return "", errors.New("not connected to remote")
 	}
 
-	sess, err := sshClient.NewSession()
+	sess, err := untilDone(ctx, sshClient.NewSession)
 	if err != nil {
 		return "", errors.Wrap(err)
 	}
 	defer sess.Close()
 
-	ret, err := sess.CombinedOutput(command)
+	ret, err := untilDone(ctx, func() ([]byte, error) { return sess.CombinedOutput(command) })
 	if err != nil {
 		if len(ret) == 0 {
 			return "", errors.Wrap(err)
@@ -553,9 +641,8 @@ func (s *sshConnectorFactory) getAgentSSHSigners(ctx context.Context) ([]ssh.Sig
 	return agentSigners, closeSock
 }
 
-// getHomeSSHSigners returns signers that are in the .ssh path.
-//
-// TODO(erd): there's probably a better way to determine this.
+// getHomeSSHSigners returns signers for every private key in the .ssh path, whatever its name. OpenSSH
+// only tries the key files that its config names.
 func (s *sshConnectorFactory) getHomeSSHSigners() []ssh.Signer {
 	sshPath, err := SSHPath()
 	if err != nil {
@@ -580,22 +667,29 @@ func (s *sshConnectorFactory) getHomeSSHSigners() []ssh.Signer {
 	return signersFromKeyFiles(slog.Default(), paths)
 }
 
-// getAllSSHSigners returns the SSH signers that can be used for the current user. This includes
-// what's in the home directory and provided by the ssh-agent. The returned func closes the ssh-agent
-// connection and must only be called once the signers are no longer needed.
-func (s *sshConnectorFactory) getAllSSHSigners(ctx context.Context) ([]ssh.Signer, func()) {
+// getAllSSHSigners returns the SSH signers that can be used for the current user, without duplicates.
+// The ssh config's identity files come first, since servers limit how many keys a client may try, then
+// the other keys in the home directory and those of the ssh-agent. The returned func closes the
+// ssh-agent connection and must only be called once the signers are no longer needed.
+func (s *sshConnectorFactory) getAllSSHSigners(
+	ctx context.Context, logger *slog.Logger, identityFiles []string,
+) ([]ssh.Signer, func()) {
 	if len(s.staticSigners) > 0 {
 		return s.staticSigners, func() {}
 	}
 
 	agentSigners, closeAgent := s.getAgentSSHSigners(ctx)
+	seen := map[string]bool{}
 
-	return append(s.getHomeSSHSigners(), agentSigners...), closeAgent
-}
+	return slices.DeleteFunc(
+		slices.Concat(signersFromKeyFiles(logger, identityFiles), s.getHomeSSHSigners(), agentSigners),
+		func(signer ssh.Signer) bool {
+			key := string(signer.PublicKey().Marshal())
+			duplicate := seen[key]
+			seen[key] = true
 
-// getIdentityFileSigners returns signers from the given identity file paths.
-func (s *sshConnectorFactory) getIdentityFileSigners(logger *slog.Logger, identityFiles []string) []ssh.Signer {
-	return signersFromKeyFiles(logger, identityFiles)
+			return duplicate
+		}), closeAgent
 }
 
 // signersFromKeyFiles reads SSH private keys from the given file paths and returns signers.
@@ -638,6 +732,20 @@ type proxyCommandConn struct {
 	cmd       *exec.Cmd
 	closeOnce sync.Once
 	closeErr  error
+
+	stderr     string
+	stderrDone chan struct{} // closed once stderr is set
+}
+
+// errorOutput returns what the command wrote to stderr. It must be called after Close, and returns
+// nothing if a process that the command left behind keeps stderr open.
+func (p *proxyCommandConn) errorOutput() string {
+	select {
+	case <-p.stderrDone:
+		return strings.TrimSpace(p.stderr)
+	case <-time.After(time.Second):
+		return ""
+	}
 }
 
 func (p *proxyCommandConn) Close() error {
@@ -693,9 +801,22 @@ func dialProxyCommand(ctx context.Context, logger *slog.Logger, command string) 
 		return nil, errors.WrapPrefix(err, "error starting ProxyCommand")
 	}
 
-	// Log ProxyCommand stderr in the background for diagnostics.
+	proxyConn := &proxyCommandConn{
+		connIOPipe: connIOPipe{
+			reader: stdout,
+			writer: stdin,
+		},
+		cmd:        cmd,
+		stderrDone: make(chan struct{}),
+	}
+
+	// Collect ProxyCommand stderr in the background for diagnostics.
 	go func() {
+		defer close(proxyConn.stderrDone)
+
 		data, err := io.ReadAll(stderrPipe)
+		proxyConn.stderr = string(data)
+
 		if err != nil {
 			logger.Debug("error reading ProxyCommand stderr", "error", err)
 
@@ -707,11 +828,5 @@ func dialProxyCommand(ctx context.Context, logger *slog.Logger, command string) 
 		}
 	}()
 
-	return &proxyCommandConn{
-		connIOPipe: connIOPipe{
-			reader: stdout,
-			writer: stdin,
-		},
-		cmd: cmd,
-	}, nil
+	return proxyConn, nil
 }

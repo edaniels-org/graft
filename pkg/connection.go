@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"fmt"
 	"hash/fnv"
 	"log/slog"
 	"maps"
@@ -101,6 +102,11 @@ type Connection struct {
 	fwdList          []ForwardCommandIntent
 	envFwdList       []string
 	synchronizations map[string]activeSync
+	// awaitedSync is set from before the connection is up until its first sync is, if one was announced.
+	awaitedSync *announcedSync
+	// requested is the destination that was asked for, before the ssh config resolved it. Guarded by the
+	// connMgrMu of the ConnectionManager.
+	requested string
 }
 
 // newConnection creates a connection backed by the given daemon.
@@ -401,12 +407,12 @@ func (conn *Connection) ForwardIntents() []ForwardCommandIntent {
 	return slices.Clone(conn.fwdList)
 }
 
-// UpdateForwardCommands updates the commands a user wishes to forward.
+// UpdateForwardCommands adds to the commands a user wishes to forward. Commands already forwarded are kept once.
 func (conn *Connection) UpdateForwardCommands(commands []ForwardCommandIntent) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 
-	conn.fwdList = append(conn.fwdList, commands...)
+	conn.fwdList = appendMissing(conn.fwdList, commands...)
 }
 
 // RemoveForwardCommands removes the named commands from the forward list.
@@ -435,12 +441,12 @@ func (conn *Connection) EnvForwardNames() []string {
 	return slices.Clone(conn.envFwdList)
 }
 
-// UpdateEnvForward adds the given names/patterns to the env forward list.
+// UpdateEnvForward adds the given names/patterns to the env forward list, which keeps each once.
 func (conn *Connection) UpdateEnvForward(names []string) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 
-	conn.envFwdList = append(conn.envFwdList, names...)
+	conn.envFwdList = appendMissing(conn.envFwdList, names...)
 }
 
 // RemoveEnvForward removes the named entries from the env forward list.
@@ -511,6 +517,27 @@ func (conn *Connection) SetRoots(localRoot, remoteRoot string) error {
 	}
 
 	return nil
+}
+
+// adoptSyncRoot gives a connection that has no remote root the directory its local root is synchronized to
+// by the sync of sourceDir. It returns whether the remote root changed.
+func (conn *Connection) adoptSyncRoot(sourceDir string) bool {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	active, ok := conn.synchronizations[sourceDir]
+	if !ok || conn.localRoot == "" || conn.remoteRoot != "" {
+		return false
+	}
+
+	subDir, ok := hasPathPrefix(conn.localRoot, sourceDir)
+	if !ok {
+		return false
+	}
+
+	conn.remoteRoot = filepath.Join(active.destination, subDir)
+
+	return true
 }
 
 // lockedDaemon returns the connection's current daemon. It is lock-free (the
@@ -799,6 +826,7 @@ func (conn *Connection) recordSync(fromLocal string, entry activeSync) error {
 
 	if !closed {
 		conn.synchronizations[fromLocal] = entry
+		conn.awaitedSync = nil
 	}
 
 	conn.mu.Unlock()
@@ -976,11 +1004,72 @@ func pauseSessionFunc(syncManager *synchronization.Manager, sessionID string) fu
 	}
 }
 
+// announcedSync is a synchronization that will follow once the connection is up.
+type announcedSync struct {
+	// fromLocal is the absolute local directory it will synchronize, or empty if the client did not tell.
+	fromLocal string
+}
+
+// mayCover returns whether the synchronization can give the local directory a counterpart on the remote. Other
+// spellings of the synchronized directory, such as through a symlink, count.
+func (s *announcedSync) mayCover(dir string) bool {
+	if s.fromLocal == "" {
+		return true
+	}
+
+	_, inside := hasPathPrefix(comparablePath(dir), comparablePath(s.fromLocal))
+
+	return inside
+}
+
+// comparablePath returns path without symlinks, as far as it can be resolved, and in lower case.
+func comparablePath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+
+	return strings.ToLower(filepath.Clean(path))
+}
+
+// awaitSync makes RemoteCWD refuse the directories that the sync may cover until a synchronization is
+// established. Without one it refuses none.
+func (conn *Connection) awaitSync(announced *announcedSync) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	conn.awaitedSync = announced
+}
+
+var errAwaitingFirstSync = errors.NewBare("connection has not synchronized its files yet")
+
+// RemoteCWD returns the remote directory in which a command from a local directory runs. It is empty, which means
+// the home directory, if the local directory has no counterpart. It returns errAwaitingFirstSync while the first
+// sync may still give the local directory one.
+func (conn *Connection) RemoteCWD(from string) (string, error) {
+	conn.mu.Lock()
+	remote, ok := conn.matchCWDLocked(from)
+	awaited := conn.awaitedSync
+	conn.mu.Unlock()
+
+	if !ok && awaited != nil && awaited.mayCover(from) {
+		return "", errors.WrapSuffix(errAwaitingFirstSync, fmt.Sprintf(
+			"the remote directory for '%s' is not known, so the command did not run: "+
+				"wait for graft connect to finish, or run graft sync --to %s if it failed", from, conn.name))
+	}
+
+	return remote, nil
+}
+
 // MatchCWD transforms a local directory into a remote directory.
 func (conn *Connection) MatchCWD(from string) (string, bool) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 
+	return conn.matchCWDLocked(from)
+}
+
+// matchCWDLocked is MatchCWD with mu held.
+func (conn *Connection) matchCWDLocked(from string) (string, bool) {
 	localRoot := conn.localRoot
 	remoteRoot := conn.remoteRoot
 
@@ -1157,8 +1246,11 @@ func extractEmbeddedBinary(osName, archName string, binData []byte) (string, err
 	return binPath, nil
 }
 
-// buildLocalBinary compiles the daemon binary for the given OS/arch (development only).
-func buildLocalBinary(ctx context.Context, osName, archName string) (string, error) {
+// buildLocalBinary is compileLocalBinary. A variable so tests can compile each binary only once.
+var buildLocalBinary = compileLocalBinary
+
+// compileLocalBinary compiles the daemon binary for the given OS/arch (development only).
+func compileLocalBinary(ctx context.Context, osName, archName string) (string, error) {
 	if !VersionIsInSourceTree() {
 		return "", errors.New("no embedded binary available and not in source tree")
 	}
@@ -1193,23 +1285,21 @@ func buildLocalBinary(ctx context.Context, osName, archName string) (string, err
 	return binPath, nil
 }
 
+// AvailableCommands returns the paths of the commands on the remote, one per command name. As in a shell with
+// the environment of the remote root loaded, a command from that environment hides one from the PATH.
 func (conn *Connection) AvailableCommands() []string {
 	global, byDir := conn.lockedDaemon().AvailableCommands()
+	seen := map[string]bool{}
 
-	collected := map[string]struct{}{}
-	// TODO(erd): we should make the env provider actually dictate the ordering of commands so that we don't have
-	// different semantics for how PATHs are searched
-	for _, cmd := range byDir[conn.RemoteRoot()] {
-		collected[cmd] = struct{}{}
-	}
+	var commands []string
 
-	for _, cmd := range global {
-		if _, ok := collected[cmd]; ok {
-			continue
+	for _, command := range slices.Concat(byDir[conn.RemoteRoot()], global) {
+		if name := filepath.Base(command); !seen[name] {
+			seen[name] = true
+
+			commands = append(commands, command)
 		}
-
-		collected[cmd] = struct{}{}
 	}
 
-	return slices.Collect(maps.Keys(collected))
+	return commands
 }
