@@ -20,7 +20,7 @@ All SSPL-licensed code and metadata has been removed:
 
 ### Linux File Watcher Replacement
 
-`pkg/filesystem/watching/watch_recursive_linux.go` - new file replacing the SSPL fanotify watcher. Uses `github.com/rjeczalik/notify` instead. Provides `LinuxRecursiveWatcher` with channel-based event delivery.
+`pkg/filesystem/watching/watch_recursive_linux.go` - new file replacing the SSPL fanotify watcher. `LinuxRecursiveWatcher` uses inotify directly, with a watch for each directory, and is structured like the macOS watcher. It reports an error, on which the endpoint watches again and does a full scan, when its watches do not cover the synchronized directory any more (removed or replaced, or a parent was) or when the kernel has dropped events. If inotify has no room for all directories, `NewRecursiveWatcher` fails with `ErrWatchLimitReached`. After any failure to watch, the endpoint does a full scan at each polling interval and tries to watch again each time. It logs a warning, unless the directory is missing. Event paths must be relative to the watch target: an absolute one makes `core.Scan` panic with "empty parent path". The tests are in graft's `pkg/sync_watch_linux_test.go`.
 
 ### macOS fsevents Dependency Swap
 

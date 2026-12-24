@@ -26,4 +26,7 @@ jobs:
           restore-keys: ${{ runner.os }}-go-
       - run: just ci-lint
       - run: just ci-build
+      # Lets TestWatcherReportsWatchLimit set a limit of its own in a user namespace.
+      - run: sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
+        if: runner.os == 'Linux'
       - run: just test
