@@ -392,7 +392,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 					}
 				})
 
-				writeTestHolderState(t, dir, "gone0001", exited.Process.Pid, orphan.PID(), orphan.spawnID)
+				writeTestHolderState(t, dir, "gone0001", exited.Process.Pid, orphan)
 
 				return "gone0001"
 			},
@@ -407,7 +407,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 				test.That(t, err, test.ShouldBeNil)
 				socket.SetUnlinkOnClose(false)
 				test.That(t, socket.Close(), test.ShouldBeNil)
-				writeTestHolderState(t, dir, "gone0002", os.Getpid(), 0, "")
+				writeTestHolderState(t, dir, "gone0002", os.Getpid(), nil)
 
 				return "gone0002"
 			},
@@ -425,7 +425,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 					errors.Unchecked(alive.Wait())
 				})
 
-				writeTestHolderState(t, dir, "mute0001", alive.Process.Pid, 0, "")
+				writeTestHolderState(t, dir, "mute0001", alive.Process.Pid, nil)
 
 				return "mute0001"
 			},
@@ -438,7 +438,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 				t.Helper()
 
 				serveTestHolderWelcome(t, commandHolderFiles(dir, "newv0001").socket, holderProtocolVersion+1)
-				writeTestHolderState(t, dir, "newv0001", os.Getpid(), 0, "")
+				writeTestHolderState(t, dir, "newv0001", os.Getpid(), nil)
 
 				return "newv0001"
 			},
@@ -506,22 +506,24 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 }
 
 // writeTestHolderState writes a holder state file and log for a holder pid
-// and its command.
-func writeTestHolderState(t *testing.T, dir, id string, holderPID, pid int, spawnID string) {
+// and its command, or none for nil.
+func writeTestHolderState(t *testing.T, dir, id string, holderPID int, command *LocalRunningCommand) {
 	t.Helper()
 
 	files := commandHolderFiles(dir, id)
-	// A holder records its command's start time, which is how macOS, lacking /proc, tells the
-	// command from a process that reused its pid. The test's command has just started.
-	test.That(t, writeHolderState(files.state, holderState{
+	state := holderState{
 		Version:       holderProtocolVersion,
 		ID:            id,
 		HolderPID:     holderPID,
-		PID:           pid,
 		Display:       "test",
 		StartedAtUnix: time.Now().Unix(),
-		SpawnID:       spawnID,
-	}), test.ShouldBeNil)
+	}
+
+	if command != nil {
+		state.PID, state.SpawnID, state.Started = command.PID(), command.spawnID, command.started
+	}
+
+	test.That(t, writeJSONFile(files.state, state), test.ShouldBeNil)
 	test.That(t, os.WriteFile(files.log, nil, 0o600), test.ShouldBeNil)
 }
 
