@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,7 +50,9 @@ func settleSyncIgnores(
 		}))
 	}
 
-	errors.Unchecked(saveSyncIgnores(fromLocal, ignores)) // the session has them too
+	if err := saveSyncIgnores(fromLocal, ignores); err != nil {
+		slog.WarnContext(ctx, "error saving ignore rules, which now last only as long as the sync", "dir", fromLocal, "error", err)
+	}
 
 	return ignores, nil
 }

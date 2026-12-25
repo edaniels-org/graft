@@ -964,7 +964,7 @@ func (d *remoteDaemon) teardownForReconnect(ctx context.Context) {
 
 // errRemoteRunsNoCommands is the reason while a remote accepts connections and does not get further, for example because a
 // file system hangs that its shell needs.
-var errRemoteRunsNoCommands = errors.NewBare("the remote accepts the connection but runs no commands")
+var errRemoteRunsNoCommands = errors.NewBare("the remote accepts the connection but has not answered a command yet")
 
 const (
 	// quickCommandNotice is how long a remote gets to run a quick command before the user is told that it does not.
@@ -989,9 +989,11 @@ func (q quickCommands) RunOneShotCommand(ctx context.Context, command string) (s
 		q.daemon.setReconnectReason(errRemoteRunsNoCommands.Error())
 		q.daemon.tellReason(ctx)
 	})
-	defer notice.Stop()
 
 	output, err := q.daemon.connector.RunOneShotCommand(ctx, command)
+	if !notice.Stop() && err == nil {
+		q.daemon.setReconnectReason("") // it did answer
+	}
 
 	return output, errors.Wrap(err)
 }
