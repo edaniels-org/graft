@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -140,6 +142,10 @@ var waitCmd = &cobra.Command{
 	},
 	ValidArgsFunction: completeCommandIDs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if waitTimeout < 0 {
+			return cliExit(cmd, args, "--timeout must not be negative", graft.WaitFailedExitCode)
+		}
+
 		// There is nothing to clean up or forward, so signals end this process as they do any other.
 		signal.Reset(syscall.SIGINT, syscall.SIGTERM)
 
@@ -171,14 +177,34 @@ var rmCmd = &cobra.Command{
 		client, ctx := newClient(cmd.Context(), cmd, args, false)
 		defer client.Close()
 
-		for _, commandID := range args {
+		return forEach(args, os.Stderr, func(commandID string) error {
 			if err := client.RemoveManagedCommand(ctx, commandID, rmTo); err != nil {
 				return cliExit(cmd, args, err, 1)
 			}
+
+			return nil
+		})
+	},
+}
+
+// forEach calls do with each argument, also after one that fails. It returns the last error and prints the others.
+func forEach(args []string, stderr io.Writer, do func(arg string) error) error {
+	var lastErr error
+
+	for _, arg := range args {
+		err := do(arg)
+		if err == nil {
+			continue
 		}
 
-		return nil
-	},
+		if lastErr != nil {
+			fmt.Fprintln(stderr, graft.Printable(lastErr.Error()))
+		}
+
+		lastErr = err
+	}
+
+	return lastErr
 }
 
 // completeCommandIDs completes the ids of managed commands, each described by its name and command line.

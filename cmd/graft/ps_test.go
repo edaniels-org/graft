@@ -1,12 +1,49 @@
 package main
 
 import (
+	"bytes"
 	"testing"
+	"time"
 
 	"go.viam.com/test"
 
+	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
+	graft "github.com/edaniels/graft/pkg"
 )
+
+// The remote writes the errors, and main prints the last one.
+func TestForEachGoesOnAfterAnError(t *testing.T) {
+	var (
+		stderr bytes.Buffer
+		done   []string
+	)
+
+	err := forEach([]string{"a", "b", "c"}, &stderr, func(arg string) error {
+		done = append(done, arg)
+		if arg == "c" {
+			return nil
+		}
+
+		return errors.New("no " + arg + "\x1b[2J")
+	})
+
+	test.That(t, done, test.ShouldResemble, []string{"a", "b", "c"})
+	test.That(t, stderr.String(), test.ShouldEqual, "no a?[2J\n")
+	test.That(t, err.Error(), test.ShouldContainSubstring, "no b")
+}
+
+func TestWaitRefusesNegativeTimeout(t *testing.T) {
+	waitTimeout = -time.Second
+
+	defer func() { waitTimeout = 0 }()
+
+	var exitErr *exitCodeError
+
+	test.That(t, errors.As(waitCmd.RunE(waitCmd, []string{"build"}), &exitErr), test.ShouldBeTrue)
+	test.That(t, exitErr.code, test.ShouldEqual, graft.WaitFailedExitCode)
+	test.That(t, exitErr.msg, test.ShouldContainSubstring, "negative")
+}
 
 // Bash puts the start that several candidates share on the command line without quotes.
 func TestCommandCompletionsAreSafe(t *testing.T) {

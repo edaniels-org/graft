@@ -112,7 +112,8 @@ func (client *LocalClient) KillManagedCommand(ctx context.Context, commandID, co
 	if resp.GetWasExited() {
 		var rest string
 		if resp.GetRestSignaled() {
-			rest = "; sent " + strings.ToUpper(cmp.Or(signal, SignalTerminate)) + " to the processes it left running"
+			rest = "; sent SIG" + strings.TrimPrefix(strings.ToUpper(cmp.Or(signal, SignalTerminate)), "SIG") +
+				" to the processes it left running"
 		}
 
 		fmt.Fprintf(client.outWriter, "already exited (status %s)%s\n", exitStatusText(resp.GetExitStatus()), rest)

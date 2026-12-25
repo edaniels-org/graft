@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"strings"
@@ -274,6 +275,24 @@ func TestKillCommandRPC(t *testing.T) {
 
 	_, err = client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: "nope"})
 	test.That(t, status.Code(err), test.ShouldEqual, codes.NotFound)
+}
+
+func TestAttachSaysHowMuchOutputIsMissing(t *testing.T) {
+	sockPath, srv := startTestRemoteDaemonWithServer(t)
+	managed := startManagedCommand(t, srv.cmdRegistry, []string{"echo", "0123456789"},
+		ManagedCommandSpec{Persistence: persistenceKeep, StdoutCapacity: 4})
+	waitDone(t, managed)
+
+	var notes bytes.Buffer
+
+	client := &LocalClient{
+		GraftServiceClient: graftv1.NewGraftServiceClient(connectToTestDaemon(t, sockPath).ClientConn()),
+		errWriter:          nopWriteCloser{&notes},
+	}
+	exitCode, err := client.AttachManagedCommand(t.Context(), managed.ID(), "")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, exitCode, test.ShouldEqual, 0)
+	test.That(t, notes.String(), test.ShouldStartWith, "graft: the first 7 B of stdout are missing")
 }
 
 func TestDetachCommandRPC(t *testing.T) {
