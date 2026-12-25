@@ -22,7 +22,18 @@ func TestMain(m *testing.M) {
 	keepGoCaches()
 	compileBinariesOnce()
 
-	os.Exit(m.Run())
+	// Closing a ConnectionManager removes a file there, which must not be the one of a daemon of the user.
+	stateHome, err := os.MkdirTemp("/tmp", "st-")
+	if err != nil {
+		panic(err)
+	}
+
+	os.Setenv("GRAFT_STATE_HOME", stateHome)
+
+	code := m.Run()
+
+	os.RemoveAll(stateHome)
+	os.Exit(code)
 }
 
 // keepGoCaches makes Go use the same caches after a test changes HOME. In an empty one it would download all modules,
