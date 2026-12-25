@@ -67,3 +67,15 @@ func TestConnectRefusesFlagsWithProjectConfig(t *testing.T) {
 	output, _ = runGraft(t, dir, "connect", "--background")
 	test.That(t, output, test.ShouldContainSubstring, "daemon is not running")
 }
+
+// Without a daemon, graft lsp runs the local server.
+func TestLSPPassesArgumentsOn(t *testing.T) {
+	dir := t.TempDir()
+	server := filepath.Join(dir, "server")
+	//nolint:gosec // must be executable
+	test.That(t, os.WriteFile(server, []byte("#!/bin/sh\nprintf '<%s>' \"$@\"\n"), 0o755), test.ShouldBeNil)
+
+	output, code := runGraft(t, dir, "lsp", server, "--stdio", "--to", "a b")
+	test.That(t, code, test.ShouldEqual, 0)
+	test.That(t, output, test.ShouldEqual, "<--stdio><--to><a b>")
+}

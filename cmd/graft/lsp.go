@@ -9,9 +9,9 @@ import (
 )
 
 var lspCmd = &cobra.Command{
-	Use:   "lsp <remote-executable>",
+	Use:   "lsp <remote-executable> [args...]",
 	Short: "Serve LSP proxy to a remote language server",
-	Args:  cobra.ExactArgs(1),
+	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx, err := graft.NewLocalClient(
 			cmd.Context(),
@@ -24,14 +24,17 @@ var lspCmd = &cobra.Command{
 			logger,
 		)
 		if err != nil {
-			return graft.ExecLocalLSP(args[0])
+			return graft.ExecLocalLSP(args[0], args[1:])
 		}
 		defer client.Close()
 
-		return client.ServeLSP(ctx, args[0])
+		return client.ServeLSP(ctx, args[0], args[1:])
 	},
 }
 
 func init() {
+	// The flags after the executable are its own.
+	lspCmd.Flags().SetInterspersed(false)
+
 	rootCmd.AddCommand(lspCmd)
 }

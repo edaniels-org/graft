@@ -368,6 +368,9 @@ Point your editor's LSP client at graft instead of the language server binary:
 "command": ["graft", "lsp", "rust-analyzer"]
 ```
 
+Arguments of the server follow its name, as in `["graft", "lsp",
+"pyright-langserver", "--stdio"]`.
+
 `graft lsp <server>` is a stdio LSP proxy. It starts `<server>` on the
 connection matching your working directory (falling back to a local `<server>`
 if the remote does not have one) and rewrites `file://` URIs between the local

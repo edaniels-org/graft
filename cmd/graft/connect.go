@@ -177,29 +177,22 @@ func isNumeric(s string) bool {
 //	"user@host:~/proj" -> ("user@host", "~/proj")
 //	"user@host"        -> ("user@host", "")
 //
-// It handles the case where the colon separates the host from the remote dir
-// by looking for the user@host pattern.
+// The host can be an IPv6 address in brackets, such as "user@[::1]:~/proj".
 func parseDestinationRemoteDir(dest string) (string, string) {
-	// Find the last @ to locate the host portion.
-	atIdx := strings.LastIndex(dest, "@")
-	if atIdx == -1 {
-		// No @, treat plain hostname. Look for colon after the hostname.
-		if before, after, ok := strings.Cut(dest, ":"); ok {
-			return before, after
-		}
+	// A remote directory can have an @ too.
+	authority, _, _ := strings.Cut(dest, "/")
+	hostEnd := strings.LastIndex(authority, "@") + 1
 
+	if strings.HasPrefix(dest[hostEnd:], "[") {
+		hostEnd += strings.Index(dest[hostEnd:], "]") + 1
+	}
+
+	colonIdx := strings.Index(dest[hostEnd:], ":")
+	if colonIdx == -1 {
 		return dest, ""
 	}
 
-	// Has @. Look for colon after the @ (i.e., after the host part).
-	hostStart := atIdx + 1
-	rest := dest[hostStart:]
-
-	if colonIdx := strings.Index(rest, ":"); colonIdx != -1 {
-		return dest[:hostStart+colonIdx], dest[hostStart+colonIdx+1:]
-	}
-
-	return dest, ""
+	return dest[:hostEnd+colonIdx], dest[hostEnd+colonIdx+1:]
 }
 
 func parseConnectArgs(cmd *cobra.Command, args []string) (string, string, error) {
