@@ -1,8 +1,10 @@
 package graft
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,13 +15,35 @@ import (
 
 	"github.com/mutagen-io/mutagen/pkg/filesystem"
 	"github.com/mutagen-io/mutagen/pkg/filesystem/watching"
+	"github.com/mutagen-io/mutagen/pkg/logging"
 	"github.com/mutagen-io/mutagen/pkg/selection"
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
+	urlpkg "github.com/mutagen-io/mutagen/pkg/url"
 	"go.viam.com/test"
 	"golang.org/x/sys/unix"
 
 	"github.com/edaniels/graft/errors"
 )
+
+// waitForWatchers waits until both sides watch their directory. The watches of this process are in its table of open files.
+func waitForWatchers(t *testing.T) {
+	t.Helper()
+
+	test.That(t, waitFor(t, func() bool {
+		infos, err := filepath.Glob("/proc/self/fdinfo/*")
+		test.That(t, err, test.ShouldBeNil)
+
+		watchers := 0
+
+		for _, info := range infos {
+			if content, err := os.ReadFile(info); err == nil && strings.Contains(string(content), "inotify wd:") {
+				watchers++
+			}
+		}
+
+		return watchers == 2
+	}), test.ShouldBeNil)
+}
 
 // TestSyncAfterDirectoryIsReplaced replaces a synced directory, or its parent, with a copy while connected. Edits in the
 // copy must still arrive. Both daemons run in this process, so a crash of either ends the test.
@@ -37,6 +61,7 @@ func TestSyncAfterDirectoryIsReplaced(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newSyncTest(t, files)
+			waitForWatchers(t)
 
 			dir := st.remoteDir
 			if tc.local {
@@ -427,35 +452,53 @@ func TestWatcherReachesLongPaths(t *testing.T) {
 	test.That(t, <-watcher.Events(), test.ShouldEqual, path+"new/f")
 }
 
-// TestWatcherReportsWatchLimit runs itself again in a user namespace, which has a limit of its own.
+const namespaceEnv = "GRAFT_TEST_NAMESPACE"
+
+// inNamespace returns whether the test runs in a user namespace, in which it can mount and set limits. If not, it runs the
+// test again in one.
+func inNamespace(t *testing.T) bool {
+	t.Helper()
+
+	if os.Getenv(namespaceEnv) != "" {
+		return true
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$") //nolint:gosec // this test binary
+
+	cmd.Env = append(os.Environ(), namespaceEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{{HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{HostID: os.Getgid(), Size: 1}},
+	}
+
+	out, err := cmd.CombinedOutput()
+	if errors.Is(err, fs.ErrPermission) || strings.Contains(string(out), namespaceEnv+" is not enough") {
+		t.Skip("this host does not let a test do this in a user namespace")
+	}
+
+	test.That(t, string(out), test.ShouldContainSubstring, "--- PASS")
+	test.That(t, err, test.ShouldBeNil)
+
+	return false
+}
+
+// skipIfDenied skips the test if the namespace does not allow what gave the error.
+func skipIfDenied(t *testing.T, err error) {
+	t.Helper()
+
+	if err != nil {
+		t.Skip(namespaceEnv, "is not enough:", err)
+	}
+}
+
+// TestWatcherReportsWatchLimit has more directories than the limit allows watches.
 func TestWatcherReportsWatchLimit(t *testing.T) {
-	const limitedEnv = "GRAFT_TEST_LIMITED_WATCHES"
-
-	if os.Getenv(limitedEnv) == "" {
-		//nolint:gosec // this test binary
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^TestWatcherReportsWatchLimit$")
-
-		cmd.Env = append(os.Environ(), limitedEnv+"=1")
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Cloneflags:  syscall.CLONE_NEWUSER,
-			UidMappings: []syscall.SysProcIDMap{{HostID: os.Getuid(), Size: 1}},
-			GidMappings: []syscall.SysProcIDMap{{HostID: os.Getgid(), Size: 1}},
-		}
-
-		out, err := cmd.CombinedOutput()
-		if errors.Is(err, fs.ErrPermission) || strings.Contains(string(out), limitedEnv+" is not possible") {
-			t.Skip("this host does not let a test set a limit in a user namespace")
-		}
-
-		test.That(t, string(out), test.ShouldContainSubstring, "--- PASS")
-		test.That(t, err, test.ShouldBeNil)
-
+	if !inNamespace(t) {
 		return
 	}
 
-	if err := os.WriteFile("/proc/sys/user/max_inotify_watches", []byte("10"), 0); err != nil {
-		t.Skip(limitedEnv, "is not possible:", err)
-	}
+	skipIfDenied(t, os.WriteFile("/proc/sys/user/max_inotify_watches", []byte("10"), 0))
 
 	dir := t.TempDir()
 
@@ -480,6 +523,64 @@ func TestWatcherReportsWatchLimit(t *testing.T) {
 	watcher, err = watching.NewRecursiveWatcher(dir)
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, watcher.Terminate(), test.ShouldBeNil)
+}
+
+// TestSyncEndpointWithoutWatches has more directories than the limit allows watches. Edits must still be found, at the polling
+// interval, and the log must say so once.
+func TestSyncEndpointWithoutWatches(t *testing.T) {
+	if !inNamespace(t) {
+		return
+	}
+
+	skipIfDenied(t, os.WriteFile("/proc/sys/user/max_inotify_watches", []byte("1"), 0))
+	t.Setenv("MUTAGEN_DATA_DIRECTORY", t.TempDir())
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"f": "", "d/f": ""})
+
+	var log bytes.Buffer
+
+	endpoint, err := (&localSyncProtocolHandler{t.TempDir()}).Connect(
+		t.Context(),
+		logging.NewLoggerOnSlogger(slog.New(slog.NewTextHandler(&log, nil))),
+		&urlpkg.URL{Protocol: urlpkg.Protocol_Local, Path: dir},
+		"",
+		"session-id",
+		synchronization.DefaultVersion,
+		&synchronization.Configuration{WatchPollingInterval: 1},
+		true,
+	)
+	test.That(t, err, test.ShouldBeNil)
+
+	var last []byte
+
+	for _, content := range []string{"1", "22", "333"} {
+		writeFiles(t, dir, map[string]string{"f": content})
+		test.That(t, endpoint.Poll(t.Context()), test.ShouldBeNil)
+
+		snapshot, err, _ := endpoint.Scan(t.Context(), nil, false)
+		test.That(t, err, test.ShouldBeNil)
+
+		digest := snapshot.GetContent().GetContents()["f"].GetDigest()
+		test.That(t, digest, test.ShouldNotResemble, last)
+		last = digest
+	}
+
+	test.That(t, endpoint.Shutdown(), test.ShouldBeNil)
+	test.That(t, strings.Count(log.String(), "for changes only every 1s"), test.ShouldEqual, 1)
+}
+
+// TestWatcherWithoutProc has no /proc. The error must not look like the one for a missing directory, which is not logged.
+func TestWatcherWithoutProc(t *testing.T) {
+	if !inNamespace(t) {
+		return
+	}
+
+	skipIfDenied(t, unix.Mount("none", "/proc", "tmpfs", 0, ""))
+
+	_, err := watching.NewRecursiveWatcher(t.TempDir())
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, errors.Is(err, fs.ErrNotExist), test.ShouldBeFalse)
 }
 
 // TestWatcherReportsLostEvents makes more events than the kernel keeps before it reads the first one.
