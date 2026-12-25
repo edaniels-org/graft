@@ -161,7 +161,7 @@ func isNilErrorValue(e error) bool {
 }
 
 func newClient(ctx context.Context, cmd *cobra.Command, args []string, withOOBMsgs bool) (*graft.LocalClient, context.Context) {
-	client, ctx, err := graft.NewLocalClient(
+	client, rpcCtx, err := graft.NewLocalClient(
 		ctx,
 		os.Stdout,
 		os.Stderr,
@@ -172,11 +172,15 @@ func newClient(ctx context.Context, cmd *cobra.Command, args []string, withOOBMs
 		logger,
 	)
 	if err != nil {
+		if ctx.Err() != nil {
+			os.Exit(graft.InterruptedExitCode(ctx))
+		}
+
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
 
-	return client, ctx
+	return client, rpcCtx
 }
 
 type ProjectDestinationConfig struct {

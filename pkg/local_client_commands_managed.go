@@ -161,7 +161,7 @@ func (client *LocalClient) AttachManagedCommand(
 
 	// A Ctrl-C before this is for graft attach and not for the command.
 	if ctx.Err() != nil {
-		return 130, nil
+		return InterruptedExitCode(ctx), nil
 	}
 
 	client.reportDroppedOutput(attached.Attached.GetStdoutReplayOffset(), attached.Attached.GetStderrReplayOffset())
