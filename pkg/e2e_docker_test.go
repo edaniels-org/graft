@@ -520,7 +520,7 @@ func buildE2EEnv(ctx context.Context) (*e2eDockerEnv, error) {
 
 	repoRoot := filepath.Join(filepath.Dir(thisFile), "..")
 
-	graftBinPath, err := buildE2EBinary(ctx, repoRoot, "linux", runtime.GOARCH)
+	graftBinPath, err := buildLocalBinary(ctx, "linux", runtime.GOARCH)
 	if err != nil {
 		return nil, err
 	}
@@ -539,29 +539,6 @@ func buildE2EEnv(ctx context.Context) (*e2eDockerEnv, error) {
 		imageID:      e2eImageName,
 		graftBinPath: graftBinPath,
 	}, nil
-}
-
-func buildE2EBinary(ctx context.Context, repoRoot, osName, archName string) (string, error) {
-	binName := daemonBinName(osName, archName)
-	binPath := filepath.Join(repoRoot, "bin", binName)
-
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "./cmd/graft")
-	cmd.Dir = repoRoot
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
-		return strings.HasPrefix(v, "CGO_ENABLED=") || strings.HasPrefix(v, "GOOS=") || strings.HasPrefix(v, "GOARCH=")
-	})
-	cmd.Env = append(cmd.Env,
-		"CGO_ENABLED=0",
-		"GOOS="+osName,
-		"GOARCH="+archName,
-	)
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("building graft binary: %w", err)
-	}
-
-	return binPath, nil
 }
 
 func generateSSHKey(t *testing.T, sshKeyDir string) ssh.Signer {

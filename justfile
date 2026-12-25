@@ -23,6 +23,7 @@ PLATFORMS := "linux-amd64 linux-arm64 darwin-arm64"
 # What to lint as os:cgo. The files that need cgo on macOS can only be linted there.
 
 LINT_TARGETS := if os() == "macos" { "linux:0 darwin:1" } else { "linux:0 darwin:0" }
+LINT_PACKAGES := './...'
 
 # Build a single platform binary (no embedding)
 build-graft os arch:
@@ -95,7 +96,7 @@ protos: protos-lint
     buf generate
 
 test *ARGS:
-    go test -race {{ ARGS }} ./...
+    ./scripts/test.sh {{ ARGS }}
 
 # Run tests inside a Linux Docker container (for local macOS development)
 test-linux *ARGS:
@@ -107,15 +108,25 @@ test-linux *ARGS:
         golang:1.26 go test -race {{ ARGS }} ./...
 
 go-lint:
-    @for target in {{ LINT_TARGETS }}; do \
-        echo "go fix ($target)..."; \
-        CGO_ENABLED=${target#*:} GOOS=${target%:*} go fix ./... || exit 1; \
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # All checkouts share the linter, since it takes a while to build. What the build leaves behind is not needed again.
+    linter=${XDG_CACHE_HOME:-$HOME/.cache}/graft-lint/$( (go env GOVERSION; cat .custom-gcl.yml) | git hash-object --stdin)
+    if [ ! -x "$linter" ]; then
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        GOCACHE=$tmp/build GOMODCACHE=$tmp/mod GOFLAGS=-modcacherw go tool golangci-lint custom
+        mkdir -p "$(dirname "$linter")"
+        mv custom-gcl "$linter"
+    fi
+    for target in {{ LINT_TARGETS }}; do
+        echo "go fix ($target)..."
+        CGO_ENABLED=${target#*:} GOOS=${target%:*} go fix {{ LINT_PACKAGES }}
     done
-    go tool gofumpt -l -w $(go list -f '{{{{.Dir}}' ./... | grep -v /gen/)
-    [ -f ./custom-gcl ] && [ ./custom-gcl -nt .custom-gcl.yml ] || go tool golangci-lint custom
-    @for target in {{ LINT_TARGETS }}; do \
-        echo "golangci-lint ($target)..."; \
-        CGO_ENABLED=${target#*:} GOOS=${target%:*} ./custom-gcl run -v --fix ./... || exit 1; \
+    go tool gofumpt -l -w $(go list -f '{{{{.Dir}}' {{ LINT_PACKAGES }} | grep -v /gen/)
+    for target in {{ LINT_TARGETS }}; do
+        echo "golangci-lint ($target)..."
+        CGO_ENABLED=${target#*:} GOOS=${target%:*} "$linter" run -v --fix {{ LINT_PACKAGES }}
     done
 
 just-lint:
@@ -129,8 +140,17 @@ editors-lint:
 
 lint: protos-lint just-lint actions-lint go-lint editors-lint
 
+[linux]
+ci-lint: lint check-lint-changes
+
+# Linux lints everything but the files that need cgo on macOS.
+[macos]
 ci-lint:
-    just lint
+    just LINT_TARGETS=darwin:1 LINT_PACKAGES="$(git grep -l '^//go:build.*cgo' -- '*.go' ':!thirdparty' | xargs -n1 dirname | sort -u | sed 's|^|./|' | xargs)" go-lint
+    just check-lint-changes
+
+[private]
+check-lint-changes:
     @if ! git diff --exit-code; then \
         echo ""; \
         echo "Linting produced changes. Run 'just lint' locally and commit the results."; \
@@ -144,8 +164,6 @@ ci-build:
 
 [macos]
 ci-build:
-    just build-graft linux amd64
-    just build-graft linux arm64
     just build-graft darwin arm64
 
 update-deps:
