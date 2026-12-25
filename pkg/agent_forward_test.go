@@ -2,7 +2,10 @@ package graft
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"go.viam.com/test"
+	"golang.org/x/crypto/ssh/agent"
 	"google.golang.org/grpc"
 
 	"github.com/edaniels/graft/errors"
@@ -251,4 +255,181 @@ func TestStartAgentForwardBackoff(t *testing.T) {
 
 	// Clean up the slot the successful probe reserved.
 	daemon.endAgentForward("c")
+}
+
+// serveSSHAgent runs an SSH agent with a new key on the socket at path. The returned func stops it as if its process ended.
+func serveSSHAgent(t *testing.T, path string) (*agent.Key, func()) {
+	t.Helper()
+
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	test.That(t, err, test.ShouldBeNil)
+
+	keyring := agent.NewKeyring()
+	test.That(t, keyring.Add(agent.AddedKey{PrivateKey: key}), test.ShouldBeNil)
+
+	keys, err := keyring.List()
+	test.That(t, err, test.ShouldBeNil)
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
+	test.That(t, err, test.ShouldBeNil)
+
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+	)
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+
+			mu.Lock()
+
+			conns = append(conns, conn)
+
+			mu.Unlock()
+
+			go agent.ServeAgent(keyring, conn) //nolint:errcheck // until the test closes it
+		}
+	}()
+
+	stop := func() {
+		listener.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		for _, conn := range conns {
+			conn.Close()
+		}
+	}
+	t.Cleanup(stop)
+
+	return keys[0], stop
+}
+
+func TestSSHAgentForwardUsesRestartedAgent(t *testing.T) {
+	sockPath, srv := startTestRemoteDaemonWithServer(t)
+	agentPath := testSocketPath(t, "agent.sock")
+	t.Setenv("SSH_AUTH_SOCK", agentPath)
+
+	daemon := testDaemonForRelay(connectToTestDaemon(t, sockPath))
+	key, stopAgent := serveSSHAgent(t, agentPath)
+	ctx, stop := context.WithCancel(t.Context())
+	forwarded := make(chan error, 1)
+
+	go func() { forwarded <- daemon.ForwardSSHAgent(ctx, "restarted") }()
+
+	remote := waitForAgentForwardEntry(t, srv, "restarted", func(entry *sshAgentForward) bool { return entry != nil })
+	listKeys := func() ([]*agent.Key, error) {
+		conn, err := (&net.Dialer{}).DialContext(t.Context(), "unix", remote.sockPath)
+		test.That(t, err, test.ShouldBeNil)
+
+		defer conn.Close()
+
+		return agent.NewClient(conn).List()
+	}
+
+	keys, err := listKeys()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, keys, test.ShouldHaveLength, 1)
+	test.That(t, keys[0].Blob, test.ShouldResemble, key.Blob)
+
+	// While there is no agent, requests fail and the forward stays.
+	stopAgent()
+
+	_, err = listKeys()
+	test.That(t, err, test.ShouldNotBeNil)
+
+	newKey, _ := serveSSHAgent(t, agentPath)
+	keys, err = listKeys()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, keys, test.ShouldHaveLength, 1)
+	test.That(t, keys[0].Blob, test.ShouldResemble, newKey.Blob)
+
+	stop()
+	<-forwarded
+}
+
+func TestForwardAgentWithoutAgent(t *testing.T) {
+	srv, _ := newTestLocalServer(t, &RootConfig{})
+	srv.connMgr.RegisterConnectorFactory(sshSchemeName, &aliasConnectorFactory{})
+	test.That(t, connectSSH(t.Context(), srv, "dev", "host"), test.ShouldBeNil)
+
+	client, _ := newTestLocalClient(t, srv)
+	set := func(enabled bool) error { return client.SetForwardAgent(t.Context(), enabled, "dev") }
+	reason := func() string {
+		resp, err := srv.ListConnections(t.Context(), &graftv1.ListConnectionsRequest{})
+		test.That(t, err, test.ShouldBeNil)
+
+		return resp.GetConnections()["dev"].GetStateReason()
+	}
+
+	t.Setenv("SSH_AUTH_SOCK", "")
+	test.That(t, set(true).Error(), test.ShouldContainSubstring, "without SSH_AUTH_SOCK")
+	test.That(t, set(false), test.ShouldBeNil)
+
+	// Connecting goes on, and an agent that comes later is forwarded.
+	test.That(t, client.postInitConnection(t.Context(), "dev", ConnectParams{ForwardAgent: true}), test.ShouldBeNil)
+	test.That(t, srv.rootConfig.Connections[0].ForwardAgent, test.ShouldBeTrue)
+
+	agentPath := testSocketPath(t, "agent.sock")
+	t.Setenv("SSH_AUTH_SOCK", agentPath)
+
+	_, stopAgent := serveSSHAgent(t, agentPath)
+	test.That(t, set(true), test.ShouldBeNil)
+	test.That(t, reason(), test.ShouldBeEmpty)
+
+	stopAgent()
+	test.That(t, reason(), test.ShouldContainSubstring, "can not reach the SSH agent")
+
+	test.That(t, set(false), test.ShouldBeNil)
+	test.That(t, reason(), test.ShouldBeEmpty)
+}
+
+func TestDaemonClosesWhileSSHAgentDoesNotAnswer(t *testing.T) {
+	sockPath, srv := startTestRemoteDaemonWithServer(t)
+	agentPath := testSocketPath(t, "agent.sock")
+	t.Setenv("SSH_AUTH_SOCK", agentPath)
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", agentPath)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer listener.Close()
+
+	daemon := testDaemonForRelay(connectToTestDaemon(t, sockPath))
+	daemon.runCtx = t.Context()
+	daemon.startAgentForward("silent")
+
+	remote := waitForAgentForwardEntry(t, srv, "silent", func(entry *sshAgentForward) bool { return entry != nil })
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "unix", remote.sockPath)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer conn.Close()
+
+	go agent.NewClient(conn).List() //nolint:errcheck // it gets no answer
+
+	asked, err := listener.Accept()
+	test.That(t, err, test.ShouldBeNil)
+
+	defer asked.Close()
+
+	_, err = asked.Read(make([]byte, 1))
+	test.That(t, err, test.ShouldBeNil)
+
+	closed := make(chan struct{})
+
+	go func() {
+		defer close(closed)
+
+		errors.Unchecked(daemon.Close())
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closing the daemon waits for the SSH agent")
+	}
 }

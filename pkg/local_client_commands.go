@@ -584,7 +584,11 @@ func (client *LocalClient) postInitConnection(
 	}
 
 	if params.ForwardAgent {
-		did(client.SetForwardAgent(ctx, true, resolvedConnectionName))
+		if err := client.SetForwardAgent(ctx, true, resolvedConnectionName); errors.Is(err, errNoAgentToForward) {
+			fmt.Fprintf(client.errWriter, "note: %s\n", err)
+		} else {
+			did(err)
+		}
 	}
 
 	synced := false
@@ -1569,13 +1573,31 @@ func (client *LocalClient) EnvForwardList(ctx context.Context, connectionName st
 	return resp.GetNames(), nil
 }
 
-// SetForwardAgent enables or disables automatic SSH agent forwarding for a connection.
+var errNoAgentToForward = errors.NewBare("the SSH agent will be forwarded once the graft daemon can reach one")
+
+// SetForwardAgent enables or disables automatic SSH agent forwarding for a connection. It returns errNoAgentToForward if it is
+// enabled now, but there is no agent.
 func (client *LocalClient) SetForwardAgent(ctx context.Context, enabled bool, connectionName string) error {
 	if _, err := client.SetConnectionForwardAgent(ctx, &graftv1.SetConnectionForwardAgentRequest{
 		ConnectionName: connectionName,
 		Enabled:        enabled,
 	}); err != nil {
 		return client.handleError(err)
+	}
+
+	if !enabled {
+		return nil
+	}
+
+	resp, err := client.ListConnections(ctx, &graftv1.ListConnectionsRequest{})
+	if err != nil {
+		return client.handleError(err)
+	}
+
+	// A connection that is up has no other reason.
+	conn := resp.GetConnections()[connectionName]
+	if reason := conn.GetStateReason(); reason != "" && conn.GetState() == graftv1.ConnectionState_CONNECTION_STATE_CONNECTED {
+		return errors.WrapSuffix(errNoAgentToForward, reason)
 	}
 
 	return nil

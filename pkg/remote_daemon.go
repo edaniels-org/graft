@@ -1469,15 +1469,15 @@ func (d *remoteDaemon) ForwardSSHAgent(ctx context.Context, connName string) err
 		return errors.Wrap(sendErr)
 	}
 
-	var dialer net.Dialer
-
-	sock, err := dialer.DialContext(ctx, "unix", os.Getenv("SSH_AUTH_SOCK"))
+	conn, err := dialSSHAgent(ctx)
 	if err != nil {
 		// Return the error (rather than logging and swallowing it) so the
 		// caller's backoff path rate-limits the retry; a dangling or missing
 		// SSH_AUTH_SOCK otherwise busy-loops once per reconcile tick.
-		return errors.WrapPrefix(err, "error dialing ssh auth sock")
+		return err
 	}
+
+	sock := &sshAgentConn{ctx: ctx, conn: conn}
 	defer sock.Close()
 
 	sockAgent := agent.NewClient(sock)

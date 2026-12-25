@@ -36,7 +36,7 @@ configured.
 | field | meaning |
 | --- | --- |
 | `state` | one of `CONNECTION_STATE_UNKNOWN`, `CONNECTION_STATE_INITIALIZING`, `CONNECTION_STATE_CONNECTED`, `CONNECTION_STATE_FAILED`, `CONNECTION_STATE_CLOSED`, `CONNECTION_STATE_RECONNECTING`. Anything other than `CONNECTED` is not usable yet |
-| `state_reason` | optional human-readable reason. Populated when `state` is `FAILED` or `RECONNECTING`. Read this first when diagnosing connection issues |
+| `state_reason` | optional human-readable reason. Populated when `state` is `FAILED` or `RECONNECTING`, and when it is connected but has no SSH agent to forward. Read this first when diagnosing connection issues |
 | `current` | true if this is the connection that would be selected for the current shell session (per the explicit/pin/CWD hierarchy) |
 | `sync_statuses` | array of `SyncStatus`, one per active sync intent. Empty if `--sync` was not used |
 | `safe_destination` | sanitized destination URI (credentials stripped). Safe to display |
