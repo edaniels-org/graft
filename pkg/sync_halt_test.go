@@ -14,11 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mutagen-io/mutagen/pkg/filesystem"
 	"github.com/mutagen-io/mutagen/pkg/selection"
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
 	urlpkg "github.com/mutagen-io/mutagen/pkg/url"
 	"go.viam.com/test"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
@@ -197,6 +200,21 @@ func TestSyncWithoutDestinationUsesTheConfiguredOne(t *testing.T) {
 		ToConnectionName: "box", SourceDir: st.localDir,
 	})
 	test.That(t, err, test.ShouldBeNil)
+}
+
+// Another request changes the config meanwhile. Only the race detector notices if graft sync reads it without the lock.
+func TestSyncLocksConfig(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	synced := make(chan error, 1)
+
+	st.srv.serverMu.Lock()
+
+	go func() { synced <- st.sync(t, false) }()
+
+	st.srv.rootConfig.Connections = slices.Clone(st.srv.rootConfig.Connections)
+	st.srv.serverMu.Unlock()
+
+	test.That(t, <-synced, test.ShouldBeNil)
 }
 
 func TestChangedIgnoresKeepHistory(t *testing.T) {
@@ -414,6 +432,77 @@ func TestNewSyncIsNoOrphan(t *testing.T) {
 	st.srv.rootConfig.Connections[0].Synchronizations = nil
 	st.srv.reapOrphanSyncs(t.Context())
 	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldBeEmpty)
+}
+
+func TestGraftSyncTellsWhetherSyncIsConnected(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	// The host is lost, and graft does not know yet.
+	daemon := conn.lockedDaemon()
+	test.That(t, daemon.RemoteClientConn().Close(), test.ShouldBeNil)
+	test.That(t, waitFor(t, func() bool {
+		_, states, listErr := st.srv.synchronizationManager.List(t.Context(), &selection.Selection{All: true}, 0)
+		test.That(t, listErr, test.ShouldBeNil)
+
+		return !states[0].GetBetaState().GetConnected()
+	}), test.ShouldBeNil)
+	err = st.sync(t, false)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, status.Code(err), test.ShouldEqual, codes.Unknown) // others would be of the local daemon
+
+	// It is back, and mutagen would wait up to 15 seconds.
+	daemon.setStateWithReason(ConnectionStateReconnecting, "")
+	test.That(t, errors.Is(st.sync(t, false), errCannotUseConnectionInState), test.ShouldBeTrue)
+	test.That(t, daemon.retry(t.Context()), test.ShouldBeNil)
+
+	start := time.Now()
+
+	writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+	test.That(t, st.sync(t, false), test.ShouldBeNil)
+	st.waitForFiles(t, map[string]string{"a": "2"})
+	test.That(t, time.Since(start), test.ShouldBeLessThan, 10*time.Second)
+}
+
+func TestSyncGoesOnAfterFailedRestart(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	// Mutagen can not save that the session is paused, as with a full disk.
+	sessions, err := filesystem.Mutagen(false, filesystem.MutagenSynchronizationSessionsDirectoryName)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, os.Chmod(sessions, 0o500), test.ShouldBeNil)
+	err = conn.restartSync(t.Context(), st.srv.synchronizationManager, st.onlySession(t), st.localDir, false)
+	test.That(t, os.Chmod(sessions, 0o700), test.ShouldBeNil)
+	test.That(t, err, test.ShouldNotBeNil)
+
+	writeFiles(t, st.localDir, map[string]string{"a": "2"})
+	st.waitForFiles(t, map[string]string{"a": "2"})
+}
+
+// The .git session is paused then, and only ended some time later.
+func TestGraftSyncDoesNotWaitForGitThatIsTurnedOff(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	writeFiles(t, st.localDir, map[string]string{".git/HEAD": "1"})
+
+	for _, syncGit := range []bool{true, false} {
+		start := time.Now()
+		_, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+			ToConnectionName: "box", SourceDir: st.localDir, DestDir: st.remoteDir, SyncGit: syncGit,
+		})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, time.Since(start), test.ShouldBeLessThan, firstCycleTimeout)
+	}
+
+	sessions, err := syncSessionsOf(t.Context(), st.srv.synchronizationManager, "box")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, sessions, test.ShouldHaveLength, 2)
+
+	for _, session := range sessions {
+		test.That(t, session.GetPaused(), test.ShouldEqual, filepath.Base(session.GetAlpha().GetPath()) == ".git")
+	}
 }
 
 func TestSyncOfKilledDaemonWaitsForItsHost(t *testing.T) {

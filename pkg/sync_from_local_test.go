@@ -64,7 +64,7 @@ func (s *stubEndpoint) Poll(ctx context.Context) error {
 
 //nolint:revive // mutagen's Endpoint interface puts error before the retry flag
 func (s *stubEndpoint) Scan(context.Context, *core.Entry, bool) (*core.Snapshot, error, bool) {
-	return nil, errors.New("stub endpoint cannot scan"), false
+	return &core.Snapshot{Content: &core.Entry{}}, nil, false // an empty directory
 }
 
 func (s *stubEndpoint) Stage([]string, [][]byte) ([]string, []*rsync.Signature, rsync.Receiver, error) {

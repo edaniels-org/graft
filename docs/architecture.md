@@ -285,7 +285,7 @@ When `graft sync` is called, the local daemon:
 1. Reads `.gitignore` rules from the source directory, and ignores graft's own state folder if the synced directory contains it
 2. Creates the remote directory
 3. Creates a mutagen sync session with `TwoWayResolved` mode, or resumes the paused one
-4. If the session is halted or can not scan a side, resumes it to see whether the cause is gone, and otherwise returns an error that says what is wrong
+4. If the session is halted, not connected or can not scan a side, resumes it to see whether the cause is gone, and otherwise returns an error that says what is wrong
 
 A session keeps a history of what both sides had in common. A file that is in it and is missing on one side counts as deleted there, and is deleted on the other side too, so a remote directory that has lost some of its files while graft was not connected takes the local ones with it. Two checks halt a session without changing any file:
 
