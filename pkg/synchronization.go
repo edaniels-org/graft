@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -162,29 +164,56 @@ func canonicalizeSyncIntentConfigs(localRoot string, confs []SynchronizationInte
 	return out
 }
 
-// findExistingSessionByName scans loaded sessions for a Name match, returning
-// the session's identifier, paused state, and the session and beta endpoint
-// configurations it was created with. Returns ("", false, nil, nil) when
-// not found.
+// findExistingSessionByName returns the session with the given name, or nil if
+// there is none. It keeps the oldest if there are several and ends the others.
 func findExistingSessionByName(
 	ctx context.Context,
 	mgr *synchronization.Manager,
 	name string,
-) (string, bool, *synchronization.Configuration, *synchronization.Configuration, error) {
+) (*synchronization.Session, error) {
 	_, states, err := mgr.List(ctx, &selection.Selection{All: true}, 0)
 	if err != nil {
-		return "", false, nil, nil, errors.Wrap(err)
+		return nil, errors.Wrap(err)
 	}
 
+	var existing *synchronization.Session
+
 	for _, state := range states {
-		sess := state.GetSession()
-		if sess.GetName() == name {
-			return sess.GetIdentifier(), sess.GetPaused(),
-				sess.GetConfiguration(), sess.GetConfigurationBeta(), nil
+		session := state.GetSession()
+		if session.GetName() != name {
+			continue
+		}
+
+		if existing == nil {
+			existing = session
+
+			continue
+		}
+
+		// we were killed while replaceSyncSession ran
+		if termErr := mgr.Terminate(
+			ctx, &selection.Selection{Specifications: []string{session.GetIdentifier()}}, "",
+		); termErr != nil {
+			slog.WarnContext(ctx, "error ending a left-over sync session", "session_id", session.GetIdentifier(), "error", termErr)
 		}
 	}
 
-	return "", false, nil, nil, nil
+	return existing, nil
+}
+
+// copySyncHistory gives the paused session toID what both sides of the paused session fromID had in common.
+func copySyncHistory(fromID, toID string) error {
+	archives, err := filesystem.Mutagen(false, filesystem.MutagenSynchronizationArchivesDirectoryName)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	history, err := os.ReadFile(filepath.Join(archives, fromID))
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	return errors.Wrap(filesystem.WriteFileAtomic(filepath.Join(archives, toID), history, 0o600))
 }
 
 // syncSessionConfigStale reports whether an existing session's recorded

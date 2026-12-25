@@ -307,8 +307,9 @@ The history is discarded in these cases, and the session then syncs as if for th
 
 - `graft sync --discard-history`.
 - Graft has just made the container of a connection, or found the one that it made before it was killed. `ConnectionManager.discardSyncHistories` terminates its sessions before the remote daemon is installed, so no session with a history ever sees the new container, and nothing about it has to be remembered for later. An empty directory is no such proof, since a disk that is not mounted looks the same.
-- The ignore rules or the file modes differ from those of the session when graft establishes the sync. The rules come from `.gitignore` and `syncInclude`, so a `.gitignore` that changed since graft last connected is enough. Mutagen can not change the configuration of a session, so `establishSession` makes a new one.
 - The sync is no longer in the config, for example after `graft disconnect`. `reapOrphanSyncs` terminates its session within about 30 seconds while any connection is up. If the connection is made again before that, the history is kept.
+
+Mutagen can not change the configuration of a session. If the ignore rules, which come from `.gitignore` and `syncInclude`, or the file modes differ from those of the session when graft establishes the sync, `establishSession` makes a new one and moves the history to it.
 
 Each side watches its directory for changes. On Linux that takes one inotify watch per directory, ignored ones included. If a side can not watch its directory, usually because the system limit is reached (`fs.inotify.max_user_watches`), it scans the whole directory every 10 seconds instead, and tries to watch again each time. Its daemon log then has a warning with "Checking ... for changes only every 10s".
 

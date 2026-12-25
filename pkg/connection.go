@@ -90,8 +90,8 @@ type Connection struct {
 	remoteRoot string
 	background bool
 
-	// savedSyncs are the synchronizations in the config when the daemon started. They tell where a local
-	// directory is on the remote until the synchronizations are established. Set before the connection is used.
+	// savedSyncs are the synchronizations in the config when the daemon started, and those of forgetSync. They tell
+	// where a local directory is on the remote until the synchronizations are established.
 	savedSyncs []SynchronizationIntentConfig
 
 	// syncMu serializes sync setup and root changes for their full duration,
@@ -766,6 +766,8 @@ func (conn *Connection) EstablishSynchronization(
 		betaConfig,
 	)
 	if err != nil {
+		conn.forgetSync(syncIntent.FromLocal)
+
 		return nil, err
 	}
 
@@ -884,6 +886,29 @@ func (conn *Connection) recordSync(fromLocal string, entry activeSync) error {
 	return nil
 }
 
+// forgetSync pauses the sync of the given local directory, if there is one, and
+// makes reconcile establish it again.
+func (conn *Connection) forgetSync(fromLocal string) {
+	conn.mu.Lock()
+	active, ok := conn.synchronizations[fromLocal]
+
+	if ok {
+		// commands still have to know where the directory is
+		conn.savedSyncs = append(conn.savedSyncs, SynchronizationIntentConfig{FromLocal: fromLocal, ToRemote: active.destination})
+		delete(conn.synchronizations, fromLocal)
+	}
+
+	conn.mu.Unlock()
+
+	if active.closeFunc != nil {
+		active.closeFunc()
+	}
+
+	if active.gitCloseFunc != nil {
+		active.gitCloseFunc()
+	}
+}
+
 // establishGitReplica sets up the one-way .git replica session for the
 // intent, giving the remote a read-only git view: remote writes to .git are
 // reverted on the next flush rather than syncing back. Returns a pause func
@@ -966,8 +991,7 @@ func (conn *Connection) establishSession(
 	config *synchronization.Configuration,
 	betaConfig *synchronization.Configuration,
 ) (string, error) {
-	existingID, existingPaused, existingConfig, existingBetaConfig, lookupErr := findExistingSessionByName(
-		ctx, syncManager, sessionName)
+	existing, lookupErr := findExistingSessionByName(ctx, syncManager, sessionName)
 	if lookupErr != nil {
 		return "", errors.WrapPrefix(lookupErr, "error looking up existing sync session")
 	}
@@ -982,41 +1006,14 @@ func (conn *Connection) establishSession(
 		return "", errors.Errorf("sync alpha path %q is not absolute; refusing to create session", alphaPath)
 	}
 
-	// A session's configuration is fixed at creation (mutagen has no
-	// reconfigure API), so a session whose recorded configuration no longer
-	// matches the desired one must be terminated and recreated. This discards
-	// the ancestor archive; remote files whose local counterparts were
-	// deleted may reappear locally on the next sync.
-	if existingID != "" && syncSessionConfigStale(existingConfig, existingBetaConfig, config, betaConfig) {
-		slog.WarnContext(ctx, "session configuration changed; recreating sync session",
-			"session_id", existingID, "name", sessionName)
-
-		if termErr := syncManager.Terminate(
-			ctx, &selection.Selection{Specifications: []string{existingID}}, "",
-		); termErr != nil {
-			return "", errors.WrapPrefix(termErr, "error terminating sync session with stale configuration")
-		}
-
-		existingID = ""
-	}
-
-	if existingID != "" {
-		if existingPaused {
-			if resumeErr := syncManager.Resume(
-				ctx,
-				&selection.Selection{Specifications: []string{existingID}},
-				"",
-			); resumeErr != nil {
-				// Mutagen goes on trying to connect it, and would come to use the next connection of this name.
-				if conn.closing.Err() != nil {
-					pauseSessionFunc(syncManager, existingID)()
-				}
-
+	if existing != nil && !syncSessionConfigStale(existing.GetConfiguration(), existing.GetConfigurationBeta(), config, betaConfig) {
+		if existing.GetPaused() {
+			if resumeErr := resumeSession(ctx, syncManager, existing.GetIdentifier()); resumeErr != nil {
 				return "", errors.WrapPrefix(resumeErr, "error resuming existing sync")
 			}
 		}
 
-		return existingID, nil
+		return existing.GetIdentifier(), nil
 	}
 
 	sessionID, err := syncManager.Create(
@@ -1035,14 +1032,58 @@ func (conn *Connection) establishSession(
 		betaConfig,
 		sessionName,
 		nil,
-		false,
+		existing != nil,
 		"huh????",
 	)
 	if err != nil {
 		return "", errors.Wrap(err)
 	}
 
+	if existing != nil {
+		slog.InfoContext(ctx, "session configuration changed; moving sync history to a new session",
+			"session_id", existing.GetIdentifier(), "new_session_id", sessionID, "name", sessionName)
+
+		if err := replaceSyncSession(ctx, syncManager, existing.GetIdentifier(), sessionID); err != nil {
+			return "", err
+		}
+	}
+
 	return sessionID, nil
+}
+
+// replaceSyncSession moves the history of a session to a new paused one, and
+// runs that in its place. A session's configuration is fixed at creation
+// (mutagen has no reconfigure API). If the history can not be moved, the new
+// session is removed again.
+func replaceSyncSession(ctx context.Context, syncManager *synchronization.Manager, oldID, newID string) error {
+	oldSelection := &selection.Selection{Specifications: []string{oldID}}
+	newSelection := &selection.Selection{Specifications: []string{newID}}
+
+	err := errors.Wrap(syncManager.Pause(ctx, oldSelection, ""))
+	if err == nil {
+		err = copySyncHistory(oldID, newID)
+	}
+
+	if err != nil {
+		return errors.Join(errors.WrapPrefix(err, "error moving sync history"), syncManager.Terminate(ctx, newSelection, ""))
+	}
+
+	if err := syncManager.Terminate(ctx, oldSelection, ""); err != nil {
+		return errors.WrapPrefix(err, "error terminating sync session with stale configuration")
+	}
+
+	return errors.WrapPrefix(resumeSession(ctx, syncManager, newID), "error starting sync")
+}
+
+// resumeSession connects the given paused session, and pauses it again if that
+// fails. Otherwise mutagen would connect it to a later host of the same name.
+func resumeSession(ctx context.Context, syncManager *synchronization.Manager, sessionID string) error {
+	err := syncManager.Resume(ctx, &selection.Selection{Specifications: []string{sessionID}}, "")
+	if err != nil {
+		pauseSessionFunc(syncManager, sessionID)()
+	}
+
+	return errors.Wrap(err)
 }
 
 // pauseSessionFunc returns a func that pauses the given session. Pause, not

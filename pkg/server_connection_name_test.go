@@ -3,7 +3,6 @@ package graft
 import (
 	"context"
 	"net/url"
-	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -277,23 +276,49 @@ func (h slowSyncProtocolHandler) Connect(
 
 // A sync finds its connection by name, so it would go on with the next one.
 func TestDisconnectEndsSyncThatIsSetUp(t *testing.T) {
+	for _, changedIgnores := range []string{"", "log\n"} { // graft moves the history to a new session if they changed
+		st := newSyncTest(t, map[string]string{"a": "1"})
+		st.disconnect(t)
+
+		if changedIgnores != "" {
+			writeFiles(t, st.localDir, map[string]string{".gitignore": changedIgnores})
+		}
+
+		handler := slowSyncProtocolHandler{make(chan struct{}, 10)}
+		synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = handler
+
+		connected := make(chan struct{})
+
+		go func() {
+			st.connect(t)
+			close(connected)
+		}()
+
+		<-handler.connecting
+		test.That(t, disconnect(t.Context(), st.srv, "box"), test.ShouldBeNil)
+		test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeTrue)
+		<-connected
+	}
+}
+
+func TestClosedConnectionDoesNotRestartLaterSync(t *testing.T) {
 	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
 	st.disconnect(t)
+	st.connect(t)
+	test.That(t, conn.restartSync(t.Context(), st.srv.synchronizationManager, st.onlySession(t), true), test.ShouldNotBeNil)
+	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
+}
 
-	handler := slowSyncProtocolHandler{make(chan struct{}, 10)}
-	previous := synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)]
-	synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = handler
-
-	t.Cleanup(func() { synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = previous })
-
-	go st.connect(t)
-
-	<-handler.connecting
-	test.That(t, disconnect(t.Context(), st.srv, "box"), test.ShouldBeNil)
+// onlySession returns the sync session, of which there must be one.
+func (st *syncTest) onlySession(t *testing.T) *synchronization.Session {
+	t.Helper()
 
 	_, states, err := st.srv.synchronizationManager.List(t.Context(), &selection.Selection{All: true}, 0)
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, states, test.ShouldNotBeEmpty)
-	test.That(t, slices.ContainsFunc(states, func(state *synchronization.State) bool { return !state.GetSession().GetPaused() }),
-		test.ShouldBeFalse)
+	test.That(t, states, test.ShouldHaveLength, 1)
+
+	return states[0].GetSession()
 }

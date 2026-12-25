@@ -9,12 +9,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mutagen-io/mutagen/pkg/selection"
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
+	urlpkg "github.com/mutagen-io/mutagen/pkg/url"
 	"go.viam.com/test"
+	"google.golang.org/grpc"
 
+	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
@@ -184,6 +188,92 @@ func TestSyncWithoutDestinationUsesTheConfiguredOne(t *testing.T) {
 		ToConnectionName: "box", SourceDir: st.localDir,
 	})
 	test.That(t, err, test.ShouldBeNil)
+}
+
+func TestChangedIgnoresKeepHistory(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1", "b": "1", "c": "1", "log": "1"})
+
+	st.disconnect(t)
+	writeFiles(t, st.localDir, map[string]string{".gitignore": "log\n", "log": "local"})
+	writeFiles(t, st.remoteDir, map[string]string{"a": "remote"})
+	test.That(t, os.Remove(filepath.Join(st.localDir, "b")), test.ShouldBeNil)
+	test.That(t, os.Remove(filepath.Join(st.remoteDir, "c")), test.ShouldBeNil)
+	st.connect(t)
+
+	want := map[string]string{".gitignore": "log\n", "a": "remote"}
+
+	test.That(t, waitFor(t, func() bool {
+		local, remote := readFiles(t, st.localDir), readFiles(t, st.remoteDir)
+		test.That(t, local["log"], test.ShouldEqual, "local")
+		test.That(t, remote["log"], test.ShouldEqual, "1")
+		delete(local, "log")
+		delete(remote, "log")
+
+		return maps.Equal(local, want) && maps.Equal(remote, want)
+	}), test.ShouldBeNil)
+	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldHaveLength, 1)
+}
+
+func TestSyncGoesOnAfterFailedResume(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "0"})
+	st.disconnect(t)
+
+	handler, ok := synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)].(*mutagenSyncProtocolHandler)
+	test.That(t, ok, test.ShouldBeTrue)
+
+	var down atomic.Bool
+
+	resolveConn := handler.resolveConn
+	handler.resolveConn = func(name string) (*grpc.ClientConn, error) {
+		if down.Load() {
+			return nil, errors.New("host is lost")
+		}
+
+		return resolveConn(name)
+	}
+
+	// checks that a remote edit arrives without the user doing anything
+	recovers := func(edit string) {
+		test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeTrue)
+		down.Store(false)
+		writeFiles(t, st.remoteDir, map[string]string{"a": edit})
+		st.srv.reconcileConnections(t.Context())
+		st.waitForFiles(t, map[string]string{"a": edit})
+	}
+
+	down.Store(true)
+	st.connect(t)
+	recovers("1")
+
+	down.Store(true)
+
+	_, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+		ToConnectionName: "box", SourceDir: st.localDir, DestDir: st.remoteDir, DefaultFileMode: "600",
+	})
+	test.That(t, err, test.ShouldNotBeNil)
+	recovers("2")
+
+	// this one is known to the connection, so mutagen may retry
+	down.Store(true)
+	test.That(t, st.sync(t, true), test.ShouldNotBeNil)
+	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
+}
+
+func TestOldestSyncSessionIsKept(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1", "b": "1"})
+	st.disconnect(t)
+
+	// graft was killed right after it made the session for changed ignores
+	session := st.onlySession(t)
+	_, err := st.srv.synchronizationManager.Create(t.Context(), session.GetAlpha(), session.GetBeta(), session.GetConfiguration(),
+		session.GetConfigurationAlpha(), session.GetConfigurationBeta(), session.GetName(), session.GetLabels(), true, "")
+	test.That(t, err, test.ShouldBeNil)
+
+	writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+	test.That(t, os.Remove(filepath.Join(st.localDir, "b")), test.ShouldBeNil)
+	st.connect(t)
+	st.waitForFiles(t, map[string]string{"a": "2"})
+	test.That(t, st.onlySession(t).GetIdentifier(), test.ShouldEqual, session.GetIdentifier())
 }
 
 func TestSyncHaltsWhenRemoteLosesFiles(t *testing.T) {

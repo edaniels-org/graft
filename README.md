@@ -181,8 +181,7 @@ directory it is, and shows what you can do:
   differs, the local one wins. Never do this for a disk that will come back: once it is back, its files replace newer
   local ones, and local files that it does not have are deleted.
 
-Graft also syncs as if for the first time, without halting, if your `.gitignore` changed since it last connected, if the
-include patterns or file modes of the sync changed, and often after `graft disconnect`. The local file then wins over
+Graft also syncs as if for the first time, without halting, often after `graft disconnect`. The local file then wins over
 remote edits that were not synced before that.
 
 Files that disappear while graft is connected, or on the local side, halt the sync only if there were two or more files or
