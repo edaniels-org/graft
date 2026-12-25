@@ -1,6 +1,8 @@
 package graft
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -10,6 +12,7 @@ import (
 	mutagenignore "github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore/mutagen"
 	"go.viam.com/test"
 
+	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
@@ -216,4 +219,72 @@ func TestIgnoresLess(t *testing.T) {
 	}
 
 	test.That(t, ignoresLess([]string{"b", "a"}, []string{"a", "b", "!c"}), test.ShouldBeFalse)
+}
+
+// A status is asked for often, and the daemon keeps few log lines.
+func TestIgnoresNotesLogNothing(t *testing.T) {
+	useTestStateHome(t)
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{".gitignore": "a/../b\n"})
+
+	var logs bytes.Buffer
+
+	previous := slog.Default()
+
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	test.That(t, resetSyncIgnores(dir), test.ShouldBeNil)
+	test.That(t, logs.String(), test.ShouldContainSubstring, "skipped .gitignore lines")
+	logs.Reset()
+	test.That(t, ignoresNotes(dir), test.ShouldBeEmpty)
+	test.That(t, logs.String(), test.ShouldBeEmpty)
+}
+
+func TestStatusShowsSyncThatIsNotSetUp(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	st.disconnect(t)
+	st.endSession(t)
+
+	gitignore := filepath.Join(st.localDir, ".gitignore")
+	test.That(t, os.Remove(syncIgnoresPath(st.localDir)), test.ShouldBeNil)
+	test.That(t, os.Symlink("a", gitignore), test.ShouldBeNil)
+	st.connect(t)
+
+	syncs := func() []*graftv1.SyncStatus {
+		resp, err := st.srv.ListConnections(t.Context(), &graftv1.ListConnectionsRequest{})
+		test.That(t, err, test.ShouldBeNil)
+
+		return resp.GetConnections()["box"].GetSyncStatuses()
+	}
+
+	test.That(t, syncs(), test.ShouldHaveLength, 1)
+	test.That(t, syncs()[0].GetFromLocal(), test.ShouldEqual, st.localDir)
+	test.That(t, syncs()[0].GetStatus(), test.ShouldEqual, "Not set up")
+	test.That(t, syncs()[0].GetLastError(), test.ShouldContainSubstring, gitignore+" is a link")
+
+	test.That(t, os.Remove(gitignore), test.ShouldBeNil)
+	st.srv.reconcileConnections(t.Context())
+	test.That(t, syncs(), test.ShouldHaveLength, 1)
+	test.That(t, syncs()[0].GetLastError(), test.ShouldBeEmpty)
+
+	// Someone who tries another directory by hand sees the error at once.
+	other := t.TempDir()
+	test.That(t, os.Symlink("a", filepath.Join(other, ".gitignore")), test.ShouldBeNil)
+
+	_, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{ToConnectionName: "box", SourceDir: other})
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, syncs(), test.ShouldHaveLength, 1)
+
+	// The status can be sent whatever the remote prints.
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+	conn.noteFailedSync(SynchronizationIntent{FromLocal: other}, errors.New("f\374r\x1b[31m"), false)
+	test.That(t, syncs(), test.ShouldHaveLength, 2)
+	test.That(t, syncs()[1].GetLastError(), test.ShouldEqual, "f\uFFFDr?[31m")
+
+	// Nobody tries a sync again that failed by hand, so the next one that works replaces it.
+	test.That(t, conn.recordSync(st.localDir, conn.synchronizations[st.localDir]), test.ShouldBeNil)
+	test.That(t, syncs(), test.ShouldHaveLength, 1)
 }

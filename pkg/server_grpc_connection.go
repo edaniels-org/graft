@@ -127,6 +127,12 @@ func (srv *Server) ListConnections(
 		}
 	}
 
+	// These can have a session too, which does not say why.
+	for _, conn := range connSnapshot {
+		status := connections[conn.Name()]
+		status.SyncStatuses = append(status.SyncStatuses, conn.failedSyncStatuses()...)
+	}
+
 	return &graftv1.ListConnectionsResponse{
 		Connections: connections,
 	}, nil
@@ -866,6 +872,8 @@ func (srv *Server) syncFilesToConnection(
 
 	shadowed, syncErr := conn.establishSynchronization(ctx, syncIntent, srv.synchronizationManager, req.GetDiscardHistory())
 	if syncErr != nil {
+		conn.noteFailedSync(syncIntent, syncErr, true)
+
 		return nil, syncErr
 	}
 
