@@ -3,6 +3,7 @@ package graft
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -263,6 +264,53 @@ func TestCaptureThatHangsLeavesNothing(t *testing.T) {
 	test.That(t, <-done, test.ShouldNotBeNil)
 	waitForProcessGone(t, pid)
 	test.That(t, countLeft(), test.ShouldEqual, 1)
+}
+
+// lookUpPATHForTestEnv makes this test binary only look up the PATH.
+const lookUpPATHForTestEnv = "GRAFT_TEST_LOOK_UP_PATH"
+
+// TestCaptureEndsWithoutDaemon checks that the shell of a lookup ends by itself if the daemon is gone before it prints.
+func TestCaptureEndsWithoutDaemon(t *testing.T) {
+	for _, shellPath := range findShellPaths(t, "bash", "zsh") {
+		t.Run(filepath.Base(shellPath), func(t *testing.T) {
+			home := t.TempDir()
+
+			// The hook of zsh and the trap of bash are for the exit of the shell.
+			startup := []byte(`zshexit() { : "$(echo)"; }
+[ -n "$ZSH_VERSION" ] || trap zshexit EXIT
+echo $$ > ~/pid
+while [ ! -e ~/daemon-gone ]; do sleep 0.01; done
+`)
+			for _, name := range []string{".bashrc", ".zshrc"} {
+				test.That(t, os.WriteFile(filepath.Join(home, name), startup, 0o600), test.ShouldBeNil)
+			}
+
+			daemon := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // this test
+
+			daemon.Env = append(os.Environ(), lookUpPATHForTestEnv+"=1", "HOME="+home, "ZDOTDIR="+home, "SHELL="+shellPath)
+			test.That(t, daemon.Start(), test.ShouldBeNil)
+
+			var pid int
+
+			test.That(t, waitFor(t, func() bool {
+				data, err := os.ReadFile(filepath.Join(home, "pid"))
+				if err != nil || !strings.HasSuffix(string(data), "\n") {
+					return false
+				}
+
+				pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+
+				return err == nil
+			}), test.ShouldBeNil)
+			t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }) //nolint:errcheck // it has ended if the test passed
+
+			test.That(t, daemon.Process.Kill(), test.ShouldBeNil)
+			test.That(t, daemon.Wait(), test.ShouldNotBeNil)
+			test.That(t, os.WriteFile(filepath.Join(home, "daemon-gone"), nil, 0o600), test.ShouldBeNil)
+
+			waitForProcessGone(t, pid)
+		})
+	}
 }
 
 // TestCollectCommandsFromPATHAfterFailure checks that a failed capture keeps the last list,

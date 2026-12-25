@@ -29,6 +29,12 @@ func TestMain(m *testing.M) {
 		select {}
 	}
 
+	if os.Getenv(lookUpPATHForTestEnv) != "" {
+		refreshPATHFromShellInit()
+
+		return
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == CommandHolderSubcommand {
 		os.Exit(CommandHolderMain(os.Args[2:]))
 	}
