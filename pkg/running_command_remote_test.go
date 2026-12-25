@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.viam.com/test"
@@ -203,6 +204,34 @@ func TestRemoteRunningCommandResumeReplaysFromOffsets(t *testing.T) {
 	test.That(t, waitStatus, test.ShouldEqual, 7)
 	test.That(t, stdout(), test.ShouldEqual, "ABCD")
 	test.That(t, <-stderr, test.ShouldContainSubstring, "graft: 3 B of stdout missing here")
+}
+
+// A daemon that is stopping lets a client attach and ends its stream at once, for some seconds.
+func TestRemoteRunningCommandDoesNotResumeInALoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		streamCtx, cancel := context.WithTimeout(t.Context(), 4500*time.Millisecond)
+		defer cancel()
+
+		attached := 0
+		newBrokenStream := func() *fakeRunStream {
+			stream := newFakeRunStream(streamCtx, nil)
+			stream.recvCh <- fakeRecvItem{err: status.Error(codes.Unknown, "stopping")}
+
+			return stream
+		}
+		reattach := func(context.Context, uint64, uint64) (runCommandStreamClient, *graftv1.CommandAttached, error) {
+			if attached++; attached > 100 {
+				cancel()
+			}
+
+			return newBrokenStream(), &graftv1.CommandAttached{Running: true}, nil
+		}
+
+		rc := newResumableRemoteRunningCommand(streamCtx, newBrokenStream(), true, "cmd1", "conn1", reattach, 0, 0, nil)
+		_, waitErr := rc.Wait()
+		test.That(t, waitErr, test.ShouldNotBeNil)
+		test.That(t, attached, test.ShouldEqual, 5)
+	})
 }
 
 func TestRemoteRunningCommandNotFoundEndsCommand(t *testing.T) {

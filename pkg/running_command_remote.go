@@ -87,12 +87,14 @@ type RemoteRunningCommand struct {
 
 	// stdoutOffset/stderrOffset count bytes delivered to the consumer,
 	// lastAckedTotal tracks how much of that has been confirmed back to the
-	// daemon, and attachCancel tears down the stream of the current re-attach
-	// attempt; only the process goroutine touches them.
+	// daemon, attachCancel tears down the stream of the current re-attach
+	// attempt, and attachedAt is how much was delivered before it; only the
+	// process goroutine touches them.
 	stdoutOffset   uint64
 	stderrOffset   uint64
 	lastAckedTotal uint64
 	attachCancel   context.CancelFunc
+	attachedAt     uint64
 
 	cmdDone    chan commandDoneStatus
 	finished   chan struct{} // closed when processing ends
@@ -603,6 +605,21 @@ func (rc *RemoteRunningCommand) tryResume(cause error) bool {
 		"command_id", rc.commandID, "connection", rc.connName, "error", cause)
 
 	backoff := reattachInitialBackoff
+	pause := func() bool {
+		select {
+		case <-rc.streamCtx.Done():
+			return false
+		case <-time.After(backoff):
+			backoff = min(backoff*2, reattachMaxBackoff) //nolint:mnd // exponential backoff doubling
+
+			return true
+		}
+	}
+
+	// A daemon that is stopping lets clients attach, and ends their streams at once.
+	if rc.attachCancel != nil && rc.attachedAt == rc.stdoutOffset+rc.stderrOffset && !pause() {
+		return false
+	}
 
 	for {
 		// Each attempt gets its own cancelable context so a stream that was
@@ -620,6 +637,7 @@ func (rc *RemoteRunningCommand) tryResume(cause error) bool {
 
 			rc.cancelAttachStream()
 			rc.attachCancel = attemptCancel
+			rc.attachedAt = rc.stdoutOffset + rc.stderrOffset
 			rc.setClient(client, attached.GetAcceptsStdinEof())
 
 			slog.InfoContext(rc.streamCtx, "re-attached to command",
@@ -640,11 +658,8 @@ func (rc *RemoteRunningCommand) tryResume(cause error) bool {
 		slog.DebugContext(rc.streamCtx, "re-attach attempt failed; retrying",
 			"command_id", rc.commandID, "backoff", backoff, "error", err)
 
-		select {
-		case <-rc.streamCtx.Done():
+		if !pause() {
 			return false
-		case <-time.After(backoff):
-			backoff = min(backoff*2, reattachMaxBackoff) //nolint:mnd // exponential backoff doubling
 		}
 	}
 }

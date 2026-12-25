@@ -359,9 +359,13 @@ func (w holderStdin) Write(p []byte) (int, error) {
 // Close does nothing.
 func (holderStdin) Close() error { return nil }
 
-// holderRuns reports whether the holder process of the command id is running.
-func (reg *CommandRegistry) holderRuns(id string) bool {
-	state, err := readHolderState(commandHolderFiles(reg.holderDir, id).state)
+// leftToNextDaemon reports whether this daemon, which is stopping, has left a command with its holder to the next one.
+func (reg *CommandRegistry) leftToNextDaemon(managed *ManagedCommand) bool {
+	if _, _, exitErr := managed.ExitStatus(); !errors.Is(exitErr, errCommandHolderLost) {
+		return false
+	}
+
+	state, err := readHolderState(commandHolderFiles(reg.holderDir, managed.ID()).state)
 
 	return err == nil && processExists(state.HolderPID)
 }

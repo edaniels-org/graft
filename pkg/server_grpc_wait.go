@@ -36,6 +36,11 @@ func (srv *Server) waitManagedCommand(
 	// A waiter that loses its connection comes back for the exit status.
 	managed.retain()
 
+	errStopping := errors.Wrap(status.Error(codes.Unavailable, "the remote daemon is stopping"))
+	if srv.cmdRegistry.leftToNextDaemon(managed) {
+		return errStopping
+	}
+
 	if err := stream.Send(&graftv1.WaitCommandResponse{Data: &graftv1.WaitCommandResponse_Waiting{
 		Waiting: &graftv1.CommandWaiting{CommandId: managed.ID()},
 	}}); err != nil {
@@ -48,10 +53,11 @@ func (srv *Server) waitManagedCommand(
 		return errors.Wrap(status.FromContextError(stream.Context().Err()).Err())
 	}
 
-	exitStatus, _, exitErr := managed.ExitStatus()
-	if errors.Is(exitErr, errCommandHolderLost) && srv.cmdRegistry.holderRuns(managed.ID()) {
-		return errors.Wrap(status.Error(codes.Unavailable, "the remote daemon is stopping"))
+	if srv.cmdRegistry.leftToNextDaemon(managed) {
+		return errStopping
 	}
+
+	exitStatus, _, exitErr := managed.ExitStatus()
 
 	exited := &graftv1.CommandExited{ExitStatus: int64(exitStatus)}
 	if exitErr != nil {
