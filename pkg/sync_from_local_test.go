@@ -428,31 +428,86 @@ func TestEstablishSynchronizationDoesNotHoldConnLockDuringIO(t *testing.T) {
 	test.That(t, conn.Synchronizations(), test.ShouldHaveLength, 1)
 }
 
+// contextSyncProtocolHandler vends stubEndpoints, except for failing, and keeps the first context for each remote path.
+type contextSyncProtocolHandler struct {
+	stubSyncProtocolHandler
+
+	failing  string
+	mu       *sync.Mutex
+	contexts map[string]context.Context
+}
+
+func (h contextSyncProtocolHandler) Connect(
+	ctx context.Context, logger *logging.Logger, url *urlpkg.URL, prompter, session string, version synchronization.Version,
+	configuration *synchronization.Configuration, alpha bool,
+) (synchronization.Endpoint, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if _, ok := h.contexts[url.GetPath()]; !ok {
+		h.contexts[url.GetPath()] = ctx
+	}
+
+	if url.GetPath() == h.failing {
+		return nil, errors.New("can not connect")
+	}
+
+	return h.stubSyncProtocolHandler.Connect(ctx, logger, url, prompter, session, version, configuration, alpha)
+}
+
+func TestContextOfSyncLastsUntilConnectionCloses(t *testing.T) {
+	localRoot := t.TempDir()
+	test.That(t, os.MkdirAll(filepath.Join(localRoot, "synced", ".git"), 0o700), test.ShouldBeNil)
+
+	conn, mgr := newSyncTestConn(t, localRoot)
+	handler := contextSyncProtocolHandler{failing: "/remote/failing", mu: &sync.Mutex{}, contexts: map[string]context.Context{}}
+	synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = handler
+
+	establish := func(from, to string, syncGit bool) error {
+		_, err := conn.EstablishSynchronization(t.Context(), SynchronizationIntent{FromLocal: from, ToRemote: to, SyncGit: syncGit}, mgr)
+
+		return err
+	}
+
+	test.That(t, establish("synced", "/remote/synced", false), test.ShouldBeNil)
+	test.That(t, establish("synced", "/remote/synced", true), test.ShouldBeNil)
+	test.That(t, establish("failing", "/remote/failing", false), test.ShouldNotBeNil)
+
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+
+	test.That(t, handler.contexts, test.ShouldHaveLength, 3)
+	test.That(t, handler.contexts["/remote/synced"].Err(), test.ShouldBeNil)
+	test.That(t, handler.contexts["/remote/synced/.git"].Err(), test.ShouldBeNil)
+	// Reconcile sets a sync that fails up again every second.
+	test.That(t, handler.contexts["/remote/failing"].Err(), test.ShouldNotBeNil)
+}
+
+// closingSyncProtocolHandler vends stubEndpoints, and closes conn while it does.
+type closingSyncProtocolHandler struct {
+	stubSyncProtocolHandler
+
+	conn *Connection
+}
+
+func (h closingSyncProtocolHandler) Connect(
+	ctx context.Context, logger *logging.Logger, url *urlpkg.URL, prompter, session string, version synchronization.Version,
+	configuration *synchronization.Configuration, alpha bool,
+) (synchronization.Endpoint, error) {
+	errors.Unchecked(h.conn.Close())
+
+	return h.stubSyncProtocolHandler.Connect(ctx, logger, url, prompter, session, version, configuration, alpha)
+}
+
 func TestEstablishSynchronizationPausesSessionWhenClosedMidway(t *testing.T) {
 	localRoot := t.TempDir()
 	conn, mgr := newSyncTestConn(t, localRoot)
-
-	blocking := &blockingConnector{entered: make(chan struct{}), release: make(chan struct{})}
-	conn.lockedDaemon().connector = blocking
-
-	established := make(chan error, 1)
-
-	go func() {
-		_, err := conn.EstablishSynchronization(t.Context(), SynchronizationIntent{
-			FromLocal: localRoot,
-			ToRemote:  "/remote/x",
-		}, mgr)
-		established <- err
-	}()
-
-	<-blocking.entered
+	synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = closingSyncProtocolHandler{conn: conn}
 
 	// Close does not wait for in-flight sync setup; the setup must notice and
 	// pause the session it created rather than leave it running untracked.
-	test.That(t, conn.Close(), test.ShouldBeNil)
-	close(blocking.release)
-
-	test.That(t, errors.Is(<-established, errConnectionClosedDuringSync), test.ShouldBeTrue)
+	_, err := conn.EstablishSynchronization(t.Context(), SynchronizationIntent{FromLocal: localRoot, ToRemote: "/remote/x"}, mgr)
+	test.That(t, errors.Is(err, errConnectionClosedDuringSync), test.ShouldBeTrue)
 	test.That(t, conn.Synchronizations(), test.ShouldBeEmpty)
 
 	_, states, err := mgr.List(t.Context(), &selection.Selection{All: true}, 0)

@@ -100,6 +100,10 @@ type Connection struct {
 	// never wait behind sync I/O.
 	syncMu sync.Mutex
 
+	// closing ends when the connection starts to close, at the latest in Close.
+	closing context.Context //nolint:containedctx // self-owned
+	close   context.CancelCauseFunc
+
 	mu               sync.Mutex
 	stateHash        uint32
 	closed           bool
@@ -113,6 +117,8 @@ type Connection struct {
 	requested string
 }
 
+var errConnectionClosed = errors.NewBare("the connection was closed")
+
 // newConnection creates a connection backed by the given daemon.
 func newConnection(daemon *remoteDaemon, name, localRoot, remoteRoot string, background bool) *Connection {
 	conn := &Connection{
@@ -123,6 +129,7 @@ func newConnection(daemon *remoteDaemon, name, localRoot, remoteRoot string, bac
 		synchronizations: map[string]activeSync{},
 	}
 	conn.daemon.Store(daemon)
+	conn.closing, conn.close = context.WithCancelCause(context.Background())
 
 	return conn
 }
@@ -642,6 +649,11 @@ func (conn *Connection) EstablishSynchronization(
 	conn.syncMu.Lock()
 	defer conn.syncMu.Unlock()
 
+	// A sync that is established goes on using this context, so it must not end here.
+	ctx, release := contextUntil(ctx, conn.closing)
+
+	defer func() { release() }()
+
 	localRoot, synchronizations := conn.syncSnapshot()
 
 	// Canonicalize the local source before any map lookup or session naming:
@@ -706,6 +718,8 @@ func (conn *Connection) EstablishSynchronization(
 				return nil, nil
 			}
 
+			release = func() {}
+
 			return nil, conn.applyGitReplicaFlip(ctx, syncManager, syncIntent, existing)
 		}
 
@@ -762,6 +776,8 @@ func (conn *Connection) EstablishSynchronization(
 		existing.gitCloseFunc != nil && !syncIntent.SyncGit {
 		existing.gitCloseFunc()
 	}
+
+	release = func() {}
 
 	// Record the primary session before attempting the replica so a replica
 	// failure cannot leave the entry pointing at a terminated prior session;
@@ -991,6 +1007,11 @@ func (conn *Connection) establishSession(
 				&selection.Selection{Specifications: []string{existingID}},
 				"",
 			); resumeErr != nil {
+				// Mutagen goes on trying to connect it, and would come to use the next connection of this name.
+				if conn.closing.Err() != nil {
+					pauseSessionFunc(syncManager, existingID)()
+				}
+
 				return "", errors.WrapPrefix(resumeErr, "error resuming existing sync")
 			}
 		}
@@ -1146,6 +1167,8 @@ func remoteConnToGRPCClientConn(remoteConn net.Conn) (*grpc.ClientConn, error) {
 // as closed. The daemon is NOT closed here; the ConnectionManager handles
 // daemon lifecycle via reference counting.
 func (conn *Connection) Close() error {
+	conn.close(errors.Wrap(errConnectionClosed))
+
 	conn.mu.Lock()
 	syncs := conn.synchronizations
 	conn.synchronizations = nil

@@ -640,6 +640,9 @@ func (mgr *ConnectionManager) Register(
 // same place share a daemon, for which the first caller does the work and the others wait. A connection that
 // fails to connect stays registered in the Failed state, and Run retries it.
 func (mgr *ConnectionManager) Connect(ctx context.Context, conn *Connection, destURL *url.URL, identity string) error {
+	ctx, done := contextUntil(ctx, conn.closing)
+	defer done()
+
 	scheme, err := mgr.scheme(destURL)
 	if err != nil {
 		return err
@@ -662,9 +665,10 @@ func (mgr *ConnectionManager) Connect(ctx context.Context, conn *Connection, des
 
 	daemon := conn.lockedDaemon()
 
-	// What made the first attempt fail can be fixed by now, such as a host key that the user has approved.
+	// A shared daemon can be down by now, and what made its first attempt fail can be fixed, such as a host key that the
+	// user has approved.
 	initialize := daemon.Initialize
-	if daemon.failedToInitialize() {
+	if daemon.initialized() {
 		initialize = func(ctx context.Context, _ func() error) error { return daemon.retry(ctx) }
 	}
 
@@ -698,6 +702,11 @@ func (mgr *ConnectionManager) Connect(ctx context.Context, conn *Connection, des
 
 		daemon = conn.lockedDaemon()
 		initErr = daemon.Initialize(ctx, nil)
+	}
+
+	// The first attempt of a shared daemon ends with the connection that made it.
+	if initErr != nil && ctx.Err() == nil && (IsCanceledError(initErr) || errors.Is(initErr, errConnectionClosed)) {
+		initErr = daemon.retry(ctx)
 	}
 
 	if initErr != nil {
@@ -1055,27 +1064,6 @@ func (mgr *ConnectionManager) checkDaemon(ctx context.Context, d *remoteDaemon) 
 	}
 }
 
-// EstablishSynchronization sets up bidi file sync between this local host and a remote connection configured by
-// the intent.
-func (mgr *ConnectionManager) EstablishSynchronization(
-	ctx context.Context,
-	name string,
-	syncIntent SynchronizationIntent,
-	syncManager *synchronization.Manager,
-) ([]string, error) {
-	conn, err := mgr.Connection(name)
-	if err != nil {
-		return nil, err
-	}
-
-	shadowed, err := conn.EstablishSynchronization(ctx, syncIntent, syncManager)
-	if err != nil {
-		return nil, errors.Wrap(err)
-	}
-
-	return shadowed, nil
-}
-
 // Remove removes the named connection. Depending on the scheme, the daemon may be destroyed as well.
 func (mgr *ConnectionManager) Remove(ctx context.Context, name string) error {
 	remoteDone, err := mgr.startRemoving(ctx, name)
@@ -1121,6 +1109,9 @@ func (mgr *ConnectionManager) startRemoving(ctx context.Context, name string) (<
 	mgr.publishConnectionsLocked()
 	mgr.updateDaemonRemoteRoots(conn.lockedDaemon())
 	mgr.writeConnectionRootsFile()
+
+	// Other connections can go on using the daemon.
+	conn.lockedDaemon().stopAgentForward(name)
 
 	// Decrement daemon ref count and destroy if last connection.
 	return mgr.releaseDaemon(conn), nil

@@ -47,7 +47,8 @@ type Server struct {
 	pidPath                string
 	envProviders           *EnvProviderSet
 	activeWorkers          sync.WaitGroup
-	serverMu               sync.Mutex
+	serverMu               sync.Mutex // not held while waiting for a remote
+	nameLocks              sync.Map   // channels by connection name, see lockName
 	oobListenersMu         sync.Mutex
 	namedStartMu           sync.Mutex // held while a command with a name starts
 	closed                 bool
@@ -363,6 +364,50 @@ func (srv *Server) connectionConfigsSnapshot() []ConnectionConfig {
 	return snapshot
 }
 
+// configOf returns the entry of conn in the config, or nil if conn was removed, also if another connection has its name by
+// now. Work that is done for a connection after waiting for something must not find the entry by name. Must be called with
+// serverMu held, which is also held while a connection is removed together with its entry.
+func (srv *Server) configOf(conn *Connection) *ConnectionConfig {
+	if current, err := srv.connMgr.LookupConnection(conn.Name()); err != nil || current != conn {
+		return nil
+	}
+
+	for idx := range srv.rootConfig.Connections {
+		if conf := &srv.rootConfig.Connections[idx]; conf.Name == conn.Name() {
+			return conf
+		}
+	}
+
+	return nil
+}
+
+// savedConfig returns a copy of what configOf returns, and false if that is nil.
+func (srv *Server) savedConfig(conn *Connection) (ConnectionConfig, bool) {
+	srv.serverMu.Lock()
+	defer srv.serverMu.Unlock()
+
+	conf := srv.configOf(conn)
+	if conf == nil {
+		return ConnectionConfig{}, false
+	}
+
+	return cloneConnectionConfig(*conf), true
+}
+
+// lockName waits until no other request connects or disconnects under the connection name, and then keeps them out until
+// the returned func is called. So a connection and its entry in the config are gone before another one gets its name.
+func (srv *Server) lockName(ctx context.Context, name string) (func(), error) {
+	value, _ := srv.nameLocks.LoadOrStore(name, make(chan struct{}, 1))
+	lock, _ := value.(chan struct{})
+
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, errors.Wrap(context.Cause(ctx))
+	}
+}
+
 // savedConnection is a connection from the config that is registered and not yet connected.
 type savedConnection struct {
 	conn    *Connection
@@ -428,10 +473,8 @@ func (srv *Server) connectSavedConnections(runCtx context.Context, saved []saved
 			}
 
 			// The config can have changed while connecting.
-			for _, conf := range srv.connectionConfigsSnapshot() {
-				if conf.Name == name {
-					srv.applyConnectionSpec(runCtx, restoring.conn, conf)
-				}
+			if conf, ok := srv.savedConfig(restoring.conn); ok {
+				srv.applyConnectionSpec(runCtx, restoring.conn, conf)
 			}
 
 			slog.DebugContext(runCtx, "restored connection", "name", name)
@@ -476,12 +519,12 @@ func (srv *Server) reconcileConnections(ctx context.Context) {
 
 	anyConnected := false
 
-	for _, conf := range pending {
+	for _, saved := range pending {
 		if ctx.Err() != nil {
 			return
 		}
 
-		conn, err := srv.connMgr.LookupConnection(conf.Name)
+		conn, err := srv.connMgr.LookupConnection(saved.Name)
 		if err != nil {
 			continue
 		}
@@ -493,7 +536,10 @@ func (srv *Server) reconcileConnections(ctx context.Context) {
 
 		anyConnected = true
 
-		srv.applyConnectionSpec(ctx, conn, conf)
+		// Another connection can have got the name since the snapshot.
+		if conf, ok := srv.savedConfig(conn); ok {
+			srv.applyConnectionSpec(ctx, conn, conf)
+		}
 	}
 
 	// Reap orphan sync sessions. Gated on at least one Connected connection
@@ -562,19 +608,16 @@ func (srv *Server) saveReplacedContainer(conn *Connection, conf ConnectionConfig
 	}
 }
 
-// contextUntilStopped returns ctx, which also ends when the server stops. Must be called with serverMu held.
+// contextUntilStopped returns ctx, which also ends when the server stops.
 func (srv *Server) contextUntilStopped(ctx context.Context) (context.Context, func()) {
+	srv.serverMu.Lock()
+	defer srv.serverMu.Unlock()
+
 	if srv.runCtx == nil {
 		return ctx, func() {}
 	}
 
-	stoppable, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(srv.runCtx, func() { cancel(context.Cause(srv.runCtx)) })
-
-	return stoppable, func() {
-		stop()
-		cancel(nil)
-	}
+	return contextUntil(ctx, srv.runCtx)
 }
 
 // cloneConnectionConfig returns a copy of conf safe to use after dropping the
@@ -640,9 +683,7 @@ func (srv *Server) reconcileSyncs(ctx context.Context, conn *Connection, conf Co
 	desired := canonicalizeSyncIntentConfigs(conf.LocalRoot, conf.Synchronizations)
 
 	for _, intent := range computeMissingSyncs(desired, conn.Synchronizations()) {
-		shadowed, err := srv.connMgr.EstablishSynchronization(
-			ctx, conf.Name, intent, srv.synchronizationManager,
-		)
+		shadowed, err := conn.EstablishSynchronization(ctx, intent, srv.synchronizationManager)
 		if err != nil {
 			slog.WarnContext(ctx, "reconcile: error establishing synchronization",
 				"name", conf.Name, "from", intent.FromLocal, "to", intent.ToRemote, "error", err)
@@ -1058,37 +1099,29 @@ func (srv *Server) SetForwardAgent(enabled bool, toDestination string) error {
 	return nil
 }
 
-// UpdateSynchronization saves the active synchronization of fromLocal, as the connection resolved it, and then
-// persists the config. Other synchronizations in the config stay, whether or not they are active yet.
-func (srv *Server) UpdateSynchronization(forConn, fromLocal string) error {
+// UpdateSynchronization saves the active synchronization of fromLocal, as conn resolved it, and then persists the
+// config. Other synchronizations in the config stay, whether or not they are active yet.
+func (srv *Server) UpdateSynchronization(conn *Connection, fromLocal string) error {
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
-	conn, err := srv.connMgr.Connection(forConn)
-	if err != nil {
-		return err
+	conf := srv.configOf(conn)
+	if conf == nil {
+		return errors.WrapSuffix(errConnectionNotFound, conn.Name())
 	}
 
-	for idx, connConfig := range srv.rootConfig.Connections {
-		if connConfig.Name == conn.Name() {
-			for _, intent := range conn.Synchronizations() {
-				if intent.FromLocal != fromLocal {
-					continue
-				}
-
-				isSaved := func(saved SynchronizationIntentConfig) bool {
-					return canonicalFromLocal(connConfig.LocalRoot, saved.FromLocal) == fromLocal
-				}
-				connConfig.Synchronizations = append(
-					slices.DeleteFunc(connConfig.Synchronizations, isSaved), intent.AsConfig())
-			}
-
-			connConfig.RemoteRoot = cmp.Or(connConfig.RemoteRoot, conn.RemoteRoot())
-			srv.rootConfig.Connections[idx] = connConfig
-
-			break
+	for _, intent := range conn.Synchronizations() {
+		if intent.FromLocal != fromLocal {
+			continue
 		}
+
+		isSaved := func(saved SynchronizationIntentConfig) bool {
+			return canonicalFromLocal(conf.LocalRoot, saved.FromLocal) == fromLocal
+		}
+		conf.Synchronizations = append(slices.DeleteFunc(conf.Synchronizations, isSaved), intent.AsConfig())
 	}
+
+	conf.RemoteRoot = cmp.Or(conf.RemoteRoot, conn.RemoteRoot())
 
 	srv.persistConfig()
 

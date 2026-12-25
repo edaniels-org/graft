@@ -313,9 +313,6 @@ func (srv *Server) InitializeSSHConnection(
 	ctx context.Context,
 	req *graftv1.InitializeSSHConnectionRequest,
 ) (*graftv1.InitializeSSHConnectionResponse, error) {
-	srv.serverMu.Lock()
-	defer srv.serverMu.Unlock()
-
 	ctx, done := srv.contextUntilStopped(ctx)
 	defer done()
 
@@ -335,13 +332,22 @@ func (srv *Server) InitializeSSHConnection(
 	)
 
 	background := req.GetBackground()
+	name := cmp.Or(req.GetName(), destURL.Host)
 
-	conn, err := srv.connMgr.Initialize(ctx, req.GetName(), destURL, localRoot, remoteRoot, srv.identity, background,
+	unlock, err := srv.lockName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	defer unlock()
+
+	conn, err := srv.connMgr.Initialize(ctx, name, destURL, localRoot, remoteRoot, srv.identity, background,
 		announcedSyncFromRequest(req.GetWillSync(), localRoot, req.GetSyncSourceDir()))
 	if err != nil {
 		return nil, err
 	}
 
+	srv.serverMu.Lock()
 	srv.saveNewConnection(ConnectionConfig{
 		Name:        conn.Name(),
 		Destination: requestedDestination,
@@ -349,6 +355,7 @@ func (srv *Server) InitializeSSHConnection(
 		RemoteRoot:  conn.RemoteRoot(),
 		Background:  background,
 	})
+	srv.serverMu.Unlock()
 
 	return &graftv1.InitializeSSHConnectionResponse{
 		Name: conn.Name(), Note: srv.connMgr.unusedSettingsNote(ctx, conn, requestedDestination, srv.identity),
@@ -360,9 +367,6 @@ func (srv *Server) InitializeContainerConnection(
 	ctx context.Context,
 	req *graftv1.InitializeContainerConnectionRequest,
 ) (*graftv1.InitializeContainerConnectionResponse, error) {
-	srv.serverMu.Lock()
-	defer srv.serverMu.Unlock()
-
 	ctx, done := srv.contextUntilStopped(ctx)
 	defer done()
 
@@ -389,7 +393,15 @@ func (srv *Server) InitializeContainerConnection(
 
 	background := req.GetBackground()
 
+	unlock, err := srv.lockName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	defer unlock()
+
 	// This comes before the container, so that graft still finds that if it is killed before it knows the ID.
+	srv.serverMu.Lock()
 	added := srv.saveNewConnection(ConnectionConfig{
 		Name:        name,
 		Destination: destURL.String(),
@@ -397,11 +409,14 @@ func (srv *Server) InitializeContainerConnection(
 		RemoteRoot:  remoteRoot,
 		Background:  background,
 	})
+	srv.serverMu.Unlock()
 
 	conn, err := srv.connMgr.Initialize(ctx, name, &destURL, localRoot, remoteRoot, srv.identity, background,
 		announcedSyncFromRequest(req.GetWillSync(), localRoot, req.GetSyncSourceDir()))
 	if added {
+		srv.serverMu.Lock()
 		srv.finishNewContainerConnection(name, conn)
+		srv.serverMu.Unlock()
 	}
 
 	if err != nil {
@@ -435,6 +450,34 @@ func (srv *Server) RemoveConnection(
 	req *graftv1.RemoveConnectionRequest,
 ) (*graftv1.RemoveConnectionResponse, error) {
 	slog.InfoContext(ctx, "RemoveConnection", "request", req, "name", req.GetName())
+
+	conn, err := srv.connMgr.LookupConnection(req.GetName())
+	if err != nil {
+		return nil, err
+	}
+
+	// This ends a connect that runs for the connection and has the name locked. From here on the connection has to be
+	// removed, also if the client goes away.
+	conn.close(errors.Wrap(errConnectionClosed))
+
+	ctx = context.WithoutCancel(ctx)
+
+	unlock, err := srv.lockName(ctx, req.GetName())
+	if err != nil {
+		return nil, err
+	}
+
+	defer unlock()
+
+	// The connect or another disconnect can have removed it.
+	if current, lookupErr := srv.connMgr.LookupConnection(req.GetName()); lookupErr != nil || current != conn {
+		return &graftv1.RemoveConnectionResponse{}, nil
+	}
+
+	// This waits until its syncs have stopped, also one that is being set up. Sync sessions find their connection by name.
+	conn.syncMu.Lock()
+	errors.Unchecked(conn.Close())
+	conn.syncMu.Unlock()
 
 	remoteDone, err := srv.startRemovingConnection(ctx, req.GetName())
 	if err != nil {
@@ -551,33 +594,28 @@ func (srv *Server) UpdateConnectionRoots(
 	_ context.Context,
 	req *graftv1.UpdateConnectionRootsRequest,
 ) (*graftv1.UpdateConnectionRootsResponse, error) {
-	srv.serverMu.Lock()
-	defer srv.serverMu.Unlock()
-
 	conn, err := srv.connMgr.Connection(req.GetConnectionName())
 	if err != nil {
 		return nil, err
 	}
 
+	// This waits for a sync that is being set up.
 	if err := conn.SetRoots(req.GetLocalRoot(), req.GetRemoteRoot()); err != nil {
 		return nil, errors.Wrap(err)
 	}
 
+	srv.serverMu.Lock()
+	defer srv.serverMu.Unlock()
+
+	conf := srv.configOf(conn)
+	if conf == nil {
+		return nil, errors.WrapSuffix(errConnectionNotFound, conn.Name())
+	}
+
 	srv.connMgr.RefreshConnectionRootsFile()
 
-	for i := range srv.rootConfig.Connections {
-		if srv.rootConfig.Connections[i].Name == conn.Name() {
-			if req.GetLocalRoot() != "" {
-				srv.rootConfig.Connections[i].LocalRoot = req.GetLocalRoot()
-			}
-
-			if req.GetRemoteRoot() != "" {
-				srv.rootConfig.Connections[i].RemoteRoot = req.GetRemoteRoot()
-			}
-
-			break
-		}
-	}
+	conf.LocalRoot = cmp.Or(req.GetLocalRoot(), conf.LocalRoot)
+	conf.RemoteRoot = cmp.Or(req.GetRemoteRoot(), conf.RemoteRoot)
 
 	srv.persistConfig()
 
@@ -738,7 +776,9 @@ func (srv *Server) SyncFilesToConnection(
 		return nil, err
 	}
 
+	srv.serverMu.Lock()
 	configured := srv.rootConfig.SyncConfigFor(req.GetToConnectionName(), sourceDir)
+	srv.serverMu.Unlock()
 
 	toRemote := cmp.Or(req.GetDestDir(), configured.ToRemote)
 	if toRemote == "" {
@@ -775,12 +815,7 @@ func (srv *Server) SyncFilesToConnection(
 
 	began := time.Now()
 
-	shadowed, syncErr := srv.connMgr.EstablishSynchronization(
-		ctx,
-		req.GetToConnectionName(),
-		syncIntent,
-		srv.synchronizationManager,
-	)
+	shadowed, syncErr := conn.EstablishSynchronization(ctx, syncIntent, srv.synchronizationManager)
 	if syncErr != nil {
 		return nil, syncErr
 	}
@@ -789,7 +824,7 @@ func (srv *Server) SyncFilesToConnection(
 		srv.connMgr.refreshDaemonRemoteRoots(conn.lockedDaemon())
 	}
 
-	if err := srv.UpdateSynchronization(req.GetToConnectionName(), sourceDir); err != nil {
+	if err := srv.UpdateSynchronization(conn, sourceDir); err != nil {
 		return nil, err
 	}
 
