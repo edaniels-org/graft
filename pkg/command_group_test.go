@@ -188,8 +188,9 @@ func TestKillCommandWhileTheDaemonStops(t *testing.T) {
 	srv.cmdRegistry.CloseAll()
 	<-managed.Done()
 
-	_, err = client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
+	resp, err := client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
 	test.That(t, err, test.ShouldBeNil)
+	test.That(t, resp.GetWasExited(), test.ShouldBeFalse)
 	test.That(t, waitFor(t, func() bool { return len(runningInGroup(managed.PID())) == 0 }), test.ShouldBeNil)
 }
 

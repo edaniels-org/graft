@@ -177,7 +177,7 @@ func (srv *Server) KillCommand(
 			}
 		}
 
-		exitStatus, _, _ := managed.ExitStatus() //nolint:errcheck // reported to attached clients
+		exitStatus, _, exitErr := managed.ExitStatus()
 		resp := &graftv1.KillCommandResponse{WasExited: true, ExitStatus: int64(exitStatus)}
 
 		// Only a client that is gone asks for escalation. What the command left running then stays.
@@ -188,6 +188,8 @@ func (srv *Server) KillCommand(
 			}
 
 			resp.RestSignaled = err == nil
+			// A daemon that is stopping has let go of a command that still runs.
+			resp.WasExited = err != nil || !errors.Is(exitErr, errCommandHolderLost)
 		}
 
 		// Nobody is left to deliver a kill-policy command's exit to.
