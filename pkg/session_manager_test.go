@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.viam.com/test"
@@ -582,40 +583,98 @@ func TestClientShowsForwardsOfSeveralConnections(t *testing.T) {
 		"dev is reconnecting, so make fails until it is connected\nalso forwarded by build (as build-make)\n")
 }
 
-func TestCommandWaitsForFirstConnect(t *testing.T) {
-	for _, connName := range []string{"dev", ""} {
-		t.Run("to connection "+strconv.Quote(connName), func(t *testing.T) {
-			project, answers := t.TempDir(), make(chan struct{})
-			srv, _ := newTestLocalServer(t, &RootConfig{Connections: []ConnectionConfig{{
-				Name: "dev", Destination: "ssh://host", LocalRoot: project,
-			}}})
-			srv.connMgr.RegisterConnectorFactory(sshSchemeName, &fakeConnectorFactory{connector: &mockReconnectConnector{
-				destination: "ssh://host", initGate: answers, connectOK: true, oneShotOut: "/home/test",
-			}})
+// firstConnectRequests are the requests that need a connection, by name or as that of the directory.
+var firstConnectRequests = map[string]func(ctx context.Context, srv *Server, cwd string) error{
+	"run by name": func(ctx context.Context, srv *Server, cwd string) error {
+		_, err := srv.sessMgr.RunCommand(ctx, &graftv1.StartCommand{Command: "true", ExactCommand: true, ConnectionName: "dev", Cwd: cwd})
 
-			// As after graft daemon restart.
-			go srv.connectSavedConnections(t.Context(), srv.registerSavedConnections(t.Context()))
+		return err
+	},
+	"run in directory": func(ctx context.Context, srv *Server, cwd string) error {
+		_, err := srv.sessMgr.RunCommand(ctx, &graftv1.StartCommand{Command: "true", ExactCommand: true, Cwd: cwd})
 
-			states := make(chan ConnectionState, 1)
+		return err
+	},
+	"use": func(ctx context.Context, srv *Server, _ string) error {
+		_, err := srv.sessMgr.PinConnection(ctx, testSessionPID, "dev")
 
-			go func() {
-				_, err := srv.sessMgr.RunCommand(t.Context(), &graftv1.StartCommand{
-					Command: "true", ExactCommand: true, ConnectionName: connName, Cwd: project,
-				})
-				errors.Unchecked(err) // there is no remote daemon to run it
+		return err
+	},
+	"available-commands by name": func(ctx context.Context, srv *Server, cwd string) error {
+		_, err := srv.GetConnectionAvailableCommands(ctx, &graftv1.GetConnectionAvailableCommandsRequest{
+			Pid: testSessionPID, ConnectionName: "dev", Cwd: cwd,
+		})
+
+		return err
+	},
+	"available-commands in directory": func(ctx context.Context, srv *Server, cwd string) error {
+		_, err := srv.GetConnectionAvailableCommands(ctx, &graftv1.GetConnectionAvailableCommandsRequest{Pid: testSessionPID, Cwd: cwd})
+
+		return err
+	},
+}
+
+// startFirstConnect starts to connect dev, as after graft daemon restart. The host answers once the returned channel is closed.
+func startFirstConnect(t *testing.T, project string) (*Server, chan struct{}) {
+	t.Helper()
+
+	answers := make(chan struct{})
+	srv, _ := newTestLocalServer(t, &RootConfig{Connections: []ConnectionConfig{{
+		Name: "dev", Destination: "ssh://host", LocalRoot: project,
+	}}})
+	srv.connMgr.RegisterConnectorFactory(sshSchemeName, &fakeConnectorFactory{connector: &mockReconnectConnector{
+		destination: "ssh://host", initGate: answers, connectOK: true, oneShotOut: "/home/test",
+	}})
+
+	go srv.connectSavedConnections(t.Context(), srv.registerSavedConnections(t.Context()))
+
+	return srv, answers
+}
+
+func TestRequestsWaitForFirstConnect(t *testing.T) {
+	for name, request := range firstConnectRequests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				project := t.TempDir()
+				srv, answers := startFirstConnect(t, project)
+				results := make(chan error, 1)
+
+				go func() { results <- request(t.Context(), srv, project) }()
+
+				<-time.After(firstConnectWait / 2)
+				test.That(t, results, test.ShouldBeEmpty)
+
+				close(answers)
+
+				// There is no remote daemon to run a command.
+				err := <-results
+				test.That(t, errors.Is(err, errConnectionNotConnected), test.ShouldBeFalse)
 
 				state, _ := srv.connMgr.Connections()["dev"].State()
-				states <- state
-			}()
-
-			select {
-			case state := <-states:
-				t.Fatalf("the command did not wait, the connection is %s", state)
-			case <-time.After(200 * time.Millisecond):
-			}
-
-			close(answers)
-			test.That(t, <-states, test.ShouldEqual, ConnectionStateConnected)
+				test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+			})
 		})
 	}
+}
+
+// Only the first command pays for a host that does not answer.
+func TestRequestsWaitOnceForHangingHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		project := t.TempDir()
+		srv, _ := startFirstConnect(t, project)
+
+		synctest.Wait()
+
+		start := time.Now()
+
+		test.That(t, firstConnectRequests["run in directory"](t.Context(), srv, project), test.ShouldNotBeNil)
+		test.That(t, time.Since(start), test.ShouldEqual, firstConnectWait)
+
+		for _, request := range firstConnectRequests {
+			start = time.Now()
+
+			test.That(t, request(t.Context(), srv, project), test.ShouldNotBeNil)
+			test.That(t, time.Since(start), test.ShouldEqual, time.Duration(0))
+		}
+	})
 }

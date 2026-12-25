@@ -362,7 +362,7 @@ func (mgr *SessionManager) UpdateSessionCWD(ctx context.Context, sessionPID uint
 // An empty connName clears the pin.
 func (mgr *SessionManager) PinConnection(ctx context.Context, sessionPID uint64, connName string) (string, error) {
 	if connName != "" {
-		if _, err := mgr.connMgr.Connection(connName); err != nil {
+		if _, err := mgr.connMgr.awaitedConnection(ctx, connName); err != nil {
 			return "", err
 		}
 	}
@@ -407,7 +407,7 @@ func (mgr *SessionManager) SessionByPID(sessionPID uint64) (*Session, error) {
 // 3. CWD-based auto-selection, in any state.
 func (mgr *SessionManager) selectConnection(ctx context.Context, sess *Session, connName string, cwd string) (*Connection, error) {
 	if connName != "" {
-		return mgr.connMgr.Connection(connName)
+		return mgr.connMgr.awaitedConnection(ctx, connName)
 	}
 
 	conn, matches := mgr.connectionsForSession(ctx, sess, cwd)
@@ -481,26 +481,6 @@ func stateWithReason(state ConnectionState, reason string) string {
 	return state.String() + ": " + reason
 }
 
-// firstConnectWait is how long a command waits for a connection that the daemon makes when it starts.
-const firstConnectWait = 10 * time.Second
-
-// waitForFirstConnect waits until the first attempt to connect has ended, at most for firstConnectWait.
-func waitForFirstConnect(ctx context.Context, conn *Connection) {
-	ctx, cancel := context.WithTimeout(ctx, firstConnectWait)
-	defer cancel()
-
-	for ctx.Err() == nil {
-		if state, _ := conn.State(); state != ConnectionStateNew && state != ConnectionStateInitializing {
-			return
-		}
-
-		select {
-		case <-ctx.Done():
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-}
-
 // RunCommand runs what a session asks for on a connection. The session is the one of the process start names,
 // or none if its PID is zero.
 //
@@ -526,10 +506,6 @@ func (mgr *SessionManager) RunCommand(runCtx context.Context, start *graftv1.Sta
 		resolvedFwdCmd ForwardedCommand
 		err            error
 	)
-
-	if conn, lookupErr := mgr.connMgr.LookupConnection(start.GetConnectionName()); lookupErr == nil {
-		waitForFirstConnect(runCtx, conn)
-	}
 
 	if start.GetExactCommand() || start.GetShell() {
 		resolvedFwdCmd, err = mgr.selectConnectionForCommand(runCtx, sess, start.GetConnectionName(), command, start.GetCwd())
