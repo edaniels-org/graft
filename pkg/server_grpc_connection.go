@@ -861,7 +861,7 @@ func (srv *Server) syncFilesToConnection(
 
 	began := time.Now()
 
-	shadowed, syncErr := conn.EstablishSynchronization(ctx, syncIntent, srv.synchronizationManager)
+	shadowed, syncErr := conn.establishSynchronization(ctx, syncIntent, srv.synchronizationManager, req.GetDiscardHistory())
 	if syncErr != nil {
 		return nil, syncErr
 	}
