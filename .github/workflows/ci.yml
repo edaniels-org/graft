@@ -57,6 +57,8 @@ jobs:
           name: ${{ steps.check.outputs.marker }}
           path: go.sum
           overwrite: true
+      - run: df -h
+        if: failure()
 
   # Macs are scarce, so this finds out first whether one is needed.
   check-macos:
@@ -111,3 +113,5 @@ jobs:
           name: ${{ needs.check-macos.outputs.marker }}
           path: go.sum
           overwrite: true
+      - run: df -h
+        if: failure()
