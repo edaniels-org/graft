@@ -59,6 +59,10 @@ func (srv *Server) ListConnections(
 			SafeDestination: d.SafeDestination(),
 		}
 
+		if conf, ok := srv.savedConfig(conn); ok && conf.ForwardAgent && state == ConnectionStateConnected {
+			reason = cmp.Or(reason, sshAgentProblem(ctx))
+		}
+
 		if reason != "" {
 			status.StateReason = &reason
 		}

@@ -341,6 +341,12 @@ graft keeps the forward alive for as long as the connection is up, automatically
 re-establishing it after reconnects or daemon restarts. It's opt-in per
 connection; nothing is forwarded by default.
 
+The daemon finds the agent through its own `SSH_AUTH_SOCK`, and `graft status` says
+if it can not reach one. macOS sets the variable for the login service. On Linux, run
+`systemctl --user import-environment SSH_AUTH_SOCK` and then
+`systemctl --user restart graft-daemon`, again after each login if the path of your
+agent's socket changes.
+
 ## Environment variable forwarding
 
 Stop retyping `FOO_API_KEY=$FOO_API_KEY FOO_APP_KEY=$FOO_APP_KEY graft run ...` for
