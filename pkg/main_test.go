@@ -6,7 +6,10 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+
+	"github.com/edaniels/graft/errors"
 )
 
 // TestMain lets the test binary act as a command holder, since daemons under test
@@ -32,12 +35,23 @@ func keepGoCaches() {
 	}
 }
 
-// compileBinariesOnce makes all tests share the daemon binaries that connections compile.
+// compileBinariesOnce makes all tests share the daemon binaries that connections compile. Other test processes wait, and
+// then find them up to date.
 func compileBinariesOnce() {
+	pkgDir, err := os.Open(".")
+	if err != nil {
+		panic(err)
+	}
+
 	var builds sync.Map // from OS and architecture to a func that returns the path
 
 	buildLocalBinary = func(_ context.Context, osName, archName string) (string, error) {
 		build, _ := builds.LoadOrStore(osName+"/"+archName, sync.OnceValues(func() (string, error) {
+			if err := syscall.Flock(int(pkgDir.Fd()), syscall.LOCK_EX); err != nil {
+				return "", errors.Wrap(err)
+			}
+			defer syscall.Flock(int(pkgDir.Fd()), syscall.LOCK_UN) //nolint:errcheck // the end of the process unlocks it too
+
 			return compileLocalBinary(context.Background(), osName, archName)
 		}))
 

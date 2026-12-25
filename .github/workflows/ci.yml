@@ -5,28 +5,109 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+
 jobs:
-  ci:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'modal-ubuntu-latest' || matrix.os }}
+  linux:
+    name: ci (ubuntu-latest)
+    runs-on: modal-ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - run: ./scripts/ci-check.sh Linux
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Without Docker its tests would only be skipped.
+      - run: docker version
+        if: steps.check.outputs.passed != 'true'
+      # The Docker tests need these later.
+      - run: (docker build -t graft-e2e-test testdata/docker-e2e; docker pull alpine:3.22) >/dev/null 2>&1 &
+        if: steps.check.outputs.passed != 'true'
       - uses: jdx/mise-action@v5
+        if: steps.check.outputs.passed != 'true'
       - uses: actions/cache@v6
+        if: steps.check.outputs.passed != 'true'
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-            ~/Library/Caches/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('go.sum') }}
-          restore-keys: ${{ runner.os }}-go-
+            ~/.cache/golangci-lint
+            ~/.cache/graft-lint
+          key: ${{ steps.check.outputs.cache }}
+          restore-keys: Linux-go-
       - run: just ci-lint
+        if: steps.check.outputs.passed != 'true'
       - run: just ci-build
+        if: steps.check.outputs.passed != 'true'
       # Lets TestWatcherReportsWatchLimit set a limit of its own in a user namespace.
       - run: sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
-        if: runner.os == 'Linux'
+        if: steps.check.outputs.passed != 'true'
       - run: just test
+        if: steps.check.outputs.passed != 'true'
+      - uses: actions/upload-artifact@v7
+        if: steps.check.outputs.passed != 'true'
+        with:
+          name: ${{ steps.check.outputs.marker }}
+          path: go.sum
+          overwrite: true
+
+  # Macs are scarce, so this finds out first whether one is needed.
+  check-macos:
+    runs-on: modal-ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      marker: ${{ steps.check.outputs.marker }}
+      passed: ${{ steps.check.outputs.passed }}
+      cache: ${{ steps.check.outputs.cache }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./scripts/ci-check.sh macOS
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  macos:
+    name: ci (macos-latest)
+    needs: check-macos
+    # A skipped job would count as passed.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.check-macos.outputs.passed == 'true' && 'modal-ubuntu-latest' || 'macos-latest' }}
+    timeout-minutes: 15
+    steps:
+      - run: echo "Passed already with the same files"
+        if: needs.check-macos.outputs.passed == 'true'
+      - uses: actions/checkout@v7
+        if: needs.check-macos.outputs.passed != 'true'
+      - uses: jdx/mise-action@v5
+        if: needs.check-macos.outputs.passed != 'true'
+        with:
+          install_args: go just
+      - uses: actions/cache@v6
+        if: needs.check-macos.outputs.passed != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+            ~/Library/Caches/golangci-lint
+            ~/.cache/graft-lint
+          key: ${{ needs.check-macos.outputs.cache }}
+          restore-keys: macOS-go-
+      - run: just ci-lint
+        if: needs.check-macos.outputs.passed != 'true'
+      - run: just ci-build
+        if: needs.check-macos.outputs.passed != 'true'
+      - run: just test
+        if: needs.check-macos.outputs.passed != 'true'
+      - uses: actions/upload-artifact@v7
+        if: needs.check-macos.outputs.passed != 'true'
+        with:
+          name: ${{ needs.check-macos.outputs.marker }}
+          path: go.sum
+          overwrite: true
