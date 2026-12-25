@@ -28,6 +28,8 @@ type finishedCommand struct {
 	StdoutOffset uint64    `json:"stdoutOffset"` // how much output came before Stdout
 	Stderr       []byte    `json:"stderr"`
 	StderrOffset uint64    `json:"stderrOffset"`
+
+	Rest []groupMember `json:"rest"` // see ManagedCommand.rest
 }
 
 // finishedPath returns the file of a command that exited.
@@ -52,6 +54,7 @@ func (reg *CommandRegistry) saveFinishedLocked(mc *ManagedCommand) {
 		StartedAt:  mc.startedAt,
 		ExitedAt:   mc.exitedAt,
 		ExitStatus: exitStatus,
+		Rest:       mc.rest,
 	}
 	finished.Stdout, finished.StdoutOffset = mc.stdoutRing.retained()
 	finished.Stderr, finished.StderrOffset = mc.stderrRing.retained()
@@ -179,6 +182,8 @@ func (reg *CommandRegistry) newFinishedCommand(id string, finished finishedComma
 	mc.exited = true
 	mc.exitedAt = finished.ExitedAt
 	mc.exitStatus = finished.ExitStatus
+	mc.rest = finished.Rest
+	mc.reaped = true
 
 	if finished.Error != "" {
 		mc.exitErr = errors.New(finished.Error)
@@ -202,7 +207,6 @@ type finishedProcess struct {
 
 func (p finishedProcess) PID() int                        { return p.pid }
 func (finishedProcess) Stdin() io.WriteCloser             { return finishedStdin{} }
-func (finishedProcess) Signal(string) error               { return errors.Wrap(errCommandFinished) }
 func (finishedProcess) NotifyWindowChange(_, _ int) error { return errors.Wrap(errCommandFinished) }
 func (finishedProcess) Wait() (int, error)                { return -1, errors.Wrap(errCommandFinished) }
 func (finishedProcess) ForceCloseOutputs()                {}

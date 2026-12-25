@@ -105,6 +105,32 @@ func TestLocalCommandSignalKill(t *testing.T) {
 	waitForProcessGone(t, cmd.PID())
 }
 
+// A command that is paused has not ended.
+func TestLocalCommandWaitsWhilePaused(t *testing.T) {
+	cmd, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "read line; exit 7"}, false, false, false)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, cmd.Signal("STOP"), test.ShouldBeNil)
+
+	ended := make(chan int, 1)
+
+	go func() {
+		exitStatus, _ := cmd.Wait() //nolint:errcheck // the status is -1 then
+		ended <- exitStatus
+	}()
+
+	select {
+	case exitStatus := <-ended:
+		t.Fatalf("a paused command counts as ended with status %d", exitStatus)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	_, err = cmd.Stdin().Write([]byte("\n"))
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, cmd.Signal("CONT"), test.ShouldBeNil)
+	test.That(t, <-ended, test.ShouldEqual, 7)
+	cmd.Release()
+}
+
 func TestExecuteLocalCommandRedirectStdoutCompletes(t *testing.T) {
 	// This test verifies that a command with redirected stdout
 	// properly delivers output and exits without hanging. Previously,

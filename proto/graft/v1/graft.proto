@@ -191,7 +191,8 @@ service GraftService {
   // across connections; on a remote daemon, they are its own managed commands.
   rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse) {}
 
-  // KillCommand signals a managed command's process group.
+  // KillCommand signals a managed command's process group, or what is left of it if the command has exited. It fails
+  // if it can not tell whether a group with that id is still the command's.
   rpc KillCommand(KillCommandRequest) returns (KillCommandResponse) {}
 
   // DetachCommand disconnects a managed command's attached client (if any),
@@ -719,9 +720,11 @@ message KillCommandRequest {
 }
 
 message KillCommandResponse {
-  // The command had already exited, so nothing was signaled.
+  // The command had already exited.
   bool was_exited = 1;
   int64 exit_status = 2; // meaningful only when was_exited is true
+  // Processes that the exited command left in its process group were signaled.
+  bool rest_signaled = 3;
 }
 
 message DetachCommandRequest {

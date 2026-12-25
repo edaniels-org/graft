@@ -103,8 +103,9 @@ type holderWelcome struct {
 
 // holderExit reports how the held command ended.
 type holderExit struct {
-	Status int    `json:"status"`
-	Error  string `json:"error,omitempty"`
+	Status int           `json:"status"`
+	Error  string        `json:"error,omitempty"`
+	Rest   []groupMember `json:"rest"` // see ManagedCommand.rest
 }
 
 // holderLaunch is what the daemon sends a new holder on stdin, the command
@@ -468,7 +469,7 @@ func (holder *commandHolder) serve(conn net.Conn, stop <-chan struct{}, closeCon
 	}
 
 	exitStatus, _, exitErr := managed.ExitStatus()
-	exit := holderExit{Status: exitStatus}
+	exit := holderExit{Status: exitStatus, Rest: managed.rest}
 
 	if exitErr != nil {
 		exit.Error = exitErr.Error()

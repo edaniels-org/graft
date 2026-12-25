@@ -102,10 +102,12 @@ Disconnect the client attached to a command. The command keeps running.
 
 ### `graft kill [--to <connection>] [-s/--signal <name>] <id or name>`
 
-Signal a command's process group (default SIGTERM). A finished command is
-left as it is. If the signal ends the command's shell, the exit status is 128
-plus the signal's number, such as 143, also if a program that the shell was
-running exited with a status of its own.
+Signal a command's process group (default SIGTERM). It sends one signal and
+does not follow up with SIGKILL. If the command has ended but `graft ps` still
+lists it, the signal goes to what it left running, so `graft kill -s KILL <id>`
+ends a program that ignored SIGTERM. If the signal ends the command's shell,
+the exit status is 128 plus the signal's number, such as 143, also if a program
+that the shell was running exited with a status of its own.
 
 ### `graft rm [--to <connection>] <id or name>...`
 
