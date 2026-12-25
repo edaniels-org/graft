@@ -246,7 +246,17 @@ func (eps *EnvProviderSet) discoverAndCacheSearchPaths(ctx context.Context, dir 
 // bashMiseHook evaluates mise before each command. The argument of the function sets $_ again to what it was, and the
 // redirections hide the hook from set -x and the message of a shell that has no DEBUG trap. For the newline at the end see
 // makeCommandWrappedInShell.
-const bashMiseHook = `_graft_mise_hook() { eval "$(mise hook-env -s bash 2>/dev/null)"; }; ` +
+//
+// Bash before 5.1 forgets how the earlier commands of a pipeline ended if the trap runs a program between them, and
+// set -o pipefail then has no effect. So with pipefail the hook does there what zshMiseHook does.
+//
+// It uses env, since bash 3.2 with set -e ends a script when a program that the command builtin runs fails.
+const bashMiseHook = `_graft_mise_hook() { ` +
+	`case $SHELLOPTS:$BASH_VERSION in *pipefail*:[34].* | *pipefail*:5.0.*) ` +
+	`declare -F mise >/dev/null || mise() { local mise_status=0; env mise "$@" || mise_status=$?; ` +
+	`{ _graft_mise_dir=; _graft_mise_hook; } 2>/dev/null; return $mise_status; }; ` +
+	`[ "$PWD" != "${_graft_mise_dir-}" ] || return 0 ;; esac; ` +
+	`_graft_mise_dir=$PWD; eval "$(command mise hook-env -s bash 2>/dev/null)"; }; ` +
 	`trap '{ _graft_mise_hook "$_"; } 2>/dev/null' DEBUG 2>/dev/null` + "\n"
 
 // zshMiseHook evaluates mise now, after each change of directory and after each mise command. It keeps
@@ -269,7 +279,7 @@ const zshMiseHook = `_graft_mise_hook() { eval "$(command mise hook-env -s bash 
 // the command, where it dies from a SIGINT the command handles and hides the command's exit status. So
 // zsh re-evaluates mise after each change of directory and after each mise command, such as mise use. It
 // does not notice a mise config file that something else edits, or a mise command run through a mise
-// function the user's own zsh startup files define.
+// function the user's own zsh startup files define. The same goes for bash before 5.1 with set -o pipefail.
 func (eps *EnvProviderSet) ShellHookPrefix(shellPath string) string {
 	for _, p := range eps.providers {
 		mp, ok := p.(*miseEnvProvider)

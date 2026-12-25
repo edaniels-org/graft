@@ -400,15 +400,22 @@ func TestShellHookPrefixRunsAfterCD(t *testing.T) {
 	}
 }
 
-// The hook must not show in what a script prints.
+// The hook must not show in what a script prints, nor in the exit status of a pipeline.
 func TestShellHookPrefixIsHidden(t *testing.T) {
 	binDir := t.TempDir()
 	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"),
-		[]byte("#!/bin/sh\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms), test.ShouldBeNil)
+		[]byte("#!/bin/sh\necho \"export HOOK_DIR=$PWD\"\n[ \"$1\" != fail ]\n"), ExecFilePerms), test.ShouldBeNil)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash", "dash"), "/bin/bash")) {
-		for _, script := range []string{"set -x; A=1; echo $A; ls /", "echo a b; echo $_", "false; echo $?"} {
+		for _, script := range []string{
+			"set -x; A=1; echo $A; ls /", "echo a b; echo $_", "false; echo $?",
+			"set -o pipefail; false | true; echo $?; mise fail | cat; echo $?; false | mise | cat; echo $?",
+		} {
+			if strings.Contains(script, "pipefail") && filepath.Base(shellPath) == "dash" {
+				continue // older versions do not have it
+			}
+
 			want, err := exec.CommandContext(t.Context(), shellPath, "-c", script).CombinedOutput()
 			test.That(t, err, test.ShouldBeNil)
 
@@ -420,7 +427,7 @@ func TestShellHookPrefixIsHidden(t *testing.T) {
 	}
 }
 
-func TestShellHookPrefixRefreshesInZsh(t *testing.T) {
+func TestShellHookPrefixRefreshes(t *testing.T) {
 	// The fake mise exports the version in ./version, and "mise use" writes it like the real one does.
 	binDir := t.TempDir()
 	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"), []byte(`#!/bin/sh
@@ -432,20 +439,27 @@ esac
 `), ExecFilePerms), test.ShouldBeNil)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	prefix := NewEnvProviderSet().ShellHookPrefix("zsh")
-
 	for _, tc := range []struct{ name, startup, script, want string }{
 		{name: "start", script: "echo $VERSION", want: "1\n"},
 		{name: "mise use", script: "mise use 2; echo $VERSION", want: "2\n"},
 		{name: "cd", script: "cd sub && echo $VERSION", want: "sub\n"},
 		{name: "mise exit status", script: "mise fail; echo $?", want: "3\n"},
+		{name: "mise in a condition", script: "set -e; if mise fail; then echo yes; else echo no; fi", want: "no\n"},
+		{
+			name: "a mise function in the script stays", script: "mise() { echo script mise; }; mise use 2; mise use 3",
+			want: "script mise\nscript mise\n",
+		},
 		{
 			name: "the user's functions stay", startup: "mine() { echo user chpwd; }; chpwd_functions=(mine); mise() { echo user mise; }",
 			script: "cd sub && echo $VERSION && mise use 2", want: "user chpwd\nsub\nuser mise\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, shellPath := range findShellPaths(t, "zsh") {
+			for _, shellPath := range append(findShellPaths(t, "zsh", "bash"), "/bin/bash") {
+				if tc.startup != "" && !strings.HasSuffix(shellPath, "zsh") {
+					continue // others have no startup file here
+				}
+
 				dir := t.TempDir()
 				test.That(t, os.WriteFile(filepath.Join(dir, "version"), []byte("1"), 0o600), test.ShouldBeNil)
 				test.That(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700), test.ShouldBeNil)
@@ -454,7 +468,9 @@ esac
 				startupDir := t.TempDir()
 				test.That(t, os.WriteFile(filepath.Join(startupDir, ".zshenv"), []byte(tc.startup), 0o600), test.ShouldBeNil)
 
-				cmd := exec.CommandContext(t.Context(), shellPath, "-c", prefix+tc.script)
+				// Bash before 5.1 evaluates mise less often with pipefail.
+				script := NewEnvProviderSet().ShellHookPrefix(shellPath) + "set -o pipefail; " + tc.script
+				cmd := exec.CommandContext(t.Context(), shellPath, "-c", script)
 				cmd.Dir = dir
 
 				cmd.Env = append(os.Environ(), "ZDOTDIR="+startupDir)

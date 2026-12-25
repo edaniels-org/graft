@@ -3,6 +3,7 @@ package graft
 import (
 	"bufio"
 	"io"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -129,6 +130,20 @@ func TestLocalCommandWaitsWhilePaused(t *testing.T) {
 	test.That(t, cmd.Signal("CONT"), test.ShouldBeNil)
 	test.That(t, <-ended, test.ShouldEqual, 7)
 	cmd.Release()
+}
+
+func TestCommandRunsOnlyInItsDirectory(t *testing.T) {
+	for _, shellPath := range findShellPaths(t, "sh", "bash", "zsh") {
+		for _, tc := range []struct{ cwd, script, want string }{
+			{"/", "true & pwd", "/\n"},
+			{"/nonexistent", "echo a; echo b", ""},
+		} {
+			argv := makeCommandWrappedInShell(shellPath, tc.cwd, tc.script, nil, false, "")
+			output, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).Output() //nolint:gosec // test command
+			test.That(t, string(output), test.ShouldEqual, tc.want)
+			test.That(t, err == nil, test.ShouldEqual, tc.want != "")
+		}
+	}
 }
 
 func TestExecuteLocalCommandRedirectStdoutCompletes(t *testing.T) {
