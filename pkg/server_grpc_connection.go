@@ -25,6 +25,8 @@ import (
 	"github.com/mutagen-io/mutagen/pkg/synchronization/endpoint/remote"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/rsync"
 	"golang.org/x/crypto/ssh/agent"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
@@ -766,6 +768,19 @@ func (srv *Server) SetConnectionForwardAgent(
 
 // SyncFilesToConnection sets up a bidirectional synchronization between the local and remote daemons.
 func (srv *Server) SyncFilesToConnection(
+	ctx context.Context,
+	req *graftv1.SyncFilesToConnectionRequest,
+) (*graftv1.SyncFilesToConnectionResponse, error) {
+	resp, err := srv.syncFilesToConnection(ctx, req)
+	if err != nil && status.Code(err) != codes.Unknown {
+		// The client would take the code of the remote daemon for that of the local one.
+		return nil, errors.New(err.Error())
+	}
+
+	return resp, err
+}
+
+func (srv *Server) syncFilesToConnection(
 	ctx context.Context,
 	req *graftv1.SyncFilesToConnectionRequest,
 ) (*graftv1.SyncFilesToConnectionResponse, error) {

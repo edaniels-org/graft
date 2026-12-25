@@ -69,9 +69,9 @@ func remoteLostFiles(state *synchronization.State) bool {
 	return strings.Contains(state.GetLastError(), errRemoteLostFiles.Error())
 }
 
-// checkSyncRuns resumes the sync of a local directory if it is halted or can not scan, and returns an error that says what
-// is wrong if that is still so. With discardHistory it first forgets what both sides had in common, also if the sync is not halted.
-// It does not wait for sessions created after began, which have no history to halt for.
+// checkSyncRuns resumes the sync of a local directory if it is halted, not connected or can not scan, and returns an error
+// that says what is wrong if that is still so. With discardHistory it first forgets what both sides had in common, also if
+// the sync is not halted. It does not wait for sessions created after began, which have no history to halt for.
 func (conn *Connection) checkSyncRuns(
 	ctx context.Context, syncManager *synchronization.Manager, fromLocal string, began time.Time, discardHistory bool,
 ) error {
@@ -82,8 +82,8 @@ func (conn *Connection) checkSyncRuns(
 		return errors.Wrap(errSyncStartsAgain)
 	}
 
-	intent := SynchronizationIntent{FromLocal: fromLocal, ToRemote: active.destination, SyncGit: active.syncGit}
-	names := []string{syncSessionName(conn.Name(), intent), syncSessionName(conn.Name(), gitReplicaIntent(intent))}
+	intent := active.intent(fromLocal)
+	names := conn.sessionNames(intent)
 
 	_, states, err := syncManager.List(ctx, &selection.Selection{All: true}, 0)
 	if err != nil {
@@ -96,7 +96,10 @@ func (conn *Connection) checkSyncRuns(
 			continue
 		}
 
-		restart := discardHistory || haltReason(state) != "" || scanFails(state)
+		// Mutagen connects a session again only after some time, also if the connection is back.
+		isConnected := state.GetAlphaState().GetConnected() && state.GetBetaState().GetConnected()
+
+		restart := discardHistory || haltReason(state) != "" || scanFails(state) || !isConnected
 		if restart {
 			if err := conn.restartSync(ctx, syncManager, session, fromLocal, discardHistory); err != nil {
 				return err
@@ -111,6 +114,16 @@ func (conn *Connection) checkSyncRuns(
 	}
 
 	return nil
+}
+
+// sessionNames returns the names of the sync sessions of an intent.
+func (conn *Connection) sessionNames(intent SynchronizationIntent) []string {
+	names := []string{syncSessionName(conn.Name(), intent)}
+	if intent.SyncGit {
+		names = append(names, syncSessionName(conn.Name(), gitReplicaIntent(intent)))
+	}
+
+	return names
 }
 
 var errSyncStartsAgain = errors.NewBare("the sync has ended, and graft sets it up again: run graft sync again")
@@ -138,27 +151,23 @@ func (conn *Connection) restartSync(
 	selected := &selection.Selection{Specifications: []string{session.GetIdentifier()}}
 
 	// A session that waits for a scan counts as running, and Resume alone leaves it as it is.
-	if err := syncManager.Pause(ctx, selected, ""); err != nil {
-		return errors.WrapPrefix(err, "error pausing sync")
+	err := errors.WrapPrefix(syncManager.Pause(ctx, selected, ""), "error pausing sync")
+	if err == nil && discardHistory {
+		err = errors.WrapPrefix(syncManager.Reset(ctx, selected, ""), "error discarding sync history")
 	}
 
-	if discardHistory {
-		if err := syncManager.Reset(ctx, selected, ""); err != nil {
-			return errors.WrapPrefix(err, "error discarding sync history")
-		}
-	}
-
+	// This comes also after an error, such as a full disk, since the session would stay paused. If it fails itself, mutagen
+	// retries, and closing the connection pauses the session.
 	ctx, release, keep := conn.syncContext(ctx)
-	if err := syncManager.Resume(ctx, selected, ""); err != nil {
-		// mutagen retries, and closing the connection pauses the session
+	if resumeErr := syncManager.Resume(ctx, selected, ""); resumeErr != nil {
 		release()
 
-		return errors.WrapPrefix(err, "error resuming sync")
+		return errors.Join(err, errors.WrapPrefix(resumeErr, "error resuming sync"))
 	}
 
 	keep()
 
-	return nil
+	return err
 }
 
 // waitForSyncStart waits until a session has compared both sides, or can not do so now. It returns an error if the
@@ -239,7 +248,12 @@ func (conn *Connection) haltedSyncError(state *synchronization.State, intent Syn
 		command += " --git"
 	}
 
-	advice := "If its files should be there, for example because a disk is not mounted, bring them back and run graft sync again. " +
+	again := "graft sync"
+	if intent.SyncGit {
+		again += " --git"
+	}
+
+	advice := "If its files should be there, for example because a disk is not mounted, bring them back and run " + again + " again. " +
 		"The halt ends when the local daemon restarts, and files that are still missing then count as deleted if others are back. " +
 		"So to restore files by hand, fill another directory and move it here when it is complete. " +
 		"To fill it from the other side instead, which can lose files (see graft sync --help), run"

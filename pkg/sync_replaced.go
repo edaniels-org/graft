@@ -440,8 +440,8 @@ func (conn *Connection) replacedFilesWarnings(
 	ctx context.Context, syncManager *synchronization.Manager, fromLocal, folder string,
 ) []string {
 	_, synchronizations := conn.syncSnapshot()
-	intent := SynchronizationIntent{FromLocal: fromLocal, ToRemote: synchronizations[fromLocal].destination}
-	names := []string{syncSessionName(conn.Name(), intent), syncSessionName(conn.Name(), gitReplicaIntent(intent))}
+	intent := synchronizations[fromLocal].intent(fromLocal)
+	names := conn.sessionNames(intent)
 
 	ctx, cancel := context.WithTimeout(ctx, firstCycleTimeout)
 	defer cancel()

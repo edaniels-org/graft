@@ -236,6 +236,7 @@ Not kept are:
 - On Linux, each directory needs an inotify watch. If the system has no room for all of them, changes on that side are only
   noticed every 10 seconds, and its daemon log says so. A larger `fs.inotify.max_user_watches`, set with `sysctl`, makes
   room.
+- If a host stops answering, it can take a minute until `graft sync` and `graft status` say so.
 
 ## Syncing .git (read-only remote git)
 
