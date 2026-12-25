@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,12 +63,17 @@ type minimalStatusServer struct {
 
 	started    time.Time
 	restarting chan struct{} // closed by a request to restart
+	delay      atomic.Int64  // how many nanoseconds an answer takes to arrive
 }
 
 func (s *minimalStatusServer) Status(
 	_ context.Context, _ *graftv1.StatusRequest,
 ) (*graftv1.StatusResponse, error) {
-	return &graftv1.StatusResponse{Healthy: true, Uptime: durationpb.New(time.Since(s.started))}, nil
+	resp := &graftv1.StatusResponse{Healthy: true, Uptime: durationpb.New(time.Since(s.started))}
+
+	<-time.After(time.Duration(s.delay.Load()))
+
+	return resp, nil
 }
 
 // Restart answers like a daemon that goes on for a while before another one replaces it.
@@ -125,6 +131,18 @@ func TestRestartWaitsForNewDaemon(t *testing.T) {
 	oldServer.Stop()
 	serveMinimalStatus(t, sockPath)
 	test.That(t, <-restarted, test.ShouldBeNil)
+}
+
+func TestStartedSinceWithSlowAnswer(t *testing.T) {
+	sockPath := testSocketPath(t, "slow.sock")
+	before := time.Now().Add(-time.Second)
+	daemon, _ := serveMinimalStatus(t, sockPath)
+	after := time.Now()
+
+	daemon.delay.Store(int64(200 * time.Millisecond))
+
+	test.That(t, startedSince(t.Context(), sockPath, after), test.ShouldBeFalse)
+	test.That(t, startedSince(t.Context(), sockPath, before), test.ShouldBeTrue)
 }
 
 func TestWaitForDaemonTimeout(t *testing.T) {
