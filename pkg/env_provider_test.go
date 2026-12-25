@@ -294,11 +294,14 @@ sleep 1 while 1;
 						_, err = io.ReadFull(cmd.Stderr(), make([]byte, len("up\n")))
 						test.That(t, err, test.ShouldBeNil)
 						waitForSleepingShell(t, cmd.PID(), tc.name == "waiting builtin" || tc.name == "EXIT trap")
+						logGroup(t, cmd.PID(), "before "+signal)
 						test.That(t, cmd.Signal(signal), test.ShouldBeNil)
+						logGroup(t, cmd.PID(), "after "+signal)
 					}
 
 					output, err := io.ReadAll(cmd.Stdout())
 					test.That(t, err, test.ShouldBeNil)
+					logGroup(t, cmd.PID(), fmt.Sprintf("after the output %q", output))
 					test.That(t, string(output), test.ShouldEqual, tc.output)
 
 					exitStatus, err := cmd.Wait()
@@ -308,6 +311,26 @@ sleep 1 while 1;
 			}
 		}
 	}
+}
+
+// logGroup logs the processes of a group for a test that fails, with the signals that each has blocked, ignores or handles.
+func logGroup(t *testing.T, pgid int, when string) {
+	t.Helper()
+
+	output, err := exec.CommandContext(t.Context(), "ps", "-A", "-o", "pgid=", "-o", "pid=", "-o", "ppid=", "-o", "stat=",
+		"-o", "args=").CombinedOutput()
+
+	var group strings.Builder
+
+	for line := range strings.Lines(string(output)) {
+		if fields := strings.Fields(line); len(fields) > 1 && fields[0] == strconv.Itoa(pgid) {
+			pid, _ := strconv.Atoi(fields[1]) //nolint:errcheck // ps prints numbers
+			group.WriteString(line + "\t" + signalMasks(pid) + "\n")
+		}
+	}
+
+	t.Logf("%s %s (error %v), group, pid, parent, state, command:\n%s",
+		time.Now().Format("15:04:05.000000"), when, err, group.String())
 }
 
 // waitForSleepingShell waits until the process that leads a group waits for something, and with alone until it is also the
