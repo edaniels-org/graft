@@ -22,6 +22,10 @@ All SSPL-licensed code and metadata has been removed:
 
 `pkg/filesystem/watching/watch_recursive_linux.go` - new file replacing the SSPL fanotify watcher. `LinuxRecursiveWatcher` uses inotify directly, with a watch for each directory, and is structured like the macOS watcher. It reports an error, on which the endpoint watches again and does a full scan, when its watches do not cover the synchronized directory any more (removed or replaced, or a parent was, or permissions kept it from looking into a part) or when the kernel has dropped events. If inotify has no room for all directories, `NewRecursiveWatcher` fails with `ErrWatchLimitReached`. After any failure to watch, the endpoint does a full scan at each polling interval and tries to watch again each time. It logs a warning, unless the directory is missing. Event paths must be relative to the watch target: an absolute one makes `core.Scan` panic with "empty parent path". The tests are in graft's `pkg/sync_watch_linux_test.go`.
 
+### Skipping Ignore Patterns of Other Directories
+
+`pkg/synchronization/core/ignore/mutagen/ignore.go` - a path outside of the literal directory that a pattern starts with skips that pattern and those after it for the same directory or below. Graft has the patterns of all nested `.gitignore` files in one list, and trying each on each path took a minute for a large tree. The results are the same as upstream.
+
 ### Limit for Long Paths
 
 `pkg/synchronization/core/scan.go` - a scan fails at a directory whose path below the root is longer than `filesystem.MaximumPathLength` (`pkg/filesystem/directory.go`), and the Linux watcher does not watch it. Both keep the whole path of each directory, so a deep tree could take gigabytes of memory.

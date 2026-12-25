@@ -48,6 +48,16 @@ type ignorePattern struct {
 	matchLeaf bool
 	// pattern is the pattern to use in matching.
 	pattern string
+	// prefix is the literal directory that all matching paths start with. It is
+	// empty if the pattern does not start with one.
+	prefix string
+	// next is the index of the first pattern after this one in the ignorer
+	// whose prefix does not start with this prefix. A path outside of this
+	// prefix can not match any pattern before that one.
+	next int
+	// negatedLeft is the number of negated patterns in the ignorer from this
+	// one on.
+	negatedLeft uint
 }
 
 // newIgnorePattern validates and parses a user-provided ignore pattern.
@@ -116,12 +126,22 @@ func newIgnorePattern(pattern string) (*ignorePattern, error) {
 		return nil, fmt.Errorf("unable to validate pattern: %w", err)
 	}
 
+	// Every match starts with what comes before the last slash that has no
+	// special character in front of it. The slash itself is left out, because
+	// "a/**" also matches "a".
+	prefix := pattern
+	if special := strings.IndexAny(prefix, `*?[{\`); special >= 0 {
+		prefix = prefix[:special]
+	}
+	prefix = prefix[:max(strings.LastIndexByte(prefix, '/'), 0)]
+
 	// Success.
 	return &ignorePattern{
 		negated:       negated,
 		directoryOnly: directoryOnly,
 		matchLeaf:     (!absolute && !containsSlash),
 		pattern:       pattern,
+		prefix:        prefix,
 	}, nil
 }
 
@@ -157,31 +177,37 @@ func (i *ignorePattern) matches(path string, directory bool) bool {
 type ignorer struct {
 	// patterns are the underlying ignore patterns.
 	patterns []*ignorePattern
-	// negatedPatternCount is the number of patterns in the ignorer that are
-	// negated patterns.
-	negatedPatternCount uint
 }
 
 // NewIgnorer creates a new ignorer using Mutagen-style ignore patterns.
 func NewIgnorer(patterns []string) (ignore.Ignorer, error) {
 	// Parse patterns.
 	ignorePatterns := make([]*ignorePattern, len(patterns))
-	var negatedPatternCount uint
 	for i, pattern := range patterns {
 		if p, err := newIgnorePattern(pattern); err != nil {
 			return nil, fmt.Errorf("unable to parse pattern: %w", err)
 		} else {
 			ignorePatterns[i] = p
-			if p.negated {
-				negatedPatternCount++
-			}
+		}
+	}
+
+	// Record what can be skipped, from the last pattern to the first.
+	var negatedLeft uint
+	for i := len(ignorePatterns) - 1; i >= 0; i-- {
+		p := ignorePatterns[i]
+		if p.negated {
+			negatedLeft++
+		}
+		p.negatedLeft = negatedLeft
+		p.next = i + 1
+		for p.next < len(ignorePatterns) && strings.HasPrefix(ignorePatterns[p.next].prefix, p.prefix) {
+			p.next = ignorePatterns[p.next].next
 		}
 	}
 
 	// Success.
 	return &ignorer{
-		patterns:            ignorePatterns,
-		negatedPatternCount: negatedPatternCount,
+		patterns: ignorePatterns,
 	}, nil
 }
 
@@ -192,21 +218,26 @@ func (i *ignorer) Ignore(path string, directory bool) (ignore.IgnoreStatus, bool
 
 	// Run through the ignore patterns, updating the ignore state as we reach
 	// more specific rules.
-	negatedPatternsRemaining := i.negatedPatternCount
-	for _, pattern := range i.patterns {
+	for index := 0; index < len(i.patterns); {
 		// See if we can skip the (relatively expensive) matching process. If
 		// we're already in an ignored state and there aren't any negated
 		// patterns remaining, then we can't leave that state, and thus we can
-		// skip any further matching. If this pattern is negated, then we'll
-		// decrement the remaining negated pattern count, and we can also skip
-		// matching for this particular pattern if we're already in an unignored
-		// state. Finally, if we're already in an ignored state and this is a
+		// skip any further matching. If the path is outside of the directory
+		// that this pattern is for, then we skip all patterns for that
+		// directory. If this pattern is negated, then we can also skip matching
+		// for this particular pattern if we're already in an unignored state.
+		// Finally, if we're already in an ignored state and this is a
 		// non-negated pattern, then we also won't change state as a result of
 		// this particular pattern and can skip matching.
-		if status == ignore.IgnoreStatusIgnored && negatedPatternsRemaining == 0 {
+		pattern := i.patterns[index]
+		if status == ignore.IgnoreStatusIgnored && pattern.negatedLeft == 0 {
 			break
-		} else if pattern.negated {
-			negatedPatternsRemaining--
+		} else if !strings.HasPrefix(path, pattern.prefix) {
+			index = pattern.next
+			continue
+		}
+		index++
+		if pattern.negated {
 			if status == ignore.IgnoreStatusUnignored {
 				continue
 			}
