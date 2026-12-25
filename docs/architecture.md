@@ -201,7 +201,7 @@ If multiple non-background connections match the CWD, auto-selection is refused 
 
 ### CWD tracking
 
-When the working directory has changed, the shell hooks run `graft report-cwd` and wait for it. They do so before each prompt, and also right after a `cd` in the middle of a command line, so that `cd project && make` uses the shims of `project`. The daemon updates the session's CWD state and its shims, and writes the resolved connection name to the session's `current_connection` file, which the shell prompt reads to display `[connection-name]`. The resolved name respects the selection hierarchy above (pin takes precedence over CWD).
+When the working directory has changed, the shell hooks run `graft report-cwd` and wait for it. They do so before each prompt, and also right after a `cd` in the middle of a command line, so that `cd project && make` uses the shims of `project`. The daemon updates the session's CWD state and its shims, and writes the resolved connection name to the session's `current_connection` file, which the shell prompt reads to display `[connection-name]`. If the daemon does not answer within half a second, the hooks do not ask it again for 10 seconds, and leave the directory in the session's `unanswered` file. The daemon looks for that file every second and removes it. Until it works again, the shims are those of the last directory that it knew. The resolved name respects the selection hierarchy above (pin takes precedence over CWD).
 
 A shimmed command runs in the directory it was started from, which it sends along. It does not change the directory of the session.
 

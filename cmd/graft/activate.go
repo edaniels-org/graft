@@ -193,9 +193,10 @@ function _graft_resolve_connection () {
   export GRAFT_CONNECTION
 }
 
-# Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns.
+# Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns. Without an
+# answer the shell no longer knows what the daemon knows, so it reports again next time, from any directory.
 function _graft_report_cwd () {
-  if [[ "$PWD" != "$_graft_last_reported_cwd" && -e "$_GC_STATE_HOME/local/graftd.sock" ]] && \
+  if [[ "$PWD" != "$_graft_last_reported_cwd" && -e "$_GC_STATE_HOME/local/graftd.sock" ]] && _graft_last_reported_cwd= && \
     %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null; then
     _graft_last_reported_cwd="$PWD"
     rehash
@@ -250,10 +251,11 @@ _graft_seen_cwd="$PWD"
 _graft_last_reported_cwd=
 _graft_new_line=1
 
-# Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns.
+# Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns. Without an
+# answer the shell no longer knows what the daemon knows, so it reports again next time, from any directory.
 _graft_report_cwd () {
   _graft_seen_cwd="$PWD"
-  if [[ "$PWD" != "$_graft_last_reported_cwd" && -e "$_GC_STATE_HOME/local/graftd.sock" ]] && \
+  if [[ "$PWD" != "$_graft_last_reported_cwd" && -e "$_GC_STATE_HOME/local/graftd.sock" ]] && _graft_last_reported_cwd= && \
     %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null; then
     _graft_last_reported_cwd="$PWD"
     hash -r
@@ -415,6 +417,7 @@ end
 # line such as "cd project && make" uses those of the new directory.
 function _graft_report_cwd --on-variable PWD --on-event fish_postexec
   if test "$PWD" != "$_graft_last_reported_cwd"; and test -e $_GC_STATE_HOME/local/graftd.sock; and test -x %[2]s
+    set -g _graft_last_reported_cwd # without an answer, report again next time, from any directory
     if %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null
       set -g _graft_last_reported_cwd $PWD
     end

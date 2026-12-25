@@ -151,7 +151,7 @@ $ make
 graft: connection not connected: dev (Reconnecting), so make did not run; see 'graft status'
 ```
 
-This also holds while the graft daemon restarts. To run the local command again, remove the forward (`graft forward remove make`) or the connection (`graft disconnect dev`); both work while the connection is down.
+This also holds while the graft daemon restarts. But a shell that enters the directory of a connection while the daemon does not answer runs the local command until it does. To run the local command again, remove the forward (`graft forward remove make`) or the connection (`graft disconnect dev`); both work while the connection is down.
 
 When several connections forward the same command, the connection that the shell has selected runs it. To reach every connection from every shell, forward with a prefix:
 
