@@ -8,6 +8,7 @@ import (
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 
+	"github.com/edaniels/graft/errors"
 	graft "github.com/edaniels/graft/pkg"
 )
 
@@ -91,30 +92,30 @@ func runUpdate(ctx context.Context, cmd *cobra.Command, args []string) error {
 
 	fmt.Fprintf(os.Stderr, "Updated: %s → %s\n", currentVersion, color.GreenString(result.LatestVersion))
 
-	restartDaemonAfterUpdate(ctx, cmd, args)
+	restartDaemonAfterUpdate(ctx)
 
 	return nil
 }
 
-func restartDaemonAfterUpdate(ctx context.Context, cmd *cobra.Command, args []string) {
-	sockPath, err := graft.DaemonSocketPathForCurrentHost(graft.ServerRoleLocal)
-	if err != nil {
-		return
-	}
-
-	if _, statErr := os.Stat(sockPath); statErr != nil {
+func restartDaemonAfterUpdate(ctx context.Context) {
+	// A daemon that was killed leaves its socket.
+	client, rpcCtx, err := graft.NewLocalClient(ctx, os.Stdout, os.Stderr, nil, false, logger)
+	if errors.Is(err, graft.ErrDaemonNotRunning) {
 		fmt.Fprintf(os.Stderr, "No daemon running.\n")
 
 		return
 	}
 
-	fmt.Fprintf(os.Stderr, "Restarting daemon...\n")
+	if err == nil {
+		defer client.Close()
 
-	client, rpcCtx := newClient(ctx, cmd, args, false)
-	defer client.Close()
+		fmt.Fprintf(os.Stderr, "Restarting daemon...\n")
 
-	if restartErr := client.Restart(rpcCtx); restartErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to restart daemon: %s\n", restartErr)
+		err = client.Restart(rpcCtx)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to restart daemon: %s\n", err)
 
 		return
 	}

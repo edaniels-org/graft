@@ -233,7 +233,11 @@ func DownloadAndVerify(ctx context.Context, client ReleaseClient, version string
 		return "", "", errors.Wrap(err)
 	}
 
-	tmpFile, err := os.CreateTemp(filepath.Dir(resolvedTarget), "graft-update-*")
+	const prefix = "graft-update-"
+
+	removeLeftovers(filepath.Dir(resolvedTarget), prefix)
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(resolvedTarget), prefix+"*")
 	if err != nil {
 		return "", "", errors.WrapPrefix(err, "creating temp file")
 	}
@@ -405,7 +409,7 @@ func (l *UpdateLock) Close() error {
 func AcquireUpdateLock() (*UpdateLock, error) {
 	lockPath := filepath.Join(os.TempDir(), fmt.Sprintf("graft-update-%d.lock", os.Getuid()))
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, errors.WrapPrefix(err, "creating update lock file")
 	}

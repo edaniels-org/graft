@@ -414,7 +414,7 @@ end
 # Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns, so the rest of a command
 # line such as "cd project && make" uses those of the new directory.
 function _graft_report_cwd --on-variable PWD --on-event fish_postexec
-  if test "$PWD" != "$_graft_last_reported_cwd"; and test -e $_GC_STATE_HOME/local/graftd.sock
+  if test "$PWD" != "$_graft_last_reported_cwd"; and test -e $_GC_STATE_HOME/local/graftd.sock; and test -x %[2]s
     if %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null
       set -g _graft_last_reported_cwd $PWD
     end

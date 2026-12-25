@@ -107,7 +107,7 @@ download() {
             err "Failed to download: $url"
         fi
     elif command -v wget >/dev/null 2>&1; then
-        if ! wget -q -O "$output" "$url"; then
+        if ! wget -q -T 30 -O "$output" "$url"; then
             err "Failed to download: $url"
         fi
     else
@@ -123,7 +123,7 @@ github_get_latest_version() {
     if command -v curl >/dev/null 2>&1; then
         version="$(curl_get "$url" 2>/dev/null)" || err "Failed to fetch latest release."
     elif command -v wget >/dev/null 2>&1; then
-        version="$(wget -q -O - "$url" 2>/dev/null)" || err "Failed to fetch latest release."
+        version="$(wget -q -T 30 -O - "$url" 2>/dev/null)" || err "Failed to fetch latest release."
     else
         err "need 'curl' or 'wget' (neither found)"
     fi
@@ -254,8 +254,13 @@ main() {
     say "Installing to ${INSTALL_DIR}..."
     mkdir -p "$INSTALL_DIR"
     INSTALL_DIR="$(CDPATH='' cd -- "$INSTALL_DIR" && pwd)"
-    mv "$TMP_DIR/${BINARY_NAME_PLATFORM}" "$INSTALL_DIR/graft"
-    chmod +x "$INSTALL_DIR/graft"
+    if [ -d "$INSTALL_DIR/graft" ]; then
+        err "$INSTALL_DIR/graft is a directory. Choose another one with --install-dir"
+    fi
+    # The first step can be a copy, which must not leave half a graft
+    mv "$TMP_DIR/${BINARY_NAME_PLATFORM}" "$INSTALL_DIR/.graft.new"
+    chmod +x "$INSTALL_DIR/.graft.new"
+    mv -f "$INSTALL_DIR/.graft.new" "$INSTALL_DIR/graft"
 
     # Link gr to graft, unless it is something else already
     HELP="'graft --help'"
