@@ -686,6 +686,17 @@ func (conn *Connection) EstablishSynchronization(
 	syncIntent SynchronizationIntent,
 	syncManager *synchronization.Manager,
 ) ([]string, error) {
+	return conn.establishSynchronization(ctx, syncIntent, syncManager, false)
+}
+
+// establishSynchronization is EstablishSynchronization. With discardHistory, a sync that is not established yet starts
+// without what both sides had in common.
+func (conn *Connection) establishSynchronization(
+	ctx context.Context,
+	syncIntent SynchronizationIntent,
+	syncManager *synchronization.Manager,
+	discardHistory bool,
+) ([]string, error) {
 	if err := checkRemoteRoot(syncIntent.ToRemote); err != nil {
 		return nil, err
 	}
@@ -804,6 +815,12 @@ func (conn *Connection) EstablishSynchronization(
 	// session that would sit in a reconnect loop.
 	if _, connErr := conn.lockedDaemon().lockedRemoteClientConn(); connErr != nil {
 		return nil, errors.New("connection is not available")
+	}
+
+	if err = resetSession(ctx, syncManager, syncSessionName(conn.Name(), syncIntent), discardHistory); err != nil {
+		conn.forgetSync(syncIntent.FromLocal) // the session can be paused, and reconcile resumes it
+
+		return nil, err
 	}
 
 	sessionID, err := conn.establishSession(ctx, syncManager,
@@ -1180,6 +1197,26 @@ func resumeSession(ctx context.Context, syncManager *synchronization.Manager, se
 	}
 
 	return errors.Wrap(err)
+}
+
+// resetSession pauses the session of the given name, if there is one, and discards its history. It does nothing without
+// discardHistory.
+func resetSession(ctx context.Context, syncManager *synchronization.Manager, sessionName string, discardHistory bool) error {
+	if !discardHistory {
+		return nil
+	}
+
+	existing, err := findExistingSessionByName(ctx, syncManager, sessionName)
+	if err != nil || existing == nil {
+		return err
+	}
+
+	selected := &selection.Selection{Specifications: []string{existing.GetIdentifier()}}
+	if err := syncManager.Pause(ctx, selected, ""); err != nil {
+		return errors.WrapPrefix(err, "error pausing sync")
+	}
+
+	return errors.WrapPrefix(syncManager.Reset(ctx, selected, ""), "error discarding sync history")
 }
 
 // pauseSessionFunc returns a func that pauses the given session. Pause, not

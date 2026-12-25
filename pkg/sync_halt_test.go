@@ -507,6 +507,62 @@ func TestGraftSyncDoesNotWaitForGitThatIsTurnedOff(t *testing.T) {
 	}
 }
 
+func TestSyncStartsWithoutDiscardedHistory(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1", "b": "1"})
+	st.disconnect(t)
+
+	handler, ok := synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)].(*mutagenSyncProtocolHandler)
+	test.That(t, ok, test.ShouldBeTrue)
+
+	archives, err := filesystem.Mutagen(false, filesystem.MutagenSynchronizationArchivesDirectoryName)
+	test.That(t, err, test.ShouldBeNil)
+
+	var usedHistory atomic.Bool
+
+	archive := filepath.Join(archives, st.onlySession(t).GetIdentifier())
+	resolveConn := handler.resolveConn
+	handler.resolveConn = func(name string) (*grpc.ClientConn, error) {
+		if history, err := os.ReadFile(archive); err != nil || len(history) > 0 {
+			usedHistory.Store(true)
+		}
+
+		return resolveConn(name)
+	}
+
+	writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+	test.That(t, os.Remove(filepath.Join(st.remoteDir, "b")), test.ShouldBeNil)
+
+	// The connection is up, and its sync is not.
+	for _, saved := range st.srv.registerSavedConnections(t.Context()) {
+		test.That(t, st.srv.connMgr.Connect(t.Context(), saved.conn, saved.destURL, st.srv.identity), test.ShouldBeNil)
+	}
+
+	test.That(t, st.sync(t, true), test.ShouldBeNil)
+	test.That(t, usedHistory.Load(), test.ShouldBeFalse)
+	st.waitForFiles(t, map[string]string{"a": "1", "b": "1"})
+}
+
+func TestSyncGoesOnIfHistoryCanNotBeDiscarded(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+
+	archives, err := filesystem.Mutagen(false, filesystem.MutagenSynchronizationArchivesDirectoryName)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, os.Chmod(archives, 0o500), test.ShouldBeNil)
+	t.Cleanup(func() { test.That(t, os.Chmod(archives, 0o700), test.ShouldBeNil) })
+
+	// The other mode makes graft set the sync up again.
+	_, err = st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+		ToConnectionName: "box", SourceDir: st.localDir, DestDir: st.remoteDir, DefaultFileMode: "600", DiscardHistory: true,
+	})
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "error discarding sync history")
+	test.That(t, os.Chmod(archives, 0o700), test.ShouldBeNil)
+
+	writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+	st.srv.reconcileConnections(t.Context())
+	st.waitForFiles(t, map[string]string{"a": "2"})
+}
+
 func TestSyncOfKilledDaemonWaitsForItsHost(t *testing.T) {
 	st := newSyncTest(t, map[string]string{"a": "1", "b": "1"})
 
