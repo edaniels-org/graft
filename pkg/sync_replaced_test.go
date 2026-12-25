@@ -189,6 +189,33 @@ func TestGitReplicaKeepsForeignRepository(t *testing.T) {
 	test.That(t, st.keptRemoteFiles(t), test.ShouldResemble, foreign)
 }
 
+func TestStateFolderIsNotSynced(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	home, link := t.TempDir(), filepath.Join(t.TempDir(), "home")
+	test.That(t, os.Symlink(home, link), test.ShouldBeNil)
+	t.Setenv("GRAFT_STATE_HOME", filepath.Join(link, "[state]", "graft"))
+
+	writeFiles(t, home, map[string]string{"b": "1", "[state]/graft/kept": "local", "[state]/other": "1"})
+	writeFiles(t, st.connector.home, map[string]string{".local/state/graft/kept": "remote", ".local/state/other": "1"})
+
+	_, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+		ToConnectionName: "box", SourceDir: home, DestDir: st.connector.home, SyncInclude: []string{"kept"},
+	})
+	test.That(t, err, test.ShouldBeNil)
+
+	local, remote := readFiles(t, home), readFiles(t, st.connector.home)
+	test.That(t, local[".local/state/other"], test.ShouldEqual, "1")
+	test.That(t, local[".local/state/graft/kept"], test.ShouldBeEmpty)
+	test.That(t, remote["b"]+remote["[state]/other"], test.ShouldEqual, "11")
+	test.That(t, remote["[state]/graft/kept"], test.ShouldBeEmpty)
+
+	// That is no rule of the user.
+	test.That(t, os.Remove(syncIgnoresPath(home)), test.ShouldBeNil)
+	st.reconnect(t)
+	test.That(t, savedSyncIgnores(home), test.ShouldBeEmpty)
+	test.That(t, ignoresNotes(home), test.ShouldBeEmpty)
+}
+
 func TestOldReplacedFilesAreRemoved(t *testing.T) {
 	folder := t.TempDir()
 	recent := time.Now().AddDate(0, 0, -6).Format(replacedFilesTimeFormat) + "-1"
