@@ -105,7 +105,8 @@ func waitForDaemonSince(ctx context.Context, sockPath string, since time.Time) e
 	}
 }
 
-// startedSince returns whether a daemon answers that started after the given time.
+// startedSince returns whether a daemon answers that started after the given time. It can be false for one that started
+// less than the time of a request after that.
 func startedSince(ctx context.Context, sockPath string, since time.Time) bool {
 	conn, svcClient, _, err := ConnectAndCheck(ctx, sockPath)
 	if err != nil {
@@ -113,9 +114,11 @@ func startedSince(ctx context.Context, sockPath string, since time.Time) bool {
 	}
 	defer conn.Close()
 
+	// With the time after a slow answer, a daemon that started before since would count too.
+	asked := time.Now()
 	resp, err := svcClient.Status(ctx, &graftv1.StatusRequest{})
 
-	return err == nil && resp.GetUptime().AsDuration() < time.Since(since)
+	return err == nil && resp.GetUptime().AsDuration() < asked.Sub(since)
 }
 
 // NewLocalClient returns a client connected to the local graft daemon. The returned context
