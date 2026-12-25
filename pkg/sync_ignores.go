@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,11 +20,13 @@ import (
 // settleSyncIgnores returns the ignore patterns for a synced directory, and saves them. If .gitignore ignores less than the
 // saved ones, or those of the session if none are saved, these stay, and its new rules follow.
 func settleSyncIgnores(ctx context.Context, syncManager *synchronization.Manager, sessionName, fromLocal string) ([]string, error) {
+	ignores, readErr := parseGitignoreToMutagenIgnores(fromLocal)
+
 	before := savedSyncIgnores(fromLocal)
 	if before == nil {
 		session, err := findExistingSessionByName(ctx, syncManager, sessionName)
 		if session == nil && err == nil {
-			err = checkGitignore(fromLocal)
+			err = readErr
 		}
 
 		if err != nil {
@@ -36,7 +37,6 @@ func settleSyncIgnores(ctx context.Context, syncManager *synchronization.Manager
 	}
 
 	beforeAt := lastPositions(before)
-	ignores := parseGitignoreToMutagenIgnores(fromLocal)
 
 	if ignoresLess(ignores, before) {
 		ignores = slices.Concat(before, slices.DeleteFunc(ignores, func(pattern string) bool {
@@ -49,26 +49,20 @@ func settleSyncIgnores(ctx context.Context, syncManager *synchronization.Manager
 	return ignores, nil
 }
 
-func checkGitignore(dir string) error {
-	if _, err := os.ReadFile(filepath.Join(dir, ".gitignore")); !errors.Is(err, fs.ErrNotExist) {
-		return errors.Wrap(err)
-	}
-
-	return nil
-}
-
 // resetSyncIgnores makes the .gitignore of a synced directory count as it is now.
 func resetSyncIgnores(fromLocal string) error {
-	if err := checkGitignore(fromLocal); err != nil {
+	ignores, err := parseGitignoreToMutagenIgnores(fromLocal)
+	if err != nil {
 		return err
 	}
 
-	return saveSyncIgnores(fromLocal, parseGitignoreToMutagenIgnores(fromLocal))
+	return saveSyncIgnores(fromLocal, ignores)
 }
 
 // ignoresNotes returns what the user should know if .gitignore ignores less than the saved patterns.
 func ignoresNotes(fromLocal string) []string {
-	if !ignoresLess(parseGitignoreToMutagenIgnores(fromLocal), savedSyncIgnores(fromLocal)) {
+	ignores, _ := parseGitignoreToMutagenIgnores(fromLocal) //nolint:errcheck // one that can not be read has no rules
+	if !ignoresLess(ignores, savedSyncIgnores(fromLocal)) {
 		return nil
 	}
 

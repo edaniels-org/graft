@@ -36,9 +36,18 @@ func TestGitignorePatternToMutagen(t *testing.T) {
 	}
 }
 
+func parseGitignoreIn(t *testing.T, dir string) []string {
+	t.Helper()
+
+	ignores, err := parseGitignoreToMutagenIgnores(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	return ignores
+}
+
 func TestParseGitignoreToMutagenIgnores(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
-		test.That(t, parseGitignoreToMutagenIgnores(t.TempDir()), test.ShouldBeNil)
+		test.That(t, parseGitignoreIn(t, t.TempDir()), test.ShouldBeNil)
 	})
 
 	t.Run("patterns parsed and translated", func(t *testing.T) {
@@ -51,7 +60,7 @@ func TestParseGitignoreToMutagenIgnores(t *testing.T) {
 `
 		test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o600), test.ShouldBeNil)
 
-		ignores := parseGitignoreToMutagenIgnores(dir)
+		ignores := parseGitignoreIn(t, dir)
 		test.That(t, ignores, test.ShouldResemble, []string{
 			"/server/**/*proto/**/*",
 			"!/server/**/*proto/*.proto",
@@ -74,7 +83,7 @@ func TestParseGitignoreToMutagenIgnores(t *testing.T) {
 
 			log.SetOutput(&logged)
 
-			test.That(t, parseGitignoreToMutagenIgnores(dir), test.ShouldResemble, []string{"*.log", ".env"})
+			test.That(t, parseGitignoreIn(t, dir), test.ShouldResemble, []string{"*.log", ".env"})
 			test.That(t, logged.String(), test.ShouldContainSubstring, "count=1 first_lines=[2]")
 		}
 	})
@@ -85,7 +94,7 @@ func TestParseGitignoreToMutagenIgnores(t *testing.T) {
 			"backslash\\\\ \nin side\nsecret**\nnul\x00 more\nbytes\xff\xfe\nlast"
 		test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o600), test.ShouldBeNil)
 
-		test.That(t, parseGitignoreToMutagenIgnores(dir), test.ShouldResemble, []string{
+		test.That(t, parseGitignoreIn(t, dir), test.ShouldResemble, []string{
 			"a.txt", "\\#name", "trailing", "tab\t", "!negated", "escaped\\ ",
 			"backslash\\\\", "in side", "secret**", "nul", "bytes\uFFFD\uFFFD", "last",
 		})
@@ -117,7 +126,7 @@ func TestGitignoreLinesWithBracesAndBrackets(t *testing.T) {
 			dir := t.TempDir()
 			test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(tc.line), 0o600), test.ShouldBeNil)
 
-			ignorer, err := mutagenignore.NewIgnorer(parseGitignoreToMutagenIgnores(dir))
+			ignorer, err := mutagenignore.NewIgnorer(parseGitignoreIn(t, dir))
 			test.That(t, err, test.ShouldBeNil)
 
 			status, _ := ignorer.Ignore(tc.ignored, false)
@@ -144,7 +153,7 @@ func TestGitignoreBracesAreAlternativesUpToALimit(t *testing.T) {
 
 	parsed := make(chan []string, 1)
 
-	go func() { parsed <- parseGitignoreToMutagenIgnores(dir) }()
+	go func() { parsed <- parseGitignoreIn(t, dir) }()
 
 	select {
 	case ignores := <-parsed:

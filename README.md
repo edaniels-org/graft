@@ -266,7 +266,8 @@ Graft reads `.gitignore` when it connects. New rules apply from then on, on
 whichever side you wrote them. If the file ignores less than before, the old
 rules stay in use too, and `graft sync` and `graft status` say so. This is also
 so after you switch to a branch with fewer rules, or if the file is missing or can
-not be read. `graft sync --reset-ignores` takes the file as it is now, and then
+not be read. Like git, graft does not follow a `.gitignore` that is a symbolic link,
+so use a copy. `graft sync --reset-ignores` takes the file as it is now, and then
 syncs what only the old rules left out. A directory that you rename, or make anew
 and connect as a new one, starts with the file.
 

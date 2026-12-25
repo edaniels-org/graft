@@ -2,6 +2,8 @@ package graft
 
 import (
 	"cmp"
+	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path"
@@ -9,9 +11,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore"
 	mutagenignore "github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore/mutagen"
+
+	"github.com/edaniels/graft/errors"
 )
 
 // The most that the braces of one line and of a whole .gitignore may cost, see gitignoreBraceCost.
@@ -22,7 +27,7 @@ const (
 
 // parseGitignoreToMutagenIgnores reads dir's .gitignore and converts its
 // patterns into Mutagen-syntax ignore patterns. Returns nil when no
-// .gitignore exists or it cannot be read. Lines that match no file in git,
+// .gitignore exists, and an error if it cannot be read. Lines that match no file in git,
 // and that Mutagen refuses or reads as another path, are skipped and logged. Braces hold alternatives
 // as in Mutagen, unless they cost too much. Then they are plain characters
 // as in git.
@@ -40,10 +45,14 @@ const (
 // reconfigure API); EstablishSynchronization terminates and recreates a
 // session when its recorded ignores no longer match the patterns returned
 // here.
-func parseGitignoreToMutagenIgnores(dir string) []string {
-	rd, err := os.ReadFile(filepath.Join(dir, ".gitignore"))
+func parseGitignoreToMutagenIgnores(dir string) ([]string, error) {
+	rd, err := readGitignore(dir)
 	if err != nil {
-		return nil
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+
+		return nil, err
 	}
 
 	// Going through runes replaces invalid UTF-8, which a session can not store.
@@ -86,7 +95,30 @@ func parseGitignoreToMutagenIgnores(dir string) []string {
 			"count", len(skippedLines), "first_lines", skippedLines[:min(5, len(skippedLines))])
 	}
 
-	return ignores
+	return ignores, nil
+}
+
+// readGitignore reads dir's .gitignore. Like git it does not follow a link, which can come from the remote and name a file
+// that is not synced.
+func readGitignore(dir string) ([]byte, error) {
+	path := filepath.Join(dir, ".gitignore")
+
+	// Opening a named pipe would wait for a writer without O_NONBLOCK.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, errors.Errorf("%s is a link, which graft does not follow, so replace it with a file", path)
+	} else if err != nil {
+		return nil, errors.Wrap(err)
+	}
+	defer file.Close()
+
+	if info, statErr := file.Stat(); statErr != nil || !info.Mode().IsRegular() {
+		return nil, errors.Join(errors.Errorf("%s is not a file", path), statErr)
+	}
+
+	content, err := io.ReadAll(file)
+
+	return content, errors.Wrap(err)
 }
 
 // gitignoreBraceCost returns about how many bytes Mutagen reads to match pattern once, or 0 if it has no braces.
