@@ -474,6 +474,11 @@ func (conn *Connection) replacedFilesWarnings(
 	}
 
 	for _, state := range states {
+		// A new sync says so only here.
+		if scanFails(state) && state.GetSuccessfulCycles() == 0 {
+			warnings = append(warnings, PrintableLine("nothing is synced yet, see graft status: "+state.GetLastError()))
+		}
+
 		for _, problem := range slices.Concat(state.GetAlphaState().GetTransitionProblems(), state.GetBetaState().GetTransitionProblems()) {
 			if strings.HasPrefix(problem.GetError(), notSyncedProblem) {
 				notSynced = append(notSynced, PrintableLine(problem.GetPath()+" is "+problem.GetError()))
