@@ -116,6 +116,11 @@ func (conn *Connection) restartSync(
 	conn.syncMu.Lock()
 	defer conn.syncMu.Unlock()
 
+	// Another connection can have the name by now, and the session would use that one.
+	if conn.closing.Err() != nil {
+		return errors.Wrap(context.Cause(conn.closing))
+	}
+
 	selected := &selection.Selection{Specifications: []string{session.GetIdentifier()}}
 
 	// A session that waits for a scan counts as running, and Resume alone leaves it as it is.
@@ -129,7 +134,15 @@ func (conn *Connection) restartSync(
 		}
 	}
 
-	return errors.WrapPrefix(syncManager.Resume(ctx, selected, ""), "error resuming sync")
+	ctx, release := contextUntil(ctx, conn.closing)
+	if err := syncManager.Resume(ctx, selected, ""); err != nil {
+		// mutagen retries, and closing the connection pauses the session
+		release()
+
+		return errors.WrapPrefix(err, "error resuming sync")
+	}
+
+	return nil // the sync goes on using the context
 }
 
 // waitForSyncStart waits until a session has compared both sides, or can not do so now. It returns an error if the
