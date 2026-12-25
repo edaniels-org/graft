@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/core"
@@ -16,19 +18,31 @@ import (
 const (
 	// projectFileName is the name of the files that graft connect reads.
 	projectFileName = "graft.yaml"
-	// projectFileProblem is the problem of a graft.yaml that differs on the remote.
-	projectFileProblem = notSyncedProblem + " from the remote, because graft connect on this machine goes by it. " +
+	// projectFileProblem is the problem of a project file that differs on the remote.
+	projectFileProblem = notSyncedProblem + " from the remote, because graft or git on this machine goes by it. " +
 		"Make it the same on both sides, here or there"
 	// maxProjectFileProblems is how many of them are reported one by one.
 	maxProjectFileProblems = 20
 )
 
+// isProjectFile returns whether a path is a graft.yaml, or a .git or below one. Mutagen itself leaves out a directory only
+// if its name is exactly .git.
 func isProjectFile(entryPath string) bool {
-	return strings.EqualFold(path.Base(entryPath), projectFileName) // some file systems do not tell upper from lower case
+	// Some file systems do not tell upper from lower case, and HFS+ skips characters that are not visible.
+	visible := strings.Map(func(char rune) rune {
+		if unicode.Is(unicode.Cf, char) {
+			return -1
+		}
+
+		return char
+	}, entryPath)
+
+	return strings.EqualFold(path.Base(visible), projectFileName) ||
+		slices.ContainsFunc(strings.Split(visible, "/"), func(name string) bool { return strings.EqualFold(name, gitDirName) })
 }
 
-// projectFilesSyncEndpoint is the local side of a sync session. It leaves out all changes of a graft.yaml, so that the
-// remote does not decide what graft connect does.
+// projectFilesSyncEndpoint is the local side of a sync session. It leaves out all changes of project files, so that the
+// remote does not decide what graft connect and git do.
 type projectFilesSyncEndpoint struct {
 	synchronization.Endpoint
 
@@ -100,9 +114,9 @@ func (e *projectFilesSyncEndpoint) Transition(
 	return results, append(problems, refused...), missingFiles, nil
 }
 
-// withoutProjectFiles returns after with each graft.yaml as it is in before, and adds a problem for each that differs.
+// withoutProjectFiles returns after with each project file as it is in before, and adds a problem for each that differs.
 func withoutProjectFiles(entryPath string, before, after *core.Entry, problems *[]*core.Problem) *core.Entry {
-	if isProjectFile(entryPath) && !sameContent(before, after) {
+	if isProjectFile(entryPath) && ((before == nil) != (after == nil) || !sameContent(before, after)) {
 		*problems = append(*problems, &core.Problem{Path: entryPath, Error: projectFileProblem})
 
 		return before

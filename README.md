@@ -248,6 +248,9 @@ The replica makes the remote's git **read-only**: `git status`, `log`,
 - Git's transient files (`*.lock`, temp objects, `gc.pid`) are never
   replicated, so a local `index.lock` can't wedge remote git.
 
+Nothing comes back from the remote's `.git`, so its hooks and configuration never
+reach your machine. The remote can read yours, also a password in a remote's URL.
+
 The initial sync transfers your entire `.git` (which can be large), and a
 local `git gc`/repack re-transfers the rewritten packfiles.
 
@@ -429,6 +432,10 @@ Sync sends a `graft.yaml` to the remote but takes no change from there, since th
 what it sets up on your machine. If the remote has a new or changed one, or has deleted it, `graft sync` and `graft status`
 name it until both sides are the same again, so make the change on your machine too. To delete a directory in which the remote
 has another `graft.yaml`, delete it on both sides.
+
+The same goes for a `.git` file, which a worktree or submodule has, since it decides where git looks for its configuration. All
+other files are taken from the remote. So a remote that you sync with can change what you run locally, such as a `Makefile`, an
+`.envrc`, editor settings, git hooks that are kept in the project, or a git directory with another name.
 
 ### Workspace config
 
