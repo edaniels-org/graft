@@ -83,9 +83,10 @@ func newTestLocalClient(t *testing.T, server graftv1.GraftServiceServer) (*Local
 	var outBuf, errBuf bytes.Buffer
 
 	return &LocalClient{
-		GraftServiceClient: graftv1.NewGraftServiceClient(conn),
-		outWriter:          nopWriteCloser{&outBuf},
-		errWriter:          nopWriteCloser{&errBuf},
+		GraftServiceClient:    graftv1.NewGraftServiceClient(conn),
+		outWriter:             nopWriteCloser{&outBuf},
+		errWriter:             nopWriteCloser{&errBuf},
+		handleErrorMiddleware: func(err error) error { return err },
 	}, &outBuf
 }
 

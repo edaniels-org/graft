@@ -264,3 +264,53 @@ func TestShimmedSudoCmdPassesThroughUnshimmedCommands(t *testing.T) {
 		})
 	}
 }
+
+func TestRunCommandArgumentsInRemoteShell(t *testing.T) {
+	recorderPath := filepath.Join(t.TempDir(), "recorder")
+	test.That(t, os.WriteFile(recorderPath, []byte(argRecorderScript), 0o755), test.ShouldBeNil) //nolint:gosec // fake must be executable
+
+	server := &fakeRunCommandServer{startCommands: make(chan *graftv1.StartCommand, 1)}
+	client, _ := newTestLocalClient(t, server)
+
+	sent := []string{
+		"", "plain", "a  b", "a\nb", "tab\there", "\r\n", `back\slash and "quotes"`, `end\ `, "it's a", "a\u00a0b", "\x1b[1m bold", "",
+		"$VALUE", "in $VALUE\n", "one;", "echo", "ran",
+	}
+	want := slices.Concat(sent[:12], []string{"value", "in value\n", "one"})
+
+	_, err := client.RunCommand(t.Context(), recorderPath, sent, "conn1")
+	test.That(t, status.Code(err), test.ShouldEqual, codes.Unavailable)
+
+	arguments := (<-server.startCommands).GetArguments()
+
+	for _, shellPath := range findShellPaths(t, "sh", "dash", "bash", "zsh", "fish") {
+		argsFile := filepath.Join(t.TempDir(), "args")
+		wrappedCmd := makeCommandWrappedInShell(shellPath, "", recorderPath, arguments, false, "")
+		cmd := exec.CommandContext(t.Context(), wrappedCmd[0], wrappedCmd[1:]...) //nolint:gosec // test helper
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + t.TempDir(), "VALUE=value", "ARGS_FILE=" + argsFile}
+		output, err := cmd.CombinedOutput()
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, string(output), test.ShouldEqual, "ran\n")
+		test.That(t, readRecordedArgs(t, argsFile), test.ShouldResemble, want)
+	}
+}
+
+func TestRunCommandWithInvalidUTF8(t *testing.T) {
+	server := &fakeRunCommandServer{startCommands: make(chan *graftv1.StartCommand, 1)}
+	client, _ := newTestLocalClient(t, server)
+	errOutput := &strings.Builder{}
+	client.errWriter = nopWriteCloser{errOutput}
+
+	t.Setenv("__INLINE_VARS", "GOOD,BAD")
+	t.Setenv("GOOD", "caf\u00e9")
+	t.Setenv("BAD", "caf\xe9")
+
+	_, err := client.RunCommand(t.Context(), "true", nil, "conn1")
+	test.That(t, status.Code(err), test.ShouldEqual, codes.Unavailable)
+	test.That(t, (<-server.startCommands).GetExtraEnv(), test.ShouldResemble, []string{"GOOD=caf\u00e9"})
+	test.That(t, errOutput.String(), test.ShouldContainSubstring, `"BAD"`)
+
+	_, err = client.RunCommand(t.Context(), "echo", []string{"ok", "caf\xe9"}, "conn1")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, `"caf\xe9"`)
+}
