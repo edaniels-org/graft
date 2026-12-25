@@ -575,6 +575,10 @@ func TestCommandOutlivesItsHolder(t *testing.T) {
 	test.That(t, status.Code(err), test.ShouldEqual, codes.NotFound)
 	test.That(t, err.Error(), test.ShouldContainSubstring, "exit status of "+commandID+" is not known")
 
+	// Graft can not tell any more what is left of it.
+	_, err = local.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
+	test.That(t, status.Code(err), test.ShouldEqual, codes.FailedPrecondition)
+
 	remove := func() error {
 		_, err := local.RemoveCommand(t.Context(), &graftv1.RemoveCommandRequest{CommandId: commandID})
 

@@ -94,14 +94,21 @@ func processGroupPIDs(group int) []int {
 			continue
 		}
 
-		if pgid, err := syscall.Getpgid(pid); err != nil || pgid != group {
-			continue
-		}
-
-		if fields, err := readProcessStat(pid); err == nil && fields[statState] != "Z" {
+		if runsInGroup(pid, group) {
 			pids = append(pids, pid)
 		}
 	}
 
 	return pids
+}
+
+// runsInGroup returns whether a process is in a process group and has not ended.
+func runsInGroup(pid, group int) bool {
+	if pgid, err := syscall.Getpgid(pid); err != nil || pgid != group {
+		return false
+	}
+
+	fields, err := readProcessStat(pid)
+
+	return err == nil && fields[statState] != "Z"
 }

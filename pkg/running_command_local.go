@@ -166,6 +166,13 @@ func (rc *LocalRunningCommand) Wait() (int, error) {
 	return exitStatus, nil
 }
 
+// Reap gives the process ID free if Wait saw the process end.
+func (rc *LocalRunningCommand) Reap() {
+	if rc.ended.Swap(false) {
+		errors.UncheckedValue(rc.execCmd.Process.Wait())
+	}
+}
+
 // Release reaps the process if Wait saw it end, and cleans up the stdout/err pipes/ptys which is important to do after Wait
 // since a pty may have buffered data that if we were to close it during wait, may
 // be racily discarded by readers of the command.
@@ -173,9 +180,7 @@ func (rc *LocalRunningCommand) Release() {
 	defer rc.stdoutW.Close()
 	defer rc.stderrW.Close()
 
-	if rc.ended.Swap(false) {
-		errors.UncheckedValue(rc.execCmd.Process.Wait())
-	}
+	rc.Reap()
 }
 
 // ForceCloseOutputs closes the command's output readers, unblocking reads

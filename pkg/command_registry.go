@@ -419,9 +419,13 @@ func (mc *ManagedCommand) killGroupWithGrace(grace time.Duration) {
 
 	defer ticker.Stop()
 
-	for len(runningInGroup(mc.PID())) > 0 {
+	for running := runningInGroup(mc.PID()); len(running) > 0; {
 		select {
 		case <-ticker.C:
+			// Looking at every process of the host takes long if there are many.
+			if !slices.ContainsFunc(running, func(pid int) bool { return runsInGroup(pid, mc.PID()) }) {
+				running = runningInGroup(mc.PID())
+			}
 		case <-graceOver:
 			if err := mc.signalGroup(SignalKill); err != nil {
 				slog.Debug("error killing command group", "id", mc.id, "error", err)
@@ -815,10 +819,11 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 	mc.exitStatus = status
 	mc.exitErr = waitErr
 
-	if mc.holder == nil {
-		mc.rest = groupMembers(mc.PID())
-	} else {
-		mc.rest = mc.holder.rest
+	switch cmd := mc.cmd.(type) {
+	case *LocalRunningCommand:
+		mc.rest = mc.leftBy(cmd)
+	case *holderProcess:
+		mc.rest = cmd.rest
 	}
 
 	// A kill-policy command that exits with nobody attached has no one left
@@ -848,8 +853,8 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 	mc.reaped = true
 	mc.mu.Unlock()
 
-	// This gives the PID free, and with it the id of the process group. A command holder exits on it, so the command must
-	// be saved by now.
+	// This gives the PID free, and with it the id of the process group, unless leftBy did. A command holder exits on it, so
+	// the command must be saved by now.
 	mc.cmd.Release()
 }
 

@@ -41,11 +41,11 @@ type waitInfo struct {
 	_                       [80]byte
 }
 
+const processEnded = 5 // SZOMB in sys/proc.h
+
 // processGroupPIDs returns the PIDs of the running processes of a process group. A process that ended does not count,
 // also if nothing took its exit status yet.
 func processGroupPIDs(group int) []int {
-	const processEnded = 5 // SZOMB in sys/proc.h
-
 	infos, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", group)
 	if err != nil {
 		return nil
@@ -59,4 +59,11 @@ func processGroupPIDs(group int) []int {
 	}
 
 	return pids
+}
+
+// runsInGroup returns whether a process is in a process group and has not ended.
+func runsInGroup(pid, group int) bool {
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+
+	return err == nil && int(info.Eproc.Pgid) == group && info.Proc.P_stat != processEnded
 }
