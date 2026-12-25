@@ -208,7 +208,9 @@ func refreshPATHFromShellInit() {
 		return
 	}
 
-	script := fmt.Sprintf("%sprintf '%%s\\n' '%s'; printenv PATH; printf '%%s\\n' '%s'",
+	// If the daemon ends meanwhile, printing would send SIGPIPE. An interactive zsh then runs its exit hooks in the signal
+	// handler, and a command substitution in one of them hangs forever.
+	script := fmt.Sprintf("%strap '' PIPE; printf '%%s\\n' '%s'; printenv PATH; printf '%%s\\n' '%s'",
 		sourceProfile, freshPATHStartMarker, freshPATHEndMarker)
 
 	ctx, cancel := context.WithTimeout(context.Background(), freshPATHCaptureTimeout)
