@@ -29,7 +29,8 @@ type ConnectionManager struct {
 	//nolint:containedctx // self-owned
 	runCtx              context.Context
 	connections         map[string]*Connection
-	daemons             map[string]*remoteDaemon // keyed by "host::identity"
+	daemons             map[string]*remoteDaemon   // keyed by "host::identity"
+	removals            map[string]<-chan struct{} // by connection name, see waitForEarlierRemoval
 	runCtxCancel        func()
 	schemes             map[string]ConnectorFactory
 	connectionRootsPath string // global file mapping local roots to connection names
@@ -56,6 +57,7 @@ func NewConnectionManager(logLevel slog.Level) *ConnectionManager {
 		logLevel:            logLevel,
 		connections:         map[string]*Connection{},
 		daemons:             map[string]*remoteDaemon{},
+		removals:            map[string]<-chan struct{}{},
 		schemes:             map[string]ConnectorFactory{},
 		connectionRootsPath: rootsPath,
 		runCtx:              runCtx,
@@ -88,6 +90,10 @@ func (mgr *ConnectionManager) checkSameDestination(
 	_, resolves := scheme.(destinationResolver)
 
 	if resolves && mgr.requestedDestination(conn) == destURL.String() {
+		return nil
+	}
+
+	if requested, err := ParseDestination(mgr.requestedDestination(conn)); err == nil && sameContainer(requested, destURL) {
 		return nil
 	}
 
@@ -481,8 +487,13 @@ func (mgr *ConnectionManager) getOrCreateDaemon(
 
 // daemonKey returns a canonical key for a remote daemon based on the destination
 // URL and identity. Two connections to the same user@host with the same identity
-// share a daemon. The key normalizes away scheme differences and default ports.
+// share a daemon. The key normalizes away scheme differences and default ports. A container that
+// has no ID yet is not shared.
 func daemonKey(destURL *url.URL, identity string) string {
+	if destURL.Host == "" {
+		return destURL.String() + "::" + identity
+	}
+
 	user := ""
 	if destURL.User != nil {
 		user = destURL.User.Username()
@@ -750,7 +761,24 @@ func (mgr *ConnectionManager) Initialize(
 			return nil, conflictErr
 		}
 
+		// Joining would copy the files of one project into the container of another.
+		if root := existing.LocalRoot(); destURL.Scheme == dockerSchemeName && root != localRoot {
+			return nil, errors.WrapSuffix(errConflictingDestinationSameName, fmt.Sprintf(
+				"'%s' has a container for the local directory '%s'", name, root))
+		}
+
+		// The local daemon may have just started and not have connected it yet. The state has the error, if any.
+		if state, _ := existing.State(); state == ConnectionStateNew || state == ConnectionStateInitializing {
+			errors.Unchecked(mgr.Connect(ctx, existing, destURL, identity))
+		}
+
 		return mgr.Connection(name)
+	}
+
+	if destURL.Scheme == dockerSchemeName {
+		if waitErr := mgr.waitForEarlierRemoval(ctx, name); waitErr != nil {
+			return nil, waitErr
+		}
 	}
 
 	conn, err := mgr.Register(ctx, name, destURL, localRoot, remoteRoot, identity, background)
@@ -764,8 +792,11 @@ func (mgr *ConnectionManager) Initialize(
 		mgr.connMgrMu.Lock()
 		delete(mgr.connections, name)
 		mgr.publishConnectionsLocked()
-		mgr.releaseDaemon(conn.lockedDaemon())
+		remoteDone := mgr.releaseDaemon(conn)
 		mgr.connMgrMu.Unlock()
+
+		// The name of a container can be used again after this, also if it was an interrupt that failed the connect.
+		waitForRemoteRemoval(context.WithoutCancel(ctx), remoteDone)
 
 		return nil, err
 	}
@@ -1092,13 +1123,34 @@ func (mgr *ConnectionManager) startRemoving(ctx context.Context, name string) (<
 	mgr.writeConnectionRootsFile()
 
 	// Decrement daemon ref count and destroy if last connection.
-	return mgr.releaseDaemon(conn.lockedDaemon()), nil
+	return mgr.releaseDaemon(conn), nil
 }
 
-// releaseDaemon decrements a daemon's refCount and destroys it when it reaches zero. The returned channel is closed
-// once that is done, or if there is nothing to do. Must be called under connMgrMu.
-func (mgr *ConnectionManager) releaseDaemon(d *remoteDaemon) <-chan struct{} {
+// waitForEarlierRemoval waits until the remote is done with the last connection that had the name, which can take longer
+// than remoteRemovalWait. The new connection could not make its container before.
+func (mgr *ConnectionManager) waitForEarlierRemoval(ctx context.Context, name string) error {
+	mgr.connMgrMu.Lock()
+	remoteDone, ok := mgr.removals[name]
+	mgr.connMgrMu.Unlock()
+
+	if !ok {
+		return nil
+	}
+
+	select {
+	case <-remoteDone:
+		return nil
+	case <-ctx.Done():
+		return errors.Wrap(context.Cause(ctx))
+	}
+}
+
+// releaseDaemon decrements the refCount of the daemon of a removed connection and destroys it when it reaches zero. The
+// returned channel is closed once that is done, or if there is nothing to do. Must be called under connMgrMu.
+func (mgr *ConnectionManager) releaseDaemon(conn *Connection) <-chan struct{} {
+	d := conn.lockedDaemon()
 	done := make(chan struct{})
+	mgr.removals[conn.Name()] = done
 	d.refCount--
 
 	if d.refCount > 0 {

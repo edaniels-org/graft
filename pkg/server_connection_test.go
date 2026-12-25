@@ -730,6 +730,50 @@ func TestDisconnectWaitsForRemoval(t *testing.T) {
 	}
 }
 
+func TestConnectWaitsForSlowRemovalOfEarlierContainer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, _ := newTestLocalServer(t, &RootConfig{})
+		srv.connMgr.RegisterConnectorFactory(dockerSchemeName, &fakeConnectorFactory{
+			connector: &mockReconnectConnector{destination: "docker://new", connectOK: true, oneShotOut: "/home/test"},
+		})
+
+		daemon := newTestDaemon(t, slowRemovalConnector{&mockReconnectConnector{}, 3 * remoteRemovalWait})
+		daemon.refCount = 1
+		_, err := srv.connMgr.createConnection("box", "", "", daemon, false)
+		test.That(t, err, test.ShouldBeNil)
+
+		start := time.Now()
+		_, err = srv.RemoveConnection(t.Context(), &graftv1.RemoveConnectionRequest{Name: "box"})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, time.Since(start), test.ShouldEqual, remoteRemovalWait)
+
+		_, err = srv.InitializeContainerConnection(t.Context(),
+			&graftv1.InitializeContainerConnectionRequest{Name: "box", ImageTag: "some-image"})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, time.Since(start), test.ShouldBeGreaterThanOrEqualTo, 3*remoteRemovalWait)
+	})
+}
+
+// The name is not taken on an SSH host, and a connection to one that is gone can take very long to close.
+func TestConnectToHostDoesNotWaitForEarlierRemoval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, _ := newTestLocalServer(t, &RootConfig{})
+		srv.connMgr.RegisterConnectorFactory(sshSchemeName, &aliasConnectorFactory{})
+
+		daemon := newTestDaemon(t, slowRemovalConnector{&mockReconnectConnector{}, time.Hour})
+		daemon.refCount = 1
+		_, err := srv.connMgr.createConnection("dev", "", "", daemon, false)
+		test.That(t, err, test.ShouldBeNil)
+
+		start := time.Now()
+		_, err = srv.RemoveConnection(t.Context(), &graftv1.RemoveConnectionRequest{Name: "dev"})
+		test.That(t, err, test.ShouldBeNil)
+		_, err = srv.InitializeSSHConnection(t.Context(), &graftv1.InitializeSSHConnectionRequest{Name: "dev", Destination: "host"})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, time.Since(start), test.ShouldBeLessThan, time.Minute)
+	})
+}
+
 func TestStopEndsHangingConnect(t *testing.T) {
 	srv, _ := newTestLocalServer(t, &RootConfig{})
 

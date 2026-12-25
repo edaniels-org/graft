@@ -374,6 +374,8 @@ type savedConnection struct {
 // forwarded command for a local one. It connects none of them, which is up to connectSavedConnections. It logs and
 // skips the ones that are not valid.
 func (srv *Server) registerSavedConnections(ctx context.Context) []savedConnection {
+	srv.saveCreationIDs()
+
 	connConfigs := srv.connectionConfigsSnapshot()
 	saved := make([]savedConnection, 0, len(connConfigs))
 
@@ -517,6 +519,27 @@ func (srv *Server) applyConnectionSpec(ctx context.Context, conn *Connection, co
 	srv.reconcileSyncs(ctx, conn, conf)
 	srv.reconcilePortForwards(ctx, conn, conf)
 	srv.reconcileAgentForward(conn, conf)
+}
+
+// saveCreationIDs saves a creation ID for each docker connection that has none, for the containers it makes from now on.
+func (srv *Server) saveCreationIDs() {
+	srv.serverMu.Lock()
+	defer srv.serverMu.Unlock()
+
+	changed := false
+
+	for idx := range srv.rootConfig.Connections {
+		conf := &srv.rootConfig.Connections[idx]
+
+		if destination, err := withCreationID(conf.Destination); err == nil && destination != conf.Destination {
+			conf.Destination = destination
+			changed = true
+		}
+	}
+
+	if changed {
+		srv.persistConfig()
+	}
 }
 
 // saveReplacedContainer saves the destination of a docker connection whose container was gone, so that graft made
@@ -824,14 +847,18 @@ func computeMissingEnvForward(desired, active []string) []string {
 }
 
 // saveNewConnection adds a connection to the config and persists it. Connecting again under the same name keeps
-// what is saved. Must be called with serverMu held.
-func (srv *Server) saveNewConnection(conf ConnectionConfig) {
+// what is saved. It returns whether the connection is new. Must be called with serverMu held.
+func (srv *Server) saveNewConnection(conf ConnectionConfig) bool {
 	isSaved := func(saved ConnectionConfig) bool { return saved.Name == conf.Name }
-	if !slices.ContainsFunc(srv.rootConfig.Connections, isSaved) {
+
+	added := !slices.ContainsFunc(srv.rootConfig.Connections, isSaved)
+	if added {
 		srv.rootConfig.Connections = append(srv.rootConfig.Connections, conf)
 	}
 
 	srv.persistConfig()
+
+	return added
 }
 
 func (srv *Server) persistConfig() {

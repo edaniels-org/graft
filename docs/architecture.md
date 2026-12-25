@@ -135,6 +135,10 @@ Multiple connections to the same host share a single remote daemon via reference
 
 SSH connections share only while the ssh config gives their destinations the same host, user and settings, since the settings decide which host keys are trusted. The config is read again before each attempt to connect. If it then differs between the connections, the attempt is refused, and `graft daemon restart` connects each with its own settings.
 
+### Containers
+
+`DockerConnector` finds its container by the ID in the saved destination, and makes a new one if that is gone. The daemon can end after it made a container and before it saved the ID. So a random creation ID is saved with the connection before there is any container, as `creation` in the destination, and each container of the connection gets it as the label `graft.creation`. If the name is taken, the connector uses that container only if it has the creation ID of the connection and its image does not, since an image made with `docker commit` hands the label down. The creation ID is forgotten with the connection.
+
 ### Configuration
 
 Connections are persisted in `~/.config/graft/local/config.yml`:
@@ -287,7 +291,7 @@ A halt lasts until `graft sync`, also across a lost connection, but it is not sa
 The history is discarded in these cases, and the session then syncs as if for the first time, without a halt:
 
 - `graft sync --discard-history`.
-- Graft has just made the container of a connection. `ConnectionManager.discardSyncHistories` terminates its sessions before the remote daemon is installed, so no session with a history ever sees the new container, and nothing about it has to be remembered for later. An empty directory is no such proof, since a disk that is not mounted looks the same.
+- Graft has just made the container of a connection, or found the one that it made before it was killed. `ConnectionManager.discardSyncHistories` terminates its sessions before the remote daemon is installed, so no session with a history ever sees the new container, and nothing about it has to be remembered for later. An empty directory is no such proof, since a disk that is not mounted looks the same.
 - The ignore rules or the file modes differ from those of the session when graft establishes the sync. The rules come from `.gitignore` and `syncInclude`, so a `.gitignore` that changed since graft last connected is enough. Mutagen can not change the configuration of a session, so `establishSession` makes a new one.
 - The sync is no longer in the config, for example after `graft disconnect`. `reapOrphanSyncs` terminates its session within about 30 seconds while any connection is up. If the connection is made again before that, the history is kept.
 

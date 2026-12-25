@@ -17,12 +17,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/moby/moby/client"
 	"go.viam.com/test"
 
 	"github.com/edaniels/graft/errors"
+	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
 func TestNewDockerClientHost(t *testing.T) {
@@ -68,6 +70,12 @@ func TestNewDockerClientHost(t *testing.T) {
 	}
 }
 
+// hangingResponse is the response of an engine that does not answer a request.
+const hangingResponse = "hang"
+
+// createdLate is the response of an engine that takes a while to create a container.
+const createdLate = `late {"Id": "abc123"}`
+
 // serveDockerEngine serves a docker engine without images on a new unix socket, and names the socket in
 // DOCKER_HOST. The responses, by request, replace or add to those that create and start the container abc123.
 // The returned func returns the requests so far.
@@ -92,6 +100,11 @@ func serveDockerEngine(t *testing.T, responses map[string]string) func() []strin
 		_, path, _ := strings.Cut(strings.TrimPrefix(req.URL.Path, "/"), "/")
 		request := req.Method + " /" + path
 
+		// A removal takes long enough to notice who does not wait for it.
+		if req.Method == http.MethodDelete {
+			<-time.After(50 * time.Millisecond)
+		}
+
 		requestsMu.Lock()
 
 		requests = append(requests, request)
@@ -103,6 +116,17 @@ func serveDockerEngine(t *testing.T, responses map[string]string) func() []strin
 			http.Error(w, `{"message": "no response for `+request+`"}`, http.StatusNotFound)
 
 			return
+		}
+
+		if response == hangingResponse {
+			<-req.Context().Done()
+
+			return
+		}
+
+		response, late := strings.CutPrefix(response, "late ")
+		if late {
+			<-time.After(200 * time.Millisecond)
 		}
 
 		// A response such as "409 name in use" is an error.
@@ -164,6 +188,7 @@ func TestDockerConnectorDestinationWhileInitializing(t *testing.T) {
 		case err := <-initErr:
 			test.That(t, err, test.ShouldBeNil)
 			test.That(t, connector.Destination(), test.ShouldEqual, "docker://abc123?imageTag=some-image")
+			test.That(t, connector.SafeDestination(), test.ShouldEqual, "docker://abc123?imageTag=some-image")
 
 			return
 		default:
@@ -203,7 +228,7 @@ func TestDockerConnectorStartsEngine(t *testing.T) {
 	_, err := connector.RunOneShotCommand(t.Context(), "true")
 	test.That(t, err, test.ShouldNotBeNil)
 	test.That(t, connector.Close(), test.ShouldBeNil)
-	test.That(t, connector.DeinitializeRemote(t.Context()), test.ShouldBeNil)
+	test.That(t, connector.DeinitializeRemote(t.Context()), test.ShouldNotBeNil)
 	test.That(t, starts, test.ShouldEqual, 0)
 
 	_, err = connector.InitializeRemote(t.Context())
@@ -246,7 +271,7 @@ func TestDockerConnectorInitializeFailure(t *testing.T) {
 				"POST /containers/create":         "409 name in use",
 				"GET /containers/some-image/json": `{"Id": "abc123", "Config": {"Labels": {}}}`,
 			},
-			wantErr: "409 name in use",
+			wantErr: "is already in use by a container that graft did not make",
 		},
 		"saved container can not be inspected": {
 			containerID: "abc123",
@@ -272,4 +297,224 @@ func TestDockerConnectorInitializeFailure(t *testing.T) {
 			test.That(t, slices.Contains(requests(), removal), test.ShouldEqual, tc.wantRemoved)
 		})
 	}
+}
+
+// newTestContainerServer returns a local server with the saved connection box, if destination is not empty. Its docker
+// engine is that of serveDockerEngine.
+func newTestContainerServer(t *testing.T, destination string) (*Server, string) {
+	t.Helper()
+
+	config := &RootConfig{}
+	if destination != "" {
+		config.Connections = []ConnectionConfig{{Name: "box", Destination: destination}}
+	}
+
+	srv, configPath := newTestLocalServer(t, config)
+	srv.connMgr.RegisterConnectorFactory(dockerSchemeName, &dockerConnectorFactory{newDockerEngine(startNoDockerEngine)})
+
+	return srv, configPath
+}
+
+func TestContainerWithNameOfConnection(t *testing.T) {
+	const (
+		saved   = "docker:///?containerName=box&creation=ours&imageTag=some-image"
+		wantErr = "'box' is already in use by a container that graft did not make for this connection"
+	)
+
+	for name, tc := range map[string]struct {
+		saved      string // destination of the connection
+		label      string // creation ID on the container
+		imageLabel string // creation ID on its image
+		wantErr    string
+	}{
+		"made for this connection":                     {saved: saved, label: "ours"},
+		"made for this connection, after a gone one":   {saved: strings.Replace(saved, "///", "//gone", 1), label: "ours"},
+		"from an image that was made of the container": {saved: saved, label: "ours", imageLabel: "ours", wantErr: wantErr},
+		"made for another connection":                  {saved: saved, label: "theirs", wantErr: wantErr},
+		"not made by graft":                            {saved: saved, wantErr: wantErr},
+		"connection of an older version":               {saved: "docker://gone?containerName=box&imageTag=some-image", wantErr: wantErr},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requests := serveDockerEngine(t, map[string]string{
+				"POST /containers/create": "409 name in use",
+				"GET /containers/box/json": fmt.Sprintf(
+					`{"Id": "abc123", "Image": "base", "Config": {"Labels": {"graft.creation": %q}}}`, tc.label),
+				"GET /images/base/json":       fmt.Sprintf(`{"Config": {"Labels": {"graft.creation": %q}}}`, tc.imageLabel),
+				"GET /containers/abc123/json": `{"Id": "abc123", "State": {"Running": false}}`,
+			})
+			srv, configPath := newTestContainerServer(t, tc.saved)
+			conn := srv.registerSavedConnections(t.Context())[0]
+
+			if !strings.Contains(tc.saved, creationIDParam) {
+				var config RootConfig
+				test.That(t, config.Reload(configPath), test.ShouldBeNil)
+				test.That(t, config.Connections[0].Destination, test.ShouldContainSubstring, creationIDParam+"=")
+			}
+
+			// A container that is gone is only replaced by the next attempt.
+			for range 2 {
+				test.That(t, srv.connMgr.Connect(t.Context(), conn.conn, conn.destURL, ""), test.ShouldNotBeNil)
+			}
+
+			_, reason := conn.conn.State()
+			started := slices.Contains(requests(), "POST /containers/abc123/start")
+
+			if tc.wantErr == "" {
+				test.That(t, started, test.ShouldBeTrue)
+				test.That(t, conn.conn.lockedDaemon().SafeDestination(), test.ShouldEqual,
+					"docker://abc123?containerName=box&imageTag=some-image")
+			} else {
+				test.That(t, started, test.ShouldBeFalse)
+				test.That(t, reason, test.ShouldContainSubstring, tc.wantErr)
+			}
+
+			test.That(t, slices.Contains(requests(), "DELETE /containers/abc123"), test.ShouldBeFalse)
+
+			// Disconnecting removes only the container of this connection.
+			test.That(t, srv.connMgr.Remove(t.Context(), "box"), test.ShouldBeNil)
+			test.That(t, slices.Contains(requests(), "DELETE /containers/abc123"), test.ShouldEqual, tc.wantErr == "")
+		})
+	}
+}
+
+// Whatever graft knows about a container when it is killed has to be saved before the container exists.
+func TestUnfinishedContainerConnection(t *testing.T) {
+	const (
+		create = "POST /containers/create"
+		exec   = "POST /containers/abc123/exec"
+	)
+
+	byInterrupt := func(_ *testing.T, _ *Server, interrupt, _ func()) { interrupt() }
+	byStop := func(_ *testing.T, _ *Server, _, stop func()) { stop() }
+
+	for name, tc := range map[string]struct {
+		during      string // request to the engine
+		response    string
+		end         func(t *testing.T, srv *Server, interrupt, stop func())
+		wantRemoved bool
+		wantSaved   int
+	}{
+		"interrupt":                   {during: exec, response: hangingResponse, end: byInterrupt, wantRemoved: true},
+		"interrupt before it is made": {during: create, response: createdLate, end: byInterrupt, wantRemoved: true},
+		// The next daemon goes on with the container.
+		"stop":                   {during: exec, response: hangingResponse, end: byStop, wantRemoved: true, wantSaved: 1},
+		"stop before it is made": {during: create, response: hangingResponse, end: byStop, wantSaved: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requests := serveDockerEngine(t, map[string]string{tc.during: tc.response})
+			srv, configPath := newTestContainerServer(t, "")
+			srv.rootConfig.Connections = []ConnectionConfig{{Name: "another", Destination: "unknown://host"}}
+			runCtx, stopWithCause := context.WithCancelCause(t.Context())
+			stop := func() { stopWithCause(ErrShuttingDown) }
+			ctx, interrupt := context.WithCancel(t.Context())
+			connected := make(chan error, 1)
+
+			t.Cleanup(interrupt)
+			t.Cleanup(srv.Close)
+			t.Cleanup(stop)
+			test.That(t, srv.Run(runCtx), test.ShouldBeNil)
+
+			go func() {
+				_, err := srv.InitializeContainerConnection(ctx,
+					&graftv1.InitializeContainerConnectionRequest{Name: "box", ImageTag: "some-image"})
+				connected <- err
+			}()
+
+			test.That(t, waitFor(t, func() bool { return slices.Contains(requests(), tc.during) }), test.ShouldBeNil)
+
+			var saved RootConfig
+			test.That(t, saved.Reload(configPath), test.ShouldBeNil)
+			test.That(t, saved.Connections, test.ShouldHaveLength, 2)
+
+			destURL, err := ParseDestination(saved.Connections[1].Destination)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, destURL.Scheme, test.ShouldEqual, dockerSchemeName)
+			test.That(t, destURL.Query().Get(creationIDParam), test.ShouldNotBeEmpty)
+
+			tc.end(t, srv, interrupt, stop)
+
+			select {
+			case err := <-connected:
+				test.That(t, err, test.ShouldNotBeNil)
+			case <-time.After(5 * time.Second):
+				test.That(t, "still connecting", test.ShouldBeEmpty)
+			}
+
+			test.That(t, slices.Contains(requests(), "DELETE /containers/abc123"), test.ShouldEqual, tc.wantRemoved)
+			test.That(t, saved.Reload(configPath), test.ShouldBeNil)
+			test.That(t, saved.Connections[0].Destination, test.ShouldEqual, "unknown://host")
+			test.That(t, saved.Connections, test.ShouldHaveLength, 1+tc.wantSaved)
+		})
+	}
+}
+
+func TestEngineHasLimitedTimeToAnswerAfterInterrupt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, interrupt := context.WithCancel(t.Context())
+		createCtx, cancel := contextToCreateContainer(ctx)
+
+		defer cancel()
+
+		start := time.Now()
+
+		interrupt()
+		<-createCtx.Done()
+		test.That(t, time.Since(start), test.ShouldEqual, remoteRemovalWait)
+	})
+}
+
+// Someone whose connect was cut off runs it again, while the new daemon already goes on with the saved connections.
+func TestConnectAgainWhileContainerConnectionStarts(t *testing.T) {
+	const query = "&creation=ours&imageTag=some-image"
+
+	srv, _ := newTestLocalServer(t, &RootConfig{Connections: []ConnectionConfig{
+		{Name: "box", Destination: "docker:///?containerName=box" + query},
+		{Name: "other", Destination: "docker:///?containerName=other" + query},
+	}})
+	srv.connMgr.RegisterConnectorFactory(dockerSchemeName, connectorFactoryFunc(
+		func(_ context.Context, destURL *url.URL, _ string) (RemoteConnector, error) {
+			destination := "docker://" + destURL.Query().Get("containerName")
+
+			return &mockReconnectConnector{destination: destination, connectOK: true, oneShotOut: "/home/test"}, nil
+		}))
+
+	saved := srv.registerSavedConnections(t.Context())
+	test.That(t, saved[0].conn.lockedDaemon(), test.ShouldNotEqual, saved[1].conn.lockedDaemon())
+
+	_, err := srv.InitializeContainerConnection(t.Context(),
+		&graftv1.InitializeContainerConnectionRequest{Name: "box", ImageTag: "some-image"})
+	test.That(t, err, test.ShouldBeNil)
+
+	_, err = srv.InitializeContainerConnection(t.Context(),
+		&graftv1.InitializeContainerConnectionRequest{Name: "box", ImageTag: "another-image"})
+	test.That(t, errors.Is(err, errConflictingDestinationSameName), test.ShouldBeTrue)
+
+	// A container gets the files of one project only.
+	_, err = srv.InitializeContainerConnection(t.Context(),
+		&graftv1.InitializeContainerConnectionRequest{Name: "box", ImageTag: "some-image", LocalRoot: "/work/another"})
+	test.That(t, errors.Is(err, errConflictingDestinationSameName), test.ShouldBeTrue)
+}
+
+// A container can be removed outside graft, also while graft is connected to it.
+func TestRemovedContainerIsReplacedOnce(t *testing.T) {
+	serveDockerEngine(t, map[string]string{"GET /containers/abc123/json": `{"Id": "abc123", "State": {"Running": true}}`})
+
+	daemon := newRemoteDaemon(newTestDockerConnector(t, newDockerEngine(startNoDockerEngine), "gone"), slog.LevelDebug)
+	replaced := 0
+	daemon.afterNewContainer = func(context.Context) error {
+		replaced++
+
+		return nil
+	}
+
+	_, err := daemon.initializeRemote(t.Context())
+	test.That(t, err, test.ShouldNotBeNil)
+
+	for range 2 {
+		_, err = daemon.initializeRemote(t.Context())
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, replaced, test.ShouldEqual, 1)
+	}
+
+	test.That(t, daemon.Destination(), test.ShouldStartWith, "docker://abc123?")
 }

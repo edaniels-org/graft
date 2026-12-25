@@ -3,6 +3,7 @@ package graft
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -370,13 +371,12 @@ func (srv *Server) InitializeContainerConnection(
 		return nil, err
 	}
 
-	// Host is the container id, to be filled in later
-	var destURL url.URL
-
-	destURL.Scheme = dockerSchemeName
+	// Host is the container id, to be filled in later. Without a path, the string of the URL has no slashes until then.
+	destURL := url.URL{Scheme: dockerSchemeName, Path: "/"}
 	query := destURL.Query()
 	query.Add("containerName", name)
 	query.Add("imageTag", req.GetImageTag())
+	query.Add(creationIDParam, rand.Text())
 	destURL.RawQuery = query.Encode()
 
 	slog.InfoContext(ctx, "InitializeContainerConnection",
@@ -389,22 +389,44 @@ func (srv *Server) InitializeContainerConnection(
 
 	background := req.GetBackground()
 
+	// This comes before the container, so that graft still finds that if it is killed before it knows the ID.
+	added := srv.saveNewConnection(ConnectionConfig{
+		Name:        name,
+		Destination: destURL.String(),
+		LocalRoot:   localRoot,
+		RemoteRoot:  remoteRoot,
+		Background:  background,
+	})
+
 	conn, err := srv.connMgr.Initialize(ctx, name, &destURL, localRoot, remoteRoot, srv.identity, background,
 		announcedSyncFromRequest(req.GetWillSync(), localRoot, req.GetSyncSourceDir()))
+	if added {
+		srv.finishNewContainerConnection(name, conn)
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
-	// The destination has the id of the new container by now.
-	srv.saveNewConnection(ConnectionConfig{
-		Name:        conn.Name(),
-		Destination: conn.lockedDaemon().Destination(),
-		LocalRoot:   localRoot,
-		RemoteRoot:  conn.RemoteRoot(),
-		Background:  background,
-	})
-
 	return &graftv1.InitializeContainerConnectionResponse{Name: conn.Name()}, nil
+}
+
+// finishNewContainerConnection saves what connecting found out about a connection that was saved before, or forgets the
+// connection if conn is nil because it failed. If it failed because the server stops, the container may still be there, so
+// the connection stays saved and the next daemon goes on with it. Must be called with serverMu held.
+func (srv *Server) finishNewContainerConnection(name string, conn *Connection) {
+	idx := slices.IndexFunc(srv.rootConfig.Connections, func(saved ConnectionConfig) bool { return saved.Name == name })
+	stopping := srv.runCtx != nil && srv.runCtx.Err() != nil
+
+	switch {
+	case conn != nil:
+		srv.rootConfig.Connections[idx].Destination = conn.lockedDaemon().Destination()
+		srv.rootConfig.Connections[idx].RemoteRoot = conn.RemoteRoot()
+	case !stopping:
+		srv.rootConfig.Connections = slices.Delete(srv.rootConfig.Connections, idx, idx+1)
+	}
+
+	srv.persistConfig()
 }
 
 // RemoveConnection tears down the specified connection.
