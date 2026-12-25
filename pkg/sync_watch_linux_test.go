@@ -11,7 +11,10 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/mutagen-io/mutagen/pkg/filesystem"
 	"github.com/mutagen-io/mutagen/pkg/filesystem/watching"
+	"github.com/mutagen-io/mutagen/pkg/selection"
+	"github.com/mutagen-io/mutagen/pkg/synchronization"
 	"go.viam.com/test"
 	"golang.org/x/sys/unix"
 
@@ -318,15 +321,17 @@ func TestWatcherDoesNotFollowLinks(t *testing.T) {
 	test.That(t, reported["a/x/f"], test.ShouldBeFalse)
 }
 
-// TestWatcherReachesLongPaths has a directory whose path is longer than the kernel accepts in one piece.
-func TestWatcherReachesLongPaths(t *testing.T) {
-	dir := t.TempDir()
+// makeLongPath makes nested directories in dir until their path below it has more than length bytes. It returns the last one
+// and its path, with a slash at the end.
+func makeLongPath(t *testing.T, dir string, length int) (*os.Root, string) {
+	t.Helper()
+
 	path := ""
 
 	deepest, err := os.OpenRoot(dir)
 	test.That(t, err, test.ShouldBeNil)
 
-	for name := strings.Repeat("d", unix.NAME_MAX); len(path) <= unix.PathMax; path += name + "/" {
+	for name := strings.Repeat("d", 20); len(path) <= length; path += name + "/" {
 		test.That(t, deepest.Mkdir(name, 0o700), test.ShouldBeNil)
 
 		parent := deepest
@@ -335,7 +340,81 @@ func TestWatcherReachesLongPaths(t *testing.T) {
 		test.That(t, parent.Close(), test.ShouldBeNil)
 	}
 
-	defer deepest.Close()
+	t.Cleanup(func() { deepest.Close() })
+
+	return deepest, path
+}
+
+// TestSyncStopsAtTooLongPath renames a directory so that the path of one below it gets too long. The other side must keep its
+// files, and the sync must go on once the path is shorter.
+func TestSyncStopsAtTooLongPath(t *testing.T) {
+	for name, isLocal := range map[string]bool{"local side": true, "remote side": false} {
+		t.Run(name, func(t *testing.T) {
+			st := newSyncTest(t, map[string]string{"a": "1"})
+			dir, other := st.localDir, st.remoteDir
+
+			if !isLocal {
+				dir, other = other, dir
+			}
+
+			deepest, path := makeLongPath(t, dir, filesystem.MaximumPathLength-100)
+			test.That(t, deepest.WriteFile("f", []byte("1"), 0o600), test.ShouldBeNil)
+
+			top, below, _ := strings.Cut(path, "/")
+
+			otherRoot, err := os.OpenRoot(other)
+			test.That(t, err, test.ShouldBeNil)
+
+			defer otherRoot.Close()
+
+			waitForDeepFile := func(top string) {
+				test.That(t, waitFor(t, func() bool {
+					content, err := otherRoot.ReadFile(top + "/" + below + "f")
+
+					return err == nil && string(content) == "1"
+				}), test.ShouldBeNil)
+			}
+			waitForDeepFile(top)
+
+			longer, shorter := strings.Repeat("e", unix.NAME_MAX), "s"
+			test.That(t, os.Rename(filepath.Join(dir, top), filepath.Join(dir, longer)), test.ShouldBeNil)
+			test.That(t, waitFor(t, func() bool {
+				_, states, err := st.srv.synchronizationManager.List(t.Context(), &selection.Selection{All: true}, 0)
+				test.That(t, err, test.ShouldBeNil)
+
+				return states[0].GetStatus() == synchronization.Status_WaitingForRescan &&
+					strings.Contains(states[0].GetLastError(), "longer than 4096 bytes, shorten or remove it: eee")
+			}), test.ShouldBeNil)
+
+			waitForDeepFile(top)
+			writeFiles(t, other, map[string]string{"a": "2"})
+
+			test.That(t, os.Rename(filepath.Join(dir, longer), filepath.Join(dir, shorter)), test.ShouldBeNil)
+			waitForDeepFile(shorter)
+			test.That(t, waitFor(t, func() bool { return readFiles(t, dir)["a"] == "2" }), test.ShouldBeNil)
+		})
+	}
+}
+
+// TestWatcherLeavesOutTooLongPaths edits a file in a directory with a too long path, and then another one.
+func TestWatcherLeavesOutTooLongPaths(t *testing.T) {
+	dir := t.TempDir()
+	deepest, _ := makeLongPath(t, dir, filesystem.MaximumPathLength)
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	test.That(t, deepest.WriteFile("f", nil, 0o600), test.ShouldBeNil)
+	writeFiles(t, dir, map[string]string{"a": "1"})
+	test.That(t, <-watcher.Events(), test.ShouldEqual, "a")
+}
+
+// TestWatcherReachesLongPaths has a directory whose whole path is longer than the kernel accepts in one piece.
+func TestWatcherReachesLongPaths(t *testing.T) {
+	dir := t.TempDir()
+	deepest, path := makeLongPath(t, dir, unix.PathMax-len(dir))
 
 	watcher, err := watching.NewRecursiveWatcher(dir)
 	test.That(t, err, test.ShouldBeNil)
