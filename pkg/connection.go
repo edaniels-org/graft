@@ -248,7 +248,7 @@ func (conn *Connection) RunCommand(
 
 	runningCmd := newResumableRemoteRunningCommand(
 		ctx, runClient, started.Started.GetAcceptsStdinEof(), commandID, conn.Name(), conn.reattachFunc(commandID), 0, 0,
-		conn.deliberateDetachFunc(commandID, persistence),
+		conn.deliberateDetachFunc(commandID, persistence), started.Started.GetStdinOffset(),
 	)
 	runningCmd.name = started.Started.GetName()
 
@@ -357,7 +357,7 @@ func (conn *Connection) AttachCommand(
 	runningCmd := newResumableRemoteRunningCommand(
 		ctx, runClient, attached.GetAcceptsStdinEof(), commandID, conn.Name(), conn.reattachFunc(commandID),
 		attached.GetStdoutReplayOffset(), attached.GetStderrReplayOffset(),
-		conn.deliberateDetachFunc(commandID, attached.GetPersistence()),
+		conn.deliberateDetachFunc(commandID, attached.GetPersistence()), attached.GetStdinOffset(),
 	)
 
 	return runningCmd, attached, nil

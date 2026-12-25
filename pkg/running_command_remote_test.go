@@ -174,7 +174,7 @@ func TestRemoteRunningCommandResumeReplaysFromOffsets(t *testing.T) {
 		}, nil
 	}
 
-	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
+	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 	stdout := collectStdout(rc)
 	stderr := make(chan string, 1)
 
@@ -227,7 +227,7 @@ func TestRemoteRunningCommandDoesNotResumeInALoop(t *testing.T) {
 			return newBrokenStream(), &graftv1.CommandAttached{Running: true}, nil
 		}
 
-		rc := newResumableRemoteRunningCommand(streamCtx, newBrokenStream(), true, "cmd1", "conn1", reattach, 0, 0, nil)
+		rc := newResumableRemoteRunningCommand(streamCtx, newBrokenStream(), true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 		_, waitErr := rc.Wait()
 		test.That(t, waitErr, test.ShouldNotBeNil)
 		test.That(t, attached, test.ShouldEqual, 5)
@@ -243,7 +243,7 @@ func TestRemoteRunningCommandNotFoundEndsCommand(t *testing.T) {
 		return nil, nil, status.Error(codes.NotFound, "gone")
 	}
 
-	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
+	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 
 	stream1.recvCh <- fakeRecvItem{err: status.Error(codes.NotFound, "no such command")}
 
@@ -263,7 +263,7 @@ func TestRemoteRunningCommandNoResumeAfterConsumerGone(t *testing.T) {
 		return nil, nil, status.Error(codes.NotFound, "gone")
 	}
 
-	rc := newResumableRemoteRunningCommand(streamCtx, stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
+	rc := newResumableRemoteRunningCommand(streamCtx, stream1, true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 
 	// The consumer goes away first; the subsequent stream error is a
 	// deliberate disconnect, not something to resume from.
@@ -305,7 +305,7 @@ func TestRemoteRunningCommandStdinRetriedAfterResume(t *testing.T) {
 		}, nil
 	}
 
-	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
+	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 
 	go func() {
 		//nolint:errcheck // the write only completes once the pipe is consumed
@@ -356,7 +356,7 @@ func TestRemoteRunningCommandQueuesOOBDuringGap(t *testing.T) {
 		}, nil
 	}
 
-	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
+	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 
 	// The transport is down: the signal cannot be delivered now but must not
 	// error; it is queued for the next attach.
@@ -426,7 +426,7 @@ func TestRemoteRunningCommandStdinEOFAcrossResume(t *testing.T) {
 			rc := newResumableRemoteRunningCommand(t.Context(), stream1, tc.acceptsBefore, "cmd1", "conn1",
 				func(context.Context, uint64, uint64) (runCommandStreamClient, *graftv1.CommandAttached, error) {
 					return stream2, &graftv1.CommandAttached{Running: true, AcceptsStdinEof: tc.acceptsAfter}, nil
-				}, 0, 0, nil)
+				}, 0, 0, nil, 0)
 
 			if !tc.closeAfterResume {
 				test.That(t, rc.Stdin().Close(), test.ShouldBeNil)
@@ -467,7 +467,7 @@ func TestRemoteRunningCommandConsumerGoneUnblocksPipeWrites(t *testing.T) {
 		return nil, nil, status.Error(codes.NotFound, "gone")
 	}
 
-	rc := newResumableRemoteRunningCommand(streamCtx, stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
+	rc := newResumableRemoteRunningCommand(streamCtx, stream1, true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 
 	// Output arrives but nobody ever reads rc.Stdout(): process() blocks in
 	// the pipe write.
@@ -491,7 +491,7 @@ func TestRemoteRunningCommandDeliberateDetachHook(t *testing.T) {
 
 	detached := make(chan struct{})
 	rc := newResumableRemoteRunningCommand(streamCtx, stream1, true, "cmd1", "conn1", reattach, 0, 0,
-		func() { close(detached) })
+		func() { close(detached) }, 0)
 
 	// The consumer leaves on purpose: the hook must fire so the daemon can
 	// clean up a kill-policy command immediately.
@@ -526,7 +526,7 @@ func TestRemoteRunningCommandDeliberateDetachOrTakenOver(t *testing.T) {
 			rc := newResumableRemoteRunningCommand(ctx, stream, true, "cmd1", "conn1",
 				func(context.Context, uint64, uint64) (runCommandStreamClient, *graftv1.CommandAttached, error) {
 					return nil, nil, status.Error(codes.NotFound, "gone")
-				}, 0, 0, func() { close(detached) })
+				}, 0, 0, func() { close(detached) }, 0)
 
 			_, waitErr := rc.Wait()
 
@@ -556,7 +556,7 @@ func TestRemoteRunningCommandDeliberateDetachHookNotFiredOnExit(t *testing.T) {
 		func(context.Context, uint64, uint64) (runCommandStreamClient, *graftv1.CommandAttached, error) {
 			return nil, nil, status.Error(codes.NotFound, "gone")
 		}, 0, 0,
-		func() { hookFired <- struct{}{} })
+		func() { hookFired <- struct{}{} }, 0)
 
 	stream1.recvCh <- exitResp(0)
 
@@ -585,7 +585,7 @@ func TestRemoteRunningCommandSendsConsumptionAcks(t *testing.T) {
 		return nil, nil, status.Error(codes.NotFound, "gone")
 	}
 
-	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil)
+	rc := newResumableRemoteRunningCommand(t.Context(), stream1, true, "cmd1", "conn1", reattach, 0, 0, nil, 0)
 	stdout := collectStdout(rc)
 
 	// Deliver just over the ack threshold; consumption must be confirmed back

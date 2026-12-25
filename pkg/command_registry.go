@@ -129,7 +129,8 @@ type ManagedCommandSpec struct {
 // commandAttachment identifies one client attached to a managed command. A
 // newer attachment steals the command; the old holder observes Canceled.
 type commandAttachment struct {
-	canceled chan struct{}
+	canceled    chan struct{}
+	stdinOffset uint64 // see CommandAttached.stdin_offset
 }
 
 // Canceled is closed when a newer attachment has taken over the command.
@@ -168,6 +169,7 @@ type ManagedCommand struct {
 	holder     *holderProcess // the command's holder connection, nil for a command the daemon spawned itself
 	stdoutRing *outputRing
 	stderrRing *outputRing
+	stdin      *commandStdin // nil for a command with a pty, whose stdin clients write to directly
 
 	reg     *CommandRegistry
 	drainWg sync.WaitGroup
@@ -216,6 +218,12 @@ func (mc *ManagedCommand) currentPersistence() commandPersistence {
 // commands hold stdin open so a later attachment can still provide input.
 func (mc *ManagedCommand) CloseStdinFromClient() error {
 	if mc.currentPersistence() != persistenceKill {
+		return nil
+	}
+
+	if mc.stdin != nil {
+		mc.stdin.ring.Close()
+
 		return nil
 	}
 
@@ -346,6 +354,10 @@ func (mc *ManagedCommand) attach() *commandAttachment {
 	}
 
 	mc.current = &commandAttachment{canceled: make(chan struct{})}
+
+	if mc.stdin != nil {
+		mc.current.stdinOffset = mc.stdin.ring.EndOffset()
+	}
 
 	return mc.current
 }
@@ -561,7 +573,13 @@ func (reg *CommandRegistry) newManagedCommand(
 		stderrCapacity = defaultOutputRingCapacity
 	}
 
+	var stdin *commandStdin
+	if !spec.Pty {
+		stdin = newCommandStdin(proc.Stdin())
+	}
+
 	return &ManagedCommand{
+		stdin:       stdin,
 		name:        spec.Name,
 		retained:    spec.Retained,
 		display:     spec.Display,
@@ -814,6 +832,11 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 
 	mc.stdoutRing.Close()
 	mc.stderrRing.Close()
+
+	// Until now a program that the command left could still read it.
+	if mc.stdin != nil {
+		mc.stdin.ring.Close()
+	}
 
 	mc.mu.Lock()
 

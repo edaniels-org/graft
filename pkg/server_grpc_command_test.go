@@ -426,7 +426,7 @@ func openRunningCommand(
 	return resp, newResumableRemoteRunningCommand(t.Context(), stream, acceptsStdinEOF, "cmd1", "conn1",
 		func(context.Context, uint64, uint64) (runCommandStreamClient, *graftv1.CommandAttached, error) {
 			return nil, nil, status.Error(codes.NotFound, "the stream must not need to resume")
-		}, 0, 0, nil)
+		}, 0, 0, nil, 0)
 }
 
 // startShellRequest starts the shell script on connection "conn1" of a local daemon, or on the daemon

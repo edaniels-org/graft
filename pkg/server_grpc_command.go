@@ -126,6 +126,7 @@ func (srv *Server) runManagedLocalCommand(
 				Persistence:     managed.currentPersistence().proto(),
 				AcceptsStdinEof: true,
 				Name:            startReqStart.GetName(),
+				StdinOffset:     handle.stdinOffset,
 			},
 		},
 	}); sendErr != nil {
@@ -292,6 +293,7 @@ func (srv *Server) attachManagedCommand(
 				Running:            !exited,
 				Persistence:        managed.currentPersistence().proto(),
 				AcceptsStdinEof:    true,
+				StdinOffset:        handle.stdinOffset,
 			},
 		},
 	}); sendErr != nil {
@@ -326,6 +328,7 @@ func (srv *Server) forwardAttachCommand(
 
 	// The client's stream ends at this daemon, whatever the remote daemon accepts.
 	attached.AcceptsStdinEof = true
+	attached.StdinOffset = 0
 	attached.ConnectionName = conn.Name()
 
 	if sendErr := server.Send(&graftv1.RunCommandResponse{
@@ -352,6 +355,9 @@ func (srv *Server) serveManagedCommand(
 	stdoutOffset, stderrOffset uint64,
 ) error {
 	defer managed.ClientGone(handle)
+
+	var acks sync.WaitGroup
+	defer acks.Wait()
 
 	stop := make(chan struct{})
 
@@ -382,6 +388,10 @@ func (srv *Server) serveManagedCommand(
 		defer sendMu.Unlock()
 
 		return server.Send(resp)
+	}
+
+	if managed.stdin != nil {
+		acks.Go(func() { managed.stdin.sendAcks(sendResp, stop) })
 	}
 
 	tailManagedCommandOutput(managed, sendResp, stdoutOffset, stderrOffset, stop, closeStop)
@@ -481,6 +491,12 @@ func forwardManagedCommandInput(
 
 		if ack := req.GetAck(); ack != nil {
 			managed.AckOutput(ack.GetStdoutOffset(), ack.GetStderrOffset())
+
+			continue
+		}
+
+		if stdin := req.GetStdin(); stdin != nil && managed.stdin != nil {
+			managed.writeStdin(handle, stdin)
 
 			continue
 		}
