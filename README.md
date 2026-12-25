@@ -237,6 +237,7 @@ Not kept are:
   noticed every 10 seconds, and its daemon log says so. A larger `fs.inotify.max_user_watches`, set with `sysctl`, makes
   room.
 - If a host stops answering, it can take a minute until `graft sync` and `graft status` say so.
+- Graft's own state folder is never synced, also if it is in the directory.
 
 ## Syncing .git (read-only remote git)
 

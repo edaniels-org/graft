@@ -720,18 +720,23 @@ func (conn *sshConnector) RunOneShotCommand(
 	return runInSession(ctx, sess, command)
 }
 
-// runInSession runs a command and returns its output. An error has the end of the output.
+// runInSession runs a command and returns its stdout. An error has the end of all output. Startup files of the remote can
+// print to stderr too.
 func runInSession(ctx context.Context, sess *ssh.Session, command string) (string, error) {
 	// A command that has more output waits for someone to read it, so that alone would not end it.
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
 	ret, err := untilDone(ctx, func() (string, error) {
-		output := commandOutput{tooMuch: func() { cancel(errors.Wrap(errTooMuchOutput)) }}
-		sess.Stdout, sess.Stderr = &output, &output
-		runErr := sess.Run(command)
+		tooMuch := func() { cancel(errors.Wrap(errTooMuchOutput)) }
+		stdout, stderr := commandOutput{tooMuch: tooMuch}, commandOutput{tooMuch: tooMuch}
+		sess.Stdout, sess.Stderr = &stdout, &stderr
 
-		return output.String(), errors.Wrap(runErr)
+		if runErr := sess.Run(command); runErr != nil {
+			return stdout.String() + stderr.String(), errors.Wrap(runErr)
+		}
+
+		return stdout.String(), nil
 	})
 	if err != nil {
 		if ret == "" {

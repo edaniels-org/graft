@@ -479,7 +479,7 @@ func TestSSHCommandWithEndlessOutput(t *testing.T) {
 
 	output, err := conn.RunOneShotCommand(t.Context(), "echo out; echo err >&2")
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, output, test.ShouldHaveLength, len("out\nerr\n"))
+	test.That(t, output, test.ShouldEqual, "out\n")
 
 	_, err = conn.RunOneShotCommand(t.Context(), "exec yes")
 	test.That(t, errors.Is(err, errTooMuchOutput), test.ShouldBeTrue)

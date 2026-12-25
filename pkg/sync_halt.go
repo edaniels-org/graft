@@ -256,6 +256,7 @@ func (conn *Connection) haltedSyncError(state *synchronization.State, intent Syn
 	advice := "If its files should be there, for example because a disk is not mounted, bring them back and run " + again + " again. " +
 		"The halt ends when the local daemon restarts, and files that are still missing then count as deleted if others are back. " +
 		"So to restore files by hand, fill another directory and move it here when it is complete. " +
+		"If .gitignore ignored all files, correct it and run " + again + " --reset-ignores. " +
 		"To fill it from the other side instead, which can lose files (see graft sync --help), run"
 	if state.GetStatus() == synchronization.Status_HaltedOnRootTypeChange {
 		advice = "Move away what is there now, and then run"
