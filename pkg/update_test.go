@@ -35,6 +35,14 @@ func TestCheckForUpdate(t *testing.T) {
 		test.That(t, result.UpdateAvailable, test.ShouldBeFalse)
 	})
 
+	t.Run("latest version is not a version", func(t *testing.T) {
+		client := &fakeReleaseClient{latestVersion: "<html>login</html>"}
+
+		_, err := CheckForUpdate(t.Context(), client, "v1.0.0")
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "invalid version format")
+	})
+
 	t.Run("dev build not updateable", func(t *testing.T) {
 		client := &fakeReleaseClient{latestVersion: "v2.0.0"}
 
@@ -125,7 +133,7 @@ func TestDownloadAndVerify(t *testing.T) {
 			},
 		}
 
-		tmpPath, _, dlErr := DownloadAndVerify(t.Context(), client, "v1.0.0")
+		tmpPath, targetPath, dlErr := DownloadAndVerify(t.Context(), client, "v1.0.0")
 		test.That(t, dlErr, test.ShouldBeNil)
 
 		defer os.Remove(tmpPath)
@@ -136,7 +144,10 @@ func TestDownloadAndVerify(t *testing.T) {
 
 		info, statErr := os.Stat(tmpPath)
 		test.That(t, statErr, test.ShouldBeNil)
-		test.That(t, info.Mode()&0o100 != 0, test.ShouldBeTrue)
+
+		targetInfo, statErr := os.Stat(targetPath)
+		test.That(t, statErr, test.ShouldBeNil)
+		test.That(t, info.Mode(), test.ShouldEqual, targetInfo.Mode())
 	})
 
 	t.Run("checksum mismatch", func(t *testing.T) {
@@ -297,6 +308,23 @@ func TestValidateVersionString(t *testing.T) {
 		test.That(t, validateVersionString(""), test.ShouldNotBeNil)
 		test.That(t, validateVersionString("latest"), test.ShouldNotBeNil)
 	})
+}
+
+func TestUpdatedBinaryMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "graft")
+	test.That(t, os.WriteFile(path, nil, FilePerms), test.ShouldBeNil)
+
+	for current, want := range map[os.FileMode]os.FileMode{
+		0o755:         0o755,
+		0o700:         0o700,
+		ExecFilePerms: 0o755, // set by an earlier update
+	} {
+		test.That(t, os.Chmod(path, current), test.ShouldBeNil)
+
+		mode, err := updatedBinaryMode(path)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, mode, test.ShouldEqual, want)
+	}
 }
 
 func TestReplaceBinary(t *testing.T) {

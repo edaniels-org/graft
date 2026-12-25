@@ -92,13 +92,18 @@ verify_checksum() {
     fi
 }
 
+# Gives up on a server that stops answering
+curl_get() {
+    curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 30 "$@"
+}
+
 # Download file using curl or wget
 download() {
     url="$1"
     output="$2"
 
     if command -v curl >/dev/null 2>&1; then
-        if ! curl -fsSL -o "$output" "$url"; then
+        if ! curl_get -o "$output" "$url"; then
             err "Failed to download: $url"
         fi
     elif command -v wget >/dev/null 2>&1; then
@@ -116,7 +121,7 @@ github_get_latest_version() {
     url="https://github.com/${REPO}/releases/latest/download/version.txt"
 
     if command -v curl >/dev/null 2>&1; then
-        version="$(curl -fsSL "$url" 2>/dev/null)" || err "Failed to fetch latest release."
+        version="$(curl_get "$url" 2>/dev/null)" || err "Failed to fetch latest release."
     elif command -v wget >/dev/null 2>&1; then
         version="$(wget -q -O - "$url" 2>/dev/null)" || err "Failed to fetch latest release."
     else
@@ -248,9 +253,26 @@ main() {
     # Install binary
     say "Installing to ${INSTALL_DIR}..."
     mkdir -p "$INSTALL_DIR"
+    INSTALL_DIR="$(CDPATH='' cd -- "$INSTALL_DIR" && pwd)"
     mv "$TMP_DIR/${BINARY_NAME_PLATFORM}" "$INSTALL_DIR/graft"
     chmod +x "$INSTALL_DIR/graft"
-    ln -sf "$INSTALL_DIR/graft" "$INSTALL_DIR/gr"
+
+    # Link gr to graft, unless it is something else already
+    HELP="'graft --help'"
+    GR="$INSTALL_DIR/gr"
+    GR_TARGET="graft"
+    if [ -e "$GR" ] || [ -L "$GR" ]; then
+        GR_TARGET="$(readlink "$GR" || true)"
+    fi
+    case "$GR_TARGET" in
+        graft|*/graft)
+            ln -sf graft "$GR"
+            HELP="$HELP (or 'gr --help')"
+            ;;
+        *)
+            say_verbose "Not linking gr to graft, since $GR is something else"
+            ;;
+    esac
 
     say "Installation complete!"
     echo ""
@@ -262,22 +284,26 @@ main() {
         *":$INSTALL_DIR:"*)
             ;;
         *)
-            echo "${YELLOW}Note:${NC} ${INSTALL_DIR} is not in your PATH."
+            case "$INSTALL_DIR" in
+                "$HOME"/*) PATH_DIR="\$HOME${INSTALL_DIR#"$HOME"}" ;;
+                *) PATH_DIR="$INSTALL_DIR" ;;
+            esac
+            printf "${YELLOW}Note:${NC} %s\n" "${INSTALL_DIR} is not in your PATH."
             echo ""
             echo "Add it to your shell configuration:"
             echo ""
             case "$SHELL_NAME" in
                 bash)
-                    echo "    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"
+                    echo "    echo 'export PATH=\"${PATH_DIR}:\$PATH\"' >> ~/.bashrc"
                     ;;
                 zsh)
-                    echo "    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
+                    echo "    echo 'export PATH=\"${PATH_DIR}:\$PATH\"' >> ~/.zshrc"
                     ;;
                 fish)
-                    echo "    fish_add_path ~/.local/bin"
+                    echo "    fish_add_path \"${PATH_DIR}\""
                     ;;
                 *)
-                    echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
+                    echo "    export PATH=\"${PATH_DIR}:\$PATH\""
                     ;;
             esac
             echo ""
@@ -303,7 +329,7 @@ main() {
             echo "Then: source ~/.config/fish/config.fish"
             ;;
         *)
-            echo "    eval \"\$(graft activate \$SHELL)\""
+            echo "    eval \"\$(graft activate bash)\"    # or zsh"
             ;;
     esac
     echo ""
@@ -315,7 +341,7 @@ main() {
         echo ""
     fi
 
-    echo "Run 'graft --help' (or 'gr --help') to get started."
+    echo "Run $HELP to get started."
 }
 
 main "$@"
