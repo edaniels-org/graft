@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -456,11 +459,37 @@ var (
 	sharedE2EEnv     *e2eDockerEnv
 	sharedE2EEnvOnce sync.Once
 	errSharedE2EEnv  error
+
+	// e2eRunID is in the name of every container of this test process.
+	e2eRunID = strings.ToLower(rand.Text())
+	// e2eCleanerStdin stays open until this process ends, see removeContainersAfterExit.
+	e2eCleanerStdin io.Closer
 )
 
-// getOrSetupE2EEnv builds the test Docker image and graft binary once, sharing across tests.
+// removeContainersAfterExit starts a program that removes the containers of this process once it ends, also if that is
+// by an interrupt, a kill or a test timeout, when no test cleans up. Its stdin ends with this process. It looks more than
+// once because a container that was asked for before that can appear after it.
+func removeContainersAfterExit() error {
+	cleaner := exec.CommandContext(context.Background(), "sh", "-c",
+		`cat; for i in 1 2 3; do docker ps -aq --filter "name=$0" | xargs -r docker rm -f -v; sleep 2; done`, e2eRunID)
+	// An interrupt from the terminal does not reach another session.
+	cleaner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	stdin, err := cleaner.StdinPipe()
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	e2eCleanerStdin = stdin
+
+	return errors.Wrap(cleaner.Start())
+}
+
+// getOrSetupE2EEnv builds the test Docker image and graft binary once, sharing across tests. The test gets a state
+// directory of its own, since a connection manager removes files that the user's daemon has in the usual one.
 func getOrSetupE2EEnv(t *testing.T) *e2eDockerEnv {
 	t.Helper()
+	useTestStateHome(t)
 
 	sharedE2EEnvOnce.Do(func() {
 		sharedE2EEnv, errSharedE2EEnv = buildE2EEnv(t.Context())
@@ -483,6 +512,10 @@ func buildE2EEnv(ctx context.Context) (*e2eDockerEnv, error) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		return nil, errors.New("could not determine source file path")
+	}
+
+	if err := removeContainersAfterExit(); err != nil {
+		return nil, err
 	}
 
 	repoRoot := filepath.Join(filepath.Dir(thisFile), "..")
@@ -553,9 +586,8 @@ func generateSSHKey(t *testing.T, sshKeyDir string) ssh.Signer {
 func sanitizeContainerName(name string) string {
 	name = strings.ReplaceAll(name, "/", "-")
 	name = strings.ReplaceAll(name, " ", "-")
-	name = fmt.Sprintf("%s-%d", name, time.Now().UnixNano())
 
-	return name
+	return fmt.Sprintf("%s-%s-%d", name, e2eRunID, time.Now().UnixNano())
 }
 
 func (env *e2eDockerEnv) startSSHContainer(t *testing.T) string {
@@ -624,15 +656,10 @@ func (env *e2eDockerEnv) sshConnectorFactory(t *testing.T) ConnectorFactory {
 	}
 }
 
-func (env *e2eDockerEnv) dockerDestURL(t *testing.T, containerNames ...string) *url.URL {
+func (env *e2eDockerEnv) dockerDestURL(t *testing.T, containerName string) *url.URL {
 	t.Helper()
 
-	raw := "docker://?imageTag=" + env.imageID
-	if len(containerNames) > 0 && containerNames[0] != "" {
-		raw += "&containerName=" + containerNames[0]
-	}
-
-	destURL, err := url.Parse(raw)
+	destURL, err := url.Parse("docker://?imageTag=" + env.imageID + "&containerName=" + containerName)
 	test.That(t, err, test.ShouldBeNil)
 
 	return destURL
@@ -659,13 +686,9 @@ type e2eConnectorVariant struct {
 func (env *e2eDockerEnv) newDockerVariant(t *testing.T) e2eConnectorVariant {
 	t.Helper()
 
-	// The default containerName equals the image tag and is static across runs.
-	// Force-remove any stale container so a prior run's leaked state can't
-	// poison this one.
-	forceRemoveDockerContainerByName(t, env.imageID)
-
+	containerName := sanitizeContainerName("graft-e2e-connector-" + t.Name())
 	factory := env.dockerConnectorFactory(t)
-	destURL := env.dockerDestURL(t)
+	destURL := env.dockerDestURL(t, containerName)
 
 	connector, err := factory.CreateConnector(t.Context(), destURL, "")
 	test.That(t, err, test.ShouldBeNil)
@@ -678,7 +701,7 @@ func (env *e2eDockerEnv) newDockerVariant(t *testing.T) e2eConnectorVariant {
 			test.That(t, connector.DeinitializeRemote(context.Background()), test.ShouldBeNil)
 			// Belt and suspenders: forcibly remove by name in case Deinitialize
 			// no-oped because containerID wasn't tracked for some reason.
-			forceRemoveDockerContainerByName(t, env.imageID)
+			forceRemoveDockerContainerByName(t, containerName)
 		},
 	}
 }
@@ -735,7 +758,7 @@ func (env *e2eDockerEnv) startSSHContainerInfo(t *testing.T) sshContainerInfo {
 	safeName := sanitizeContainerName("graft-e2e-ssh-" + t.Name())
 
 	runCmd := exec.CommandContext(ctx, "docker", "run", "-d",
-		"-p", "0:22",
+		"-p", "127.0.0.1::22",
 		"--name", safeName,
 		env.imageID,
 	)
@@ -777,43 +800,52 @@ func (env *e2eDockerEnv) startSSHContainerInfo(t *testing.T) sshContainerInfo {
 	return sshContainerInfo{port: sshPort, containerID: containerID}
 }
 
-// startSSHContainerOnPort starts a new SSH container bound to a specific host port.
-// Returns the new container ID. Registers cleanup to remove the container.
-func (env *e2eDockerEnv) startSSHContainerOnPort(t *testing.T, hostPort string) string {
+// forwardToPort accepts connections on a local port until the test ends, and forwards each to the port that target has
+// at the time, or closes it if there is none. It returns the port. Unlike the port of a container, it stays taken while
+// the container is replaced.
+func forwardToPort(t *testing.T, target *atomic.Pointer[string]) string {
 	t.Helper()
 
-	ctx := t.Context()
-	safeName := sanitizeContainerName("graft-e2e-ssh-reconn-" + t.Name())
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() { listener.Close() })
 
-	runCmd := exec.CommandContext(ctx, "docker", "run", "-d", //nolint:gosec // test helper
-		"-p", hostPort+":22",
-		"--name", safeName,
-		env.imageID,
-	)
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
 
-	out, err := runCmd.Output()
+			go func() {
+				defer conn.Close()
+
+				targetPort := target.Load()
+				if targetPort == nil {
+					return
+				}
+
+				targetConn, dialErr := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:"+*targetPort)
+				if dialErr != nil {
+					return
+				}
+				defer targetConn.Close()
+
+				go func() {
+					defer targetConn.Close()
+
+					io.Copy(targetConn, conn) //nolint:errcheck // ends with either connection
+				}()
+
+				io.Copy(conn, targetConn) //nolint:errcheck // ends with either connection
+			}()
+		}
+	}()
+
+	_, port, err := net.SplitHostPort(listener.Addr().String())
 	test.That(t, err, test.ShouldBeNil)
 
-	containerID := strings.TrimSpace(string(out))
-
-	t.Cleanup(func() {
-		//nolint:errcheck
-		exec.CommandContext(context.Background(), "docker", "rm", "-f", containerID).Run()
-	})
-
-	authKeysPath := filepath.Join(env.sshKeyDir, "authorized_keys")
-	cpCmd := exec.CommandContext(ctx, "docker", "cp", authKeysPath,
-		containerID+":/home/"+e2eContainerUser+"/.ssh/authorized_keys")
-	test.That(t, cpCmd.Run(), test.ShouldBeNil)
-
-	fixCmd := exec.CommandContext(ctx, "docker", "exec", containerID,
-		"chown", e2eContainerUser+":"+e2eContainerUser,
-		"/home/"+e2eContainerUser+"/.ssh/authorized_keys")
-	test.That(t, fixCmd.Run(), test.ShouldBeNil)
-
-	waitForSSH(t, containerID)
-
-	return containerID
+	return port
 }
 
 // TestConnectionReconnectE2E exercises the full reconnect path: transport dies,
@@ -850,12 +882,18 @@ func TestConnectionReconnectE2E(t *testing.T) {
 
 		info := env.startSSHContainerInfo(t)
 
+		var containerPort atomic.Pointer[string]
+		containerPort.Store(&info.port)
+
 		return reconnectVariant{
 			schemeName: sshSchemeName,
 			factory:    env.sshConnectorFactory(t),
-			destURL:    env.sshDestURL(t, info.port),
+			destURL:    env.sshDestURL(t, forwardToPort(t, &containerPort)),
 			breakTransport: func(t *testing.T) {
 				t.Helper()
+
+				// Another program can have the port of the container right after this.
+				containerPort.Store(nil)
 
 				rmCmd := exec.CommandContext(t.Context(), "docker", "rm", "-f", info.containerID) //nolint:gosec
 				test.That(t, rmCmd.Run(), test.ShouldBeNil)
@@ -863,10 +901,8 @@ func TestConnectionReconnectE2E(t *testing.T) {
 			restoreTransport: func(t *testing.T) {
 				t.Helper()
 
-				// Recreate the container on the same host port so the SSH connector
-				// can reconnect to the same address.
-				newContainerID := env.startSSHContainerOnPort(t, info.port)
-				info.containerID = newContainerID
+				replacement := env.startSSHContainer(t)
+				containerPort.Store(&replacement)
 			},
 		}
 	}
