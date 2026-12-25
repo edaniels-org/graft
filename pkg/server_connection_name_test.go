@@ -3,6 +3,7 @@ package graft
 import (
 	"context"
 	"net/url"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -204,6 +205,7 @@ func TestReconcileUsesConfigOfConnection(t *testing.T) {
 	test.That(t, conn.EnvForwardNames(), test.ShouldResemble, []string{"TOKEN"})
 
 	srv.rootConfig.Connections[0].Synchronizations = []SynchronizationIntentConfig{{FromLocal: t.TempDir(), ToRemote: "/work"}}
+	srv.rootConfig.Connections[1].EnvForward = []string{"TOKEN", "OTHER"}
 
 	close(busy.busy)
 
@@ -215,10 +217,15 @@ func TestReconcileUsesConfigOfConnection(t *testing.T) {
 	}()
 
 	<-busy.asked
+
+	// The host that does not answer holds up only its own connection.
+	test.That(t, waitFor(t, func() bool { return slices.Equal(conn.EnvForwardNames(), []string{"TOKEN", "OTHER"}) }), test.ShouldBeNil)
+
 	test.That(t, disconnect(t.Context(), srv, "dev"), test.ShouldBeNil)
 	test.That(t, connectSSH(t.Context(), srv, "dev", "untrusted"), test.ShouldBeNil)
+	<-reconciled // it does not wait for the host either
 	close(busy.release)
-	<-reconciled
+	srv.activeWorkers.Wait()
 
 	conn, err = srv.connMgr.Connection("dev")
 	test.That(t, err, test.ShouldBeNil)

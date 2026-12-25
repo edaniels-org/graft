@@ -701,7 +701,7 @@ func (conn *dockerConnector) RunOneShotCommand(
 	stopCloseOnDone := context.AfterFunc(ctx, attached.Close)
 	defer stopCloseOnDone()
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr commandOutput
 
 	if _, copyErr := stdcopy.StdCopy(&stdout, &stderr, attached.Reader); copyErr != nil {
 		if ctx.Err() != nil {
@@ -717,11 +717,11 @@ func (conn *dockerConnector) RunOneShotCommand(
 	}
 
 	if exitStatus != 0 {
-		return "", errors.Errorf("exit-status %d: %s%s", exitStatus, stdout.String(), stderr.String())
+		return "", errors.Errorf("exit-status %d: %s", exitStatus, reasonText(stdout.String()+stderr.String()))
 	}
 
-	if stderr.Len() != 0 {
-		slog.DebugContext(ctx, "docker command wrote to stderr", "command", command, "stderr", stderr.String())
+	if written := stderr.String(); written != "" {
+		slog.DebugContext(ctx, "docker command wrote to stderr", "command", command, "stderr", written)
 	}
 
 	return stdout.String(), nil

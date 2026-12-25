@@ -161,7 +161,7 @@ func (d *remoteDaemon) setState(newState ConnectionState) {
 func (d *remoteDaemon) setStateWithReason(newState ConnectionState, reason string) {
 	d.mu.Lock()
 	d.state = newState
-	d.stateReason = PrintableLine(reason)
+	d.stateReason = reasonText(PrintableLine(reason))
 	d.mu.Unlock()
 }
 
@@ -543,7 +543,7 @@ func (d *remoteDaemon) discover(ctx context.Context) (discoveryInfo, error) {
 		return d.discovery, d.discoveryErr
 	}
 
-	info, err := discoverRemote(ctx, d.connector)
+	info, err := discoverRemote(ctx, quickCommands{d})
 
 	d.discovery = info
 	d.discoveryErr = err
@@ -600,7 +600,10 @@ func (d *remoteDaemon) ensureDaemon(ctx context.Context) error {
 		return err
 	}
 
-	remoteConn, daemonIsOnline, binaryIsOurs := d.tryConnectExistingDaemon(ctx, daemonPath, info.RemoteSocketPath)
+	remoteConn, daemonIsOnline, binaryIsOurs, err := d.tryConnectExistingDaemon(ctx, daemonPath, info.RemoteSocketPath)
+	if err != nil {
+		return err
+	}
 
 	var success bool
 
@@ -694,7 +697,7 @@ func (d *remoteDaemon) remoteDaemonBinPath(
 	privateDirCmd := "sh -c " + quoteForShell(fmt.Sprintf(
 		"umask 077 && mkdir -p %[1]s && (test -O %[1]s || rm -rf %[1]s) && mkdir -p %[1]s && chmod 700 %[3]s %[2]s %[1]s",
 		QuotePathForShell(daemonDir), QuotePathForShell(remoteDir), QuotePathForShell(filepath.Dir(remoteDir))))
-	if _, mkErr := d.connector.RunOneShotCommand(ctx, privateDirCmd); mkErr != nil {
+	if _, mkErr := (quickCommands{d}).RunOneShotCommand(ctx, privateDirCmd); mkErr != nil {
 		return "", errors.WrapPrefix(mkErr, "error creating daemon directory")
 	}
 
@@ -704,15 +707,20 @@ func (d *remoteDaemon) remoteDaemonBinPath(
 // tryConnectExistingDaemon checks that the daemon binary is a regular file and its directory
 // a directory, both owned by the connecting user and writable by no other user, and if so
 // tries to connect. It returns the connection, whether a daemon answered, and whether the
-// binary passed the check. Any other binary is replaced by a fresh copy before it runs.
+// binary passed the check. Any other binary is replaced by a fresh copy before it runs. An error
+// is returned only if the remote runs no commands.
 func (d *remoteDaemon) tryConnectExistingDaemon(
 	ctx context.Context, daemonPath, remoteSocketPath string,
-) (RemoteDaemonConnection, bool, bool) {
+) (RemoteDaemonConnection, bool, bool, error) {
 	checkCmd := privatePathCheck(filepath.Dir(daemonPath), "d") + " && " + privatePathCheck(daemonPath, "f")
-	if _, checkErr := d.connector.RunOneShotCommand(ctx, checkCmd); checkErr != nil {
+	if _, checkErr := (quickCommands{d}).RunOneShotCommand(ctx, checkCmd); checkErr != nil {
+		if errors.Is(checkErr, errRemoteRunsNoCommands) {
+			return nil, false, false, checkErr
+		}
+
 		slog.DebugContext(ctx, "no daemon binary of ours in place", "error", checkErr)
 
-		return nil, false, false
+		return nil, false, false, nil
 	}
 
 	slog.DebugContext(ctx, "checking if daemon is already running")
@@ -722,7 +730,7 @@ func (d *remoteDaemon) tryConnectExistingDaemon(
 		slog.ErrorContext(ctx, "error connecting to remote daemon", "error", connectErr)
 	}
 
-	return remoteConn, daemonIsOnline, true
+	return remoteConn, daemonIsOnline, true, nil
 }
 
 // privatePathCheck returns a shell test that path has the given find type, is owned by the
@@ -826,7 +834,7 @@ func (d *remoteDaemon) reinstallDaemon(
 	// If the previous daemon process is still running, unlinking the directory
 	// entry lets it keep its inode while we write a fresh file at the same path.
 	rmCmd := "rm -f " + QuotePathForShell(daemonPath)
-	if _, rmErr := d.connector.RunOneShotCommand(ctx, rmCmd); rmErr != nil {
+	if _, rmErr := (quickCommands{d}).RunOneShotCommand(ctx, rmCmd); rmErr != nil {
 		slog.DebugContext(ctx, "error removing old daemon binary; will try to continue", "error", rmErr)
 	}
 
@@ -865,7 +873,7 @@ func (d *remoteDaemon) startDaemon(ctx context.Context, daemonPath string) error
 		quoteForShell("exec $(command -v bash || command -v sh) -ic "+quoteForShell(daemonArgs)))
 	slog.DebugContext(ctx, "starting daemon on remote", "cmd", cmd)
 
-	if _, runErr := d.connector.RunOneShotCommand(ctx, cmd); runErr != nil {
+	if _, runErr := (quickCommands{d}).RunOneShotCommand(ctx, cmd); runErr != nil {
 		slog.ErrorContext(ctx, "error starting daemon", "error", runErr)
 
 		return errors.WrapPrefix(runErr, "error starting daemon")
@@ -936,13 +944,55 @@ func (d *remoteDaemon) teardownForReconnect(ctx context.Context) {
 	}
 }
 
-// setReconnectReason records why the daemon is still down, for status output.
+// errRemoteRunsNoCommands is the reason while a remote accepts connections and does not get further, for example because a
+// file system hangs that its shell needs.
+var errRemoteRunsNoCommands = errors.NewBare("the remote accepts the connection but runs no commands")
+
+const (
+	// quickCommandNotice is how long a remote gets to run a quick command before the user is told that it does not.
+	quickCommandNotice = 10 * time.Second
+	// quickCommandTimeout is how long it gets in all. A loaded host can take a while to start a shell.
+	quickCommandTimeout = 2 * time.Minute
+)
+
+// quickCommands runs commands on the remote of a daemon that take no time by themselves. The one that a remote does not
+// answer can stay unanswered when it works again, so quickCommands gives up at some point.
+type quickCommands struct {
+	daemon *remoteDaemon
+}
+
+func (q quickCommands) Identity() string { return q.daemon.connector.Identity() }
+
+func (q quickCommands) RunOneShotCommand(ctx context.Context, command string) (string, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, quickCommandTimeout, errors.Wrap(errRemoteRunsNoCommands))
+	defer cancel()
+
+	notice := time.AfterFunc(quickCommandNotice, func() {
+		q.daemon.setReconnectReason(errRemoteRunsNoCommands.Error())
+		q.daemon.tellReason(ctx)
+	})
+	defer notice.Stop()
+
+	output, err := q.daemon.connector.RunOneShotCommand(ctx, command)
+
+	return output, errors.Wrap(err)
+}
+
+// tellReason tells the client that waits why the daemon is not up yet, if that is known.
+func (d *remoteDaemon) tellReason(ctx context.Context) {
+	if _, reason := d.State(); reason != "" {
+		fmt.Fprintf(OOBWriterFromContext(ctx), "still waiting: %s\n", PrintableLine(reason))
+	}
+}
+
+// setReconnectReason records why the daemon is not up yet, for status output.
 func (d *remoteDaemon) setReconnectReason(reason string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.state == ConnectionStateReconnecting || d.state == ConnectionStateFailed {
-		d.stateReason = PrintableLine(reason)
+	switch d.state { //nolint:exhaustive // the others need no reason
+	case ConnectionStateInitializing, ConnectionStateReconnecting, ConnectionStateFailed:
+		d.stateReason = reasonText(PrintableLine(reason))
 	}
 }
 
@@ -976,8 +1026,13 @@ func (d *remoteDaemon) retry(ctx context.Context) error {
 	ctx, done := contextUntil(ctx, d.closing)
 	defer done()
 
+	notice := time.AfterFunc(quickCommandNotice+time.Second, func() { d.tellReason(ctx) })
+	defer notice.Stop()
+
 	select {
 	case d.attempting <- struct{}{}:
+		notice.Stop()
+
 		defer func() { <-d.attempting }()
 	case <-ctx.Done():
 		return errors.Wrap(context.Cause(ctx))
@@ -2181,7 +2236,7 @@ func parseDetectedArch(raw string) (string, error) {
 
 // discoverRemote runs remote detection commands to determine OS, arch, and home directory
 // in a single round-trip.
-func discoverRemote(ctx context.Context, connector RemoteConnector) (discoveryInfo, error) {
+func discoverRemote(ctx context.Context, connector DoctorRemoteConnector) (discoveryInfo, error) {
 	// Combine three commands into one to avoid 3 sequential round-trips.
 	output, err := connector.RunOneShotCommand(ctx, unameOSCmd+" && "+unameArchCmd+" && "+homeDirCmd)
 	if err != nil {
@@ -2191,7 +2246,7 @@ func discoverRemote(ctx context.Context, connector RemoteConnector) (discoveryIn
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 	if len(lines) < 3 { //nolint:mnd // expecting OS, arch, home
 		return discoveryInfo{}, errors.Errorf(
-			"expected 3 lines from remote detection, got %d: %q", len(lines), output)
+			"expected 3 lines from remote detection, got %d: %q", len(lines), reasonText(output))
 	}
 
 	detOS, err := parseDetectedOS(lines[0])

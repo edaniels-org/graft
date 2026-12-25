@@ -119,6 +119,9 @@ type Connection struct {
 	closing context.Context //nolint:containedctx // self-owned
 	close   context.CancelCauseFunc
 
+	// reconciling is set while the reconcile loop works on the connection.
+	reconciling atomic.Bool
+
 	mu               sync.Mutex
 	stateHash        uint32
 	closed           bool
@@ -725,7 +728,7 @@ func (conn *Connection) EstablishSynchronization(
 		return nil, nil
 	}
 
-	resolvedPath, resolveErr := conn.lockedDaemon().Connector().RunOneShotCommand(ctx, resolveRemotePathCommand(syncIntent.ToRemote))
+	resolvedPath, resolveErr := quickCommands{conn.lockedDaemon()}.RunOneShotCommand(ctx, resolveRemotePathCommand(syncIntent.ToRemote))
 	if resolveErr != nil {
 		return nil, errors.WrapPrefix(resolveErr, "error resolving sync to remote path")
 	}
@@ -1032,7 +1035,7 @@ func (conn *Connection) establishGitReplica(
 
 // makeSyncRoot makes a remote directory with the given mode unless it exists.
 func (conn *Connection) makeSyncRoot(ctx context.Context, remotePath string, mode uint32) error {
-	_, err := conn.lockedDaemon().Connector().RunOneShotCommand(ctx, makeSyncRootCommand(remotePath, mode))
+	_, err := quickCommands{conn.lockedDaemon()}.RunOneShotCommand(ctx, makeSyncRootCommand(remotePath, mode))
 	if err != nil {
 		return errors.WrapPrefix(err, fmt.Sprintf(
 			"nothing is synced, because the remote directory %s can not be made; if a file is there now, move it away", remotePath))

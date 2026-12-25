@@ -474,6 +474,30 @@ func TestSSHCommandEndsWithContext(t *testing.T) {
 	}
 }
 
+func TestSSHCommandWithEndlessOutput(t *testing.T) {
+	conn := serveSSHCommands(t)
+
+	output, err := conn.RunOneShotCommand(t.Context(), "echo out; echo err >&2")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, output, test.ShouldHaveLength, len("out\nerr\n"))
+
+	_, err = conn.RunOneShotCommand(t.Context(), "exec yes")
+	test.That(t, errors.Is(err, errTooMuchOutput), test.ShouldBeTrue)
+	test.That(t, len(err.Error()), test.ShouldBeLessThan, 2*maxReasonLength)
+
+	_, err = conn.RunOneShotCommand(t.Context(), "yes | head -c 100000; echo why; exit 3")
+	test.That(t, err.Error(), test.ShouldEndWith, "y\nwhy\n")
+	test.That(t, len(err.Error()), test.ShouldBeLessThan, 2*maxReasonLength)
+
+	// Copying a file ends with chmod.
+	tools := t.TempDir()
+	test.That(t, os.WriteFile(filepath.Join(tools, "chmod"), []byte("#!/bin/sh\nexec yes\n"), 0o700), test.ShouldBeNil) //nolint:gosec
+	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+
+	err = conn.CopyFile(t.Context(), filepath.Join(tools, "chmod"), filepath.Join(tools, "copy"), "700")
+	test.That(t, errors.Is(err, errTooMuchOutput), test.ShouldBeTrue)
+}
+
 func TestSSHCopyFileTakesRemotePathLiterally(t *testing.T) {
 	conn := serveSSHCommands(t)
 

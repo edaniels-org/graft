@@ -1,10 +1,15 @@
 package graft
 
 import (
+	"bytes"
 	"context"
 	"net/url"
+	"strings"
+	"sync"
 
 	"google.golang.org/grpc"
+
+	"github.com/edaniels/graft/errors"
 )
 
 // A ConnectorFactory creates transport-level connectors for a given destination.
@@ -90,4 +95,53 @@ type RemoteConnector interface {
 	StateFields() []any
 
 	Close() error
+}
+
+// maxCommandOutput is how much output RunOneShotCommand takes. Most of its commands print a few lines. The logs of a remote
+// daemon can be long, but gRPC passes on only 4 MiB of them.
+const maxCommandOutput = 16 << 20
+
+// maxReasonLength is how much of the output of a command an error has. Each graft command asks for the reasons of all
+// connections that are down, and one message has room for 4 MiB.
+const maxReasonLength = 4 << 10
+
+// reasonText returns the end of a text that is too long for an error.
+func reasonText(text string) string {
+	if len(text) <= maxReasonLength {
+		return text
+	}
+
+	return "... " + strings.ToValidUTF8(text[len(text)-maxReasonLength:], "")
+}
+
+var errTooMuchOutput = errors.NewBare("the command has too much output")
+
+// commandOutput holds the output of a command, up to maxCommandOutput. It can be both stdout and stderr.
+type commandOutput struct {
+	tooMuch func() // called if there is more, if set
+
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (o *commandOutput) Write(b []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if o.buf.Len()+len(b) > maxCommandOutput {
+		if o.tooMuch != nil {
+			o.tooMuch()
+		}
+
+		return 0, errors.Wrap(errTooMuchOutput)
+	}
+
+	return o.buf.Write(b) //nolint:wrapcheck // it returns none
+}
+
+func (o *commandOutput) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	return o.buf.String()
 }
