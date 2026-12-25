@@ -494,6 +494,11 @@ func (conn *dockerConnector) ownContainerID(ctx context.Context, dockerClient *c
 	}
 
 	image, err := dockerClient.ImageInspect(ctx, named.Container.Image)
+	if cerrdefs.IsNotFound(err) {
+		return "", errors.Errorf("the image of the container '%[1]s' is gone, so graft can't tell whether it made that container. "+
+			"If nobody needs the container, remove it with: docker rm -f '%[1]s'", conn.containerName)
+	}
+
 	if err != nil {
 		return "", errors.Wrap(err)
 	}
