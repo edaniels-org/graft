@@ -3,6 +3,7 @@ package graft
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore"
@@ -96,6 +97,8 @@ func TestGitignoreThatIsAwayOrUnusable(t *testing.T) {
 	for name, change := range map[string]func(){
 		"missing":   func() {},
 		"directory": func() { writeFiles(t, path, map[string]string{"file": ""}) },
+		"link":      func() { test.That(t, os.Symlink("dist/other", path), test.ShouldBeNil) },
+		"pipe":      func() { test.That(t, syscall.Mkfifo(path, 0o600), test.ShouldBeNil) },
 	} {
 		test.That(t, os.RemoveAll(path), test.ShouldBeNil)
 		change()
@@ -116,7 +119,7 @@ func TestGitignoreThatIsAwayOrUnusable(t *testing.T) {
 
 	// Without saved rules or a session, one that can not be read stops the sync.
 	test.That(t, os.RemoveAll(path), test.ShouldBeNil)
-	writeFiles(t, path, map[string]string{"file": ""})
+	test.That(t, os.Symlink("dist/other", path), test.ShouldBeNil)
 	st.disconnect(t)
 	st.srv.reapOrphanSyncs(t.Context(), nil)
 
