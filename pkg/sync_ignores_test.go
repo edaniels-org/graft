@@ -32,6 +32,20 @@ func (st *syncTest) reconnect(t *testing.T) {
 	st.connect(t)
 }
 
+// endSession ends the session of a sync that is disconnected, as graft does if the sync is not saved any more.
+func (st *syncTest) endSession(t *testing.T) {
+	t.Helper()
+
+	conf := &st.srv.rootConfig.Connections[0]
+	saved := conf.Synchronizations
+	conf.Synchronizations = nil
+
+	st.srv.reapOrphanSyncs(t.Context())
+	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldBeEmpty)
+
+	conf.Synchronizations = saved
+}
+
 // waitForRemote waits until a new local file is on the remote, and returns the files there.
 func (st *syncTest) waitForRemote(t *testing.T, name string) map[string]string {
 	t.Helper()
@@ -61,10 +75,8 @@ func TestIgnoresOnlyGetStricterByThemselves(t *testing.T) {
 			test.That(t, remote, test.ShouldNotContainKey, ".env")
 			test.That(t, remote["log"], test.ShouldEqual, "mine")
 
-			// The session goes away some time after graft disconnect.
 			st.disconnect(t)
-			st.srv.reapOrphanSyncs(t.Context(), nil)
-			test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldBeEmpty)
+			st.endSession(t)
 			st.connect(t)
 			test.That(t, st.waitForRemote(t, "c"), test.ShouldNotContainKey, ".env")
 			test.That(t, st.syncWarnings(t, false), test.ShouldHaveLength, 1)
@@ -121,7 +133,7 @@ func TestGitignoreThatIsAwayOrUnusable(t *testing.T) {
 	test.That(t, os.RemoveAll(path), test.ShouldBeNil)
 	test.That(t, os.Symlink("dist/other", path), test.ShouldBeNil)
 	st.disconnect(t)
-	st.srv.reapOrphanSyncs(t.Context(), nil)
+	st.endSession(t)
 
 	test.That(t, os.Remove(syncIgnoresPath(st.localDir)), test.ShouldBeNil)
 	st.connect(t)

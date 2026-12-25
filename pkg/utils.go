@@ -134,6 +134,35 @@ func IsCanceledError(err error) bool {
 	return errors.Is(err, context.Canceled) || status.Convert(err).Code() == codes.Canceled
 }
 
+// contextMutex is a mutex that a caller can stop waiting for. It has to be made with newContextMutex.
+type contextMutex chan struct{}
+
+func newContextMutex() contextMutex { return make(contextMutex, 1) }
+
+func (mu contextMutex) Lock() { mu <- struct{}{} }
+
+func (mu contextMutex) Unlock() { <-mu }
+
+// LockContext is Lock, but returns the cause of the end of ctx if that comes first.
+func (mu contextMutex) LockContext(ctx context.Context) error {
+	select {
+	case mu <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return errors.Wrap(context.Cause(ctx))
+	}
+}
+
+// TryLock returns whether it could lock the mutex without waiting.
+func (mu contextMutex) TryLock() bool {
+	select {
+	case mu <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 // contextUntil returns ctx, which also ends when other does, with the cause of that.
 func contextUntil(ctx, other context.Context) (context.Context, func()) {
 	joined, cancel := context.WithCancelCause(ctx)

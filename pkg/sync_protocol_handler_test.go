@@ -113,7 +113,7 @@ func TestSyncConnResolver(t *testing.T) {
 	// syncMu would self-deadlock, and taking conn.mu or connMgrMu would stall
 	// on (or invert order against) paths that hold them.
 	t.Run("resolves while the connection sync mutex is held", func(t *testing.T) {
-		assertResolvesWhileLocked(t, resolver, daemon, &conn.syncMu)
+		assertResolvesWhileLocked(t, resolver, daemon, conn.syncMu)
 	})
 
 	t.Run("resolves while the connection mutex is held", func(t *testing.T) {

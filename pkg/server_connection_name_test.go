@@ -308,7 +308,7 @@ func TestClosedConnectionDoesNotRestartLaterSync(t *testing.T) {
 
 	st.disconnect(t)
 	st.connect(t)
-	test.That(t, conn.restartSync(t.Context(), st.srv.synchronizationManager, st.onlySession(t), true), test.ShouldNotBeNil)
+	test.That(t, conn.restartSync(t.Context(), st.srv.synchronizationManager, st.onlySession(t), st.localDir, true), test.ShouldNotBeNil)
 	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
 }
 

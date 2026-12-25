@@ -550,7 +550,7 @@ func (srv *Server) reconcileConnections(ctx context.Context) {
 	// so we don't terminate everything during the startup window where no
 	// connection has come up yet.
 	if anyConnected && time.Since(srv.lastOrphanReap) >= orphanReapInterval {
-		srv.reapOrphanSyncs(ctx, pending)
+		srv.reapOrphanSyncs(ctx)
 		removeOldReplacedFiles(srv.replacedFilesDir)
 		srv.lastOrphanReap = time.Now()
 	}
@@ -641,13 +641,12 @@ func cloneConnectionConfig(conf ConnectionConfig) ConnectionConfig {
 
 // reapOrphanSyncs terminates graft-owned sync sessions whose name doesn't
 // match any intent in config. The only Terminate path; every other lifecycle
-// step (network drop, daemon restart, disconnect) pauses instead.
-func (srv *Server) reapOrphanSyncs(ctx context.Context, pending []ConnectionConfig) {
+// step (network drop, daemon restart, disconnect) pauses instead. A sync that
+// is new, or being set up, is not in the config yet and stays.
+func (srv *Server) reapOrphanSyncs(ctx context.Context) {
 	if srv.synchronizationManager == nil {
 		return
 	}
-
-	expected := expectedSyncSessionNames(pending)
 
 	_, states, err := srv.synchronizationManager.List(ctx, &selection.Selection{All: true}, 0)
 	if err != nil {
@@ -656,28 +655,46 @@ func (srv *Server) reapOrphanSyncs(ctx context.Context, pending []ConnectionConf
 		return
 	}
 
+	// after the sessions, so that it has all that were saved by then
+	expected := expectedSyncSessionNames(srv.connectionConfigsSnapshot())
+
 	for _, state := range states {
-		name := state.GetSession().GetName()
-		if !isGraftSyncName(name) {
-			continue
+		if name := state.GetSession().GetName(); isGraftSyncName(name) && !expected[name] {
+			srv.reapOrphanSync(ctx, state.GetSession())
 		}
-
-		if expected[name] {
-			continue
-		}
-
-		id := state.GetSession().GetIdentifier()
-		if err := srv.synchronizationManager.Terminate(
-			ctx, &selection.Selection{Specifications: []string{id}}, "",
-		); err != nil {
-			slog.WarnContext(ctx, "reconcile: error terminating orphan sync",
-				"session_id", id, "name", name, "error", err)
-
-			continue
-		}
-
-		slog.InfoContext(ctx, "reconcile: terminated orphan sync", "session_id", id, "name", name)
 	}
+}
+
+func (srv *Server) reapOrphanSync(ctx context.Context, session *synchronization.Session) {
+	id, name := session.GetIdentifier(), session.GetName()
+
+	if conn, err := srv.connMgr.LookupConnection(session.GetBeta().GetHost()); err == nil {
+		// the next time is soon enough if a sync is being set up
+		if !conn.syncMu.TryLock() {
+			return
+		}
+		defer conn.syncMu.Unlock()
+
+		active := ConnectionConfig{Name: conn.Name()}
+		for _, intent := range conn.Synchronizations() {
+			active.Synchronizations = append(active.Synchronizations, intent.AsConfig())
+		}
+
+		if expectedSyncSessionNames([]ConnectionConfig{active})[name] {
+			return
+		}
+	}
+
+	if err := srv.synchronizationManager.Terminate(
+		ctx, &selection.Selection{Specifications: []string{id}}, "",
+	); err != nil {
+		slog.WarnContext(ctx, "reconcile: error terminating orphan sync",
+			"session_id", id, "name", name, "error", err)
+
+		return
+	}
+
+	slog.InfoContext(ctx, "reconcile: terminated orphan sync", "session_id", id, "name", name)
 }
 
 func (srv *Server) reconcileSyncs(ctx context.Context, conn *Connection, conf ConnectionConfig) {
@@ -1125,8 +1142,9 @@ func (srv *Server) SetForwardAgent(enabled bool, toDestination string) error {
 	return nil
 }
 
-// UpdateSynchronization saves the active synchronization of fromLocal, as conn resolved it, and then persists the
-// config. Other synchronizations in the config stay, whether or not they are active yet.
+// UpdateSynchronization saves the synchronization of fromLocal, as conn resolved it, and then persists the config. It can
+// have ended again because the connection has a new host, and reconcile then sets it up from the config. Other
+// synchronizations in the config stay, whether or not they are active yet.
 func (srv *Server) UpdateSynchronization(conn *Connection, fromLocal string) error {
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
@@ -1136,16 +1154,15 @@ func (srv *Server) UpdateSynchronization(conn *Connection, fromLocal string) err
 		return errors.WrapSuffix(errConnectionNotFound, conn.Name())
 	}
 
-	for _, intent := range conn.Synchronizations() {
-		if intent.FromLocal != fromLocal {
-			continue
-		}
-
-		isSaved := func(saved SynchronizationIntentConfig) bool {
-			return canonicalFromLocal(conf.LocalRoot, saved.FromLocal) == fromLocal
-		}
-		conf.Synchronizations = append(slices.DeleteFunc(conf.Synchronizations, isSaved), intent.AsConfig())
+	intent, ok := conn.syncOf(fromLocal)
+	if !ok {
+		return errors.Wrap(errConnectionClosedDuringSync)
 	}
+
+	isSaved := func(saved SynchronizationIntentConfig) bool {
+		return canonicalFromLocal(conf.LocalRoot, saved.FromLocal) == fromLocal
+	}
+	conf.Synchronizations = append(slices.DeleteFunc(conf.Synchronizations, isSaved), intent)
 
 	conf.RemoteRoot = cmp.Or(conf.RemoteRoot, conn.RemoteRoot())
 

@@ -464,8 +464,12 @@ func TestContextOfSyncLastsUntilConnectionCloses(t *testing.T) {
 	handler := contextSyncProtocolHandler{failing: "/remote/failing", mu: &sync.Mutex{}, contexts: map[string]context.Context{}}
 	synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = handler
 
+	// each request of graft sync ends once its sync is set up
 	establish := func(from, to string, syncGit bool) error {
-		_, err := conn.EstablishSynchronization(t.Context(), SynchronizationIntent{FromLocal: from, ToRemote: to, SyncGit: syncGit}, mgr)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		_, err := conn.EstablishSynchronization(ctx, SynchronizationIntent{FromLocal: from, ToRemote: to, SyncGit: syncGit}, mgr)
 
 		return err
 	}
@@ -482,6 +486,10 @@ func TestContextOfSyncLastsUntilConnectionCloses(t *testing.T) {
 	test.That(t, handler.contexts["/remote/synced/.git"].Err(), test.ShouldBeNil)
 	// Reconcile sets a sync that fails up again every second.
 	test.That(t, handler.contexts["/remote/failing"].Err(), test.ShouldNotBeNil)
+
+	test.That(t, conn.Close(), test.ShouldBeNil)
+	test.That(t, handler.contexts["/remote/synced"].Err(), test.ShouldNotBeNil)
+	test.That(t, handler.contexts["/remote/synced/.git"].Err(), test.ShouldNotBeNil)
 }
 
 // closingSyncProtocolHandler vends stubEndpoints, and closes conn while it does.
