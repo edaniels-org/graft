@@ -253,11 +253,11 @@ local `git gc`/repack re-transfers the rewritten packfiles.
 
 ## Syncing gitignored files (e.g. generated code)
 
-By default graft derives its sync ignores from your `.gitignore`, so anything
-git ignores is also skipped by sync. That is usually what you want, but not
-for generated files you deliberately keep out of git yet still need on both
-ends, like generated protobufs for example, that a build on the remote produces
-and you want mirrored back locally.
+By default sync skips what the `.gitignore` at the top of the synced directory
+ignores. It does not read `.gitignore` files in directories below that, your
+global one or `.git/info/exclude`, so add their lines to the top one if those
+files should stay on your machine. Unlike in git, `*.{jpg,png}` means both
+endings, and upper and lower case always differ, also on a Mac.
 
 Graft reads `.gitignore` when it connects. New rules apply from then on, on
 whichever side you wrote them. If the file ignores less than before, the old
@@ -266,6 +266,10 @@ so after you switch to a branch with fewer rules, or if the file is missing or c
 not be read. `graft sync --reset-ignores` takes the file as it is now, and then
 syncs what only the old rules left out. A directory that you rename, or make anew
 and connect as a new one, starts with the file.
+
+That is usually what you want, but not for generated files you deliberately
+keep out of git yet still need on both ends, like generated protobufs for
+example, that a build on the remote produces and you want mirrored back locally.
 
 Use `--include-ignored` (repeatable) to sync a gitignore-style pattern even
 though `.gitignore` excludes it:

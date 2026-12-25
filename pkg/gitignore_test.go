@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"bytes"
 	"log"
 	"os"
 	"path/filepath"
@@ -61,40 +62,37 @@ func TestParseGitignoreToMutagenIgnores(t *testing.T) {
 	t.Run("lines that name no file are skipped and logged", func(t *testing.T) {
 		defer log.SetOutput(log.Writer())
 
-		for _, line := range []string{"/", "!/", "/ ", "//", "!//", "/.", "!", "[", "a[", "a[]", "{[!]", `a\`, "a**["} {
+		for _, line := range []string{
+			"/", "!/", "/ ", "//", "!//", "/.", "!", "[", "a[", "a[]", "{[!]", `a\`, "a**[",
+			"./a", "a/../b", "a//b", "//a", "a//",
+		} {
 			dir := t.TempDir()
 			gitignore := "*.log\n" + line + "\n.env\n"
 			test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o600), test.ShouldBeNil)
 
-			logFile, err := os.Create(filepath.Join(dir, "daemon.log"))
-			test.That(t, err, test.ShouldBeNil)
+			var logged bytes.Buffer
 
-			defer logFile.Close()
-
-			log.SetOutput(logFile)
+			log.SetOutput(&logged)
 
 			test.That(t, parseGitignoreToMutagenIgnores(dir), test.ShouldResemble, []string{"*.log", ".env"})
-
-			logged, err := os.ReadFile(logFile.Name())
-			test.That(t, err, test.ShouldBeNil)
-			test.That(t, string(logged), test.ShouldContainSubstring, "count=1 first_lines=[2]")
+			test.That(t, logged.String(), test.ShouldContainSubstring, "count=1 first_lines=[2]")
 		}
 	})
 
 	t.Run("line endings, blanks at the end and unusual characters", func(t *testing.T) {
 		dir := t.TempDir()
-		gitignore := "a.txt\r\n  \n#comment\n\\#name\ntrailing \t\n!negated  \nescaped\\ \n" +
+		gitignore := "\uFEFFa.txt\r\n  \n#comment\n\\#name\ntrailing  \ntab\t\n!negated  \nescaped\\ \n" +
 			"backslash\\\\ \nin side\nsecret**\nnul\x00 more\nbytes\xff\xfe\nlast"
 		test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o600), test.ShouldBeNil)
 
 		test.That(t, parseGitignoreToMutagenIgnores(dir), test.ShouldResemble, []string{
-			"a.txt", "\\#name", "trailing", "!negated", "escaped\\ ",
+			"a.txt", "\\#name", "trailing", "tab\t", "!negated", "escaped\\ ",
 			"backslash\\\\", "in side", "secret**", "nul", "bytes\uFFFD\uFFFD", "last",
 		})
 	})
 }
 
-func TestGitignoreLinesWithPlainBracesAndBrackets(t *testing.T) {
+func TestGitignoreLinesWithBracesAndBrackets(t *testing.T) {
 	for _, tc := range []struct {
 		line, ignored, synced string
 	}{
@@ -105,6 +103,15 @@ func TestGitignoreLinesWithPlainBracesAndBrackets(t *testing.T) {
 		{"a[!]b]", "ax", "a]"},
 		{`{[]\]]`, "{]", "{x"},
 		{"[^a{[]", "x", "a"},
+		{"[[:alpha:]]ecret", "secret", "1ecret"},
+		{"{[[:alpha:]]", "{a", "{1"},
+		{"x[^[:digit:][:upper:]_]", "xa", "x_"},
+		{"[[:punct:]]", "[", "a"},
+		{"[^[:punct:]]", "a", "!"},
+		{"[[:graph:]]b", "!b", " b"},
+		{`\[[:alpha:]]`, "[a]", "[b]"},
+		{`[\[:alpha:]x`, ":x", "zx"},
+		{"[:alpha:]", "p", "z"},
 	} {
 		t.Run(tc.line, func(t *testing.T) {
 			dir := t.TempDir()
