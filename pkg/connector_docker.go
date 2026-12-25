@@ -626,9 +626,19 @@ func (conn *dockerConnector) CopyFile(
 	remotePath string,
 	permissions string,
 ) error {
+	dockerClient, err := conn.engine.client()
+	if err != nil {
+		return err
+	}
+
+	tarCompression := compression.Gzip
+	if strings.HasPrefix(dockerClient.DaemonHost(), "unix://") {
+		tarCompression = compression.None // takes longer than the copy on the same machine
+	}
+
 	tarredContents, err := archive.TarWithOptions(filepath.Dir(localPath), &archive.TarOptions{
 		IncludeFiles:     []string{filepath.Base(localPath)},
-		Compression:      compression.Gzip,
+		Compression:      tarCompression,
 		RebaseNames:      map[string]string{filepath.Base(localPath): filepath.Base(remotePath)},
 		IncludeSourceDir: true,
 	})
@@ -641,11 +651,6 @@ func (conn *dockerConnector) CopyFile(
 	slog.DebugContext(ctx, "copying file in tar to container", "remote_path", remotePath)
 
 	defer tarredContents.Close()
-
-	dockerClient, err := conn.engine.client()
-	if err != nil {
-		return err
-	}
 
 	if _, copyErr := dockerClient.CopyToContainer(
 		ctx,
