@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -17,7 +18,8 @@ const grAlias = "gr"
 // sessionSetup creates the folder of the session in bash and zsh, and sets its paths. The daemon tells by the
 // activated file that a shell uses the folder, even if a shell that had the same PID left it. _gc_local_path
 // becomes the PATH, each entry after a colon, without the shims of any session. Those of an outer shell would
-// make a shim that looks for a local command find another shim.
+// make a shim that looks for a local command find another shim. The folder of this graft goes in front only if
+// the PATH has another graft or none. A gr that is something else stays.
 const sessionSetup = `export GRAFT_SESSION=$$
 _GC_STATE_HOME="$(printenv GRAFT_STATE_HOME || true)"
 _GC_STATE_HOME="${_GC_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/graft}"
@@ -27,13 +29,104 @@ command touch "$_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/activated"
 _gc_path="${PATH}:"
 _gc_local_path=
 while [ -n "$_gc_path" ]; do
-  case "${_gc_path%%:*}" in
+  case "${_gc_path%%%%:*}" in
     "$_GC_STATE_HOME"/local/sessions/*/shims) ;;
-    *) _gc_local_path="${_gc_local_path}:${_gc_path%%:*}" ;;
+    *) _gc_local_path="${_gc_local_path}:${_gc_path%%%%:*}" ;;
   esac
   _gc_path="${_gc_path#*:}"
 done
-unset _gc_path`
+if [ "$(command -v graft)" -ef %[2]s ]; then
+  export _GC_LOCAL_PATH="${_gc_local_path#:}"
+else
+  export _GC_LOCAL_PATH=%[1]s"$_gc_local_path"
+fi
+unset _gc_path _gc_local_path
+export PATH="$_GC_SHIMS_PATH:$_GC_LOCAL_PATH"
+if ! command -v %[3]s >/dev/null || [[ "$(readlink "$(command -v %[3]s)")" == *graft ]]; then
+  alias %[3]s=graft
+fi`
+
+// zshCompletion completes graft and its alias in zsh. It registers at the first prompt, since compinit can come after
+// the activation and forgets what was registered before it. Without compinit, it uses the builtin compctl, as loading
+// compinit would change the completion of all other commands and slow down each new shell.
+const zshCompletion = `
+function _graft_compctl () {
+  emulate -L zsh
+  local current
+  local -a words
+  read -cA words
+  read -cn current
+  reply=(${(f)"$(graft __completeNoDesc ${(Q)words[2,current]} 2>/dev/null)"})
+  reply=(${reply:#:*})
+  if [[ "$words[current]" == --*=* ]]; then
+    reply=("${words[current]%%%%=*}="${^reply})
+  fi
+}
+
+function _graft_register_completion () {
+  emulate -L zsh
+  local -a names=(graft)
+  if [[ "$(alias %[1]s)" == *graft* ]]; then
+    names+=(%[1]s)
+  fi
+  if (( $+functions[compdef] )); then
+    compdef _graft $names
+  else
+    compctl -K _graft_compctl + -f $names 2>/dev/null
+  fi
+}
+`
+
+// bashCompletion makes cobra's completion of graft work without the bash-completion package, which macOS does not
+// have, and completes the alias too. It splits at blanks only, so that "--to=name" and "user@host" are one word.
+const bashCompletion = `
+__graft_init_completion () {
+  local line="${COMP_LINE:0:COMP_POINT}"
+  COMPREPLY=()
+  read -ra words <<< "$line"
+  if [[ "$line" == *[[:space:]] ]]; then
+    words+=("")
+  fi
+  cword=$((${#words[@]} - 1))
+  cur="${words[cword]}"
+  prev="${words[cword - 1]}"
+}
+
+_graft_complete () {
+  __start_graft
+  # Bash replaces only what comes from the @ on
+  local cur="${COMP_LINE:0:COMP_POINT}" i
+  cur="${cur##*[[:space:]=]}"
+  if [[ "$cur" == *@* && "$COMP_WORDBREAKS" == *@* ]]; then
+    for i in "${!COMPREPLY[@]}"; do
+      COMPREPLY[i]="${COMPREPLY[i]#"${cur%%%%@*}"}"
+    done
+  fi
+}
+
+_gc_spec="$(complete -p graft)"
+_gc_spec="${_gc_spec/__start_graft graft/_graft_complete graft}"
+if [[ "$(alias %[1]s 2>/dev/null)" == *graft* ]]; then
+  _gc_spec="$_gc_spec %[1]s"
+fi
+eval "$_gc_spec"
+unset _gc_spec
+`
+
+// bashDebugTrap runs graft's hook before each command, after the DEBUG trap that the shell already had. A trap that
+// returns an error skips the command if extdebug is set, so the hook returns the status of the other trap. Its last
+// argument sets $_ again to what it was.
+const bashDebugTrap = `
+if [ -n "$HOME" ]; then
+eval "_gc_trap=($(trap -p DEBUG))"
+case "${_gc_trap[2]-}" in
+  "") trap '_graft_preexec 0 "$_"' DEBUG ;;
+  *_graft_preexec*) ;;
+  *) trap "${_gc_trap[2]}"$'\n''_graft_preexec "$?" "$_"' DEBUG ;;
+esac
+unset _gc_trap
+fi
+`
 
 func generateCompletion(shellName string) string {
 	var buf bytes.Buffer
@@ -42,7 +135,7 @@ func generateCompletion(shellName string) string {
 	case "zsh":
 		rootCmd.GenZshCompletion(&buf) //nolint:errcheck
 	case "bash":
-		rootCmd.GenBashCompletion(&buf) //nolint:errcheck
+		rootCmd.GenBashCompletionV2(&buf, false) //nolint:errcheck
 	case "fish":
 		rootCmd.GenFishCompletion(&buf, true) //nolint:errcheck
 	}
@@ -55,6 +148,7 @@ func generateCompletion(shellName string) string {
 // the custom printf linter's ban on fmt.Fprintf(os.Stdout, ...).
 func generateActivateScript(shellName, exePath string) (string, error) {
 	completionScript := generateCompletion(shellName)
+	binDir, exe := graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath)
 
 	var buf bytes.Buffer
 
@@ -65,20 +159,21 @@ func generateActivateScript(shellName, exePath string) (string, error) {
 if [ -z "$HOME" ]; then
   echo "graft: HOME is not set; cannot activate" >&2
 else
-%[4]s
-export _GC_LOCAL_PATH=%[1]s"$_gc_local_path"
-unset _gc_local_path
-export PATH="$_GC_SHIMS_PATH:$_GC_LOCAL_PATH"
-alias %[3]s=graft
+%[1]s
 function _graft_preexec () {
+  emulate -L zsh
+  setopt extended_glob
   rehash
-  local cmd="$1"
-  local vars=()
+  local word start=1
+  local -a vars
 
-  # Strip leading VAR=val pairs from the command string
-  while [[ "$cmd" =~ '^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=[^[:space:]]*(.*)$' ]]; do
-    vars+=("${match[1]}")
-    cmd="${match[2]}"
+  # Collect the names of the VAR=val words in front of each command of the line
+  for word in ${(z)1}; do
+    case "$word" in
+      (';'|'&'|'&&'|'||'|'|'|'|&'|'('|')'|'{'|'!'|do|then|else|elif|if|while|until|time) start=1 ;;
+      ([A-Za-z_][A-Za-z0-9_]#=*) (( start )) && vars+=("${word%%%%=*}") ;;
+      (*) start=0 ;;
+    esac
   done
 
   # Security: Export env vars directly input from the command line, not the environment
@@ -98,9 +193,9 @@ function _graft_resolve_connection () {
   export GRAFT_CONNECTION
 }
 
-# Tells the daemon about a new directory. The shims are up to date once this returns.
+# Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns.
 function _graft_report_cwd () {
-  if [[ "$PWD" != "$_graft_last_reported_cwd" ]] && \
+  if [[ "$PWD" != "$_graft_last_reported_cwd" && -e "$_GC_STATE_HOME/local/graftd.sock" ]] && \
     %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null; then
     _graft_last_reported_cwd="$PWD"
     rehash
@@ -116,78 +211,115 @@ function _graft_chpwd () {
 }
 
 function _graft_precmd () {
+  emulate -L zsh
   _graft_report_cwd
   _graft_resolve_connection
+  psvar[99]="$GRAFT_CONNECTION"
+  if [[ -n "$_graft_completion_pending" ]]; then
+    _graft_completion_pending=
+    _graft_register_completion
+  fi
 }
 
+GRAFT_CONNECTION=
+_graft_last_reported_cwd=
+_graft_completion_pending=1
 autoload -Uz add-zsh-hook # defines the function used below
 add-zsh-hook preexec _graft_preexec
 add-zsh-hook chpwd _graft_chpwd
 add-zsh-hook precmd _graft_precmd
-if [[ -z "$GRAFT_PROMPT_DISABLE" ]]; then
-  PS1='${GRAFT_CONNECTION:+[$GRAFT_CONNECTION] }'$PS1
+# Shows element 99 of psvar if there is one. Zsh never evaluates it, and needs no option for it.
+if [[ -z "${GRAFT_PROMPT_DISABLE-}" && "${PS1-}" != *'%%(99V.'* ]]; then
+  PS1='%%(99V.[%%99v] .)'"${PS1-}"
 fi
+_graft_report_cwd
 fi
-`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias, sessionSetup)
-		buf.WriteString(completionScript)
-		fmt.Fprintf(&buf, "compdef _graft graft %s\n", grAlias)
+`, fmt.Sprintf(sessionSetup, binDir, exe, grAlias), exe)
+		// _graft_register_completion does this once compdef exists.
+		buf.WriteString(strings.Replace(completionScript, "\ncompdef _graft graft\n", "\n", 1))
+		fmt.Fprintf(&buf, zshCompletion, grAlias)
 	case "bash":
 		fmt.Fprintf(&buf,
 			`
 if [ -z "$HOME" ]; then
   echo "graft: HOME is not set; cannot activate" >&2
 else
-%[4]s
-export _GC_LOCAL_PATH=%[1]s"$_gc_local_path"
-unset _gc_local_path
-export PATH="$_GC_SHIMS_PATH:$_GC_LOCAL_PATH"
-alias %[3]s=graft
+%[1]s
 
-_graft_preexec_fired=0
-_graft_in_precmd=0
 _graft_seen_cwd="$PWD"
+_graft_last_reported_cwd=
+_graft_new_line=1
 
-# Tells the daemon about a new directory. The shims are up to date once this returns.
+# Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns.
 _graft_report_cwd () {
   _graft_seen_cwd="$PWD"
-  if [[ "$PWD" != "$_graft_last_reported_cwd" ]] && \
+  if [[ "$PWD" != "$_graft_last_reported_cwd" && -e "$_GC_STATE_HOME/local/graftd.sock" ]] && \
     %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null; then
     _graft_last_reported_cwd="$PWD"
     hash -r
   fi
 }
 
+# Runs before each command of a line and returns its first argument. It uses no regular expression, since that
+# would change the BASH_REMATCH of the user.
 _graft_preexec () {
-  if [[ "$_graft_in_precmd" == "1" ]]; then
-    return
-  fi
   # Makes the rest of a command line such as "cd project && make" use the shims of the new directory. A
   # subshell does not change the directory of the session.
   if [[ "$PWD" != "$_graft_seen_cwd" && "$BASH_SUBSHELL" == "0" ]]; then
     _graft_report_cwd
   fi
-  if [[ "$_graft_preexec_fired" == "1" ]]; then
-    return
+  if [[ -n "$_graft_new_line" ]]; then
+    _graft_new_line=
+    hash -r
   fi
-  _graft_preexec_fired=1
-  hash -r
-  local full_cmd
-  full_cmd=$(HISTTIMEFORMAT= history 1)
-  full_cmd="${full_cmd#*[0-9] }"
-  local cmd="$full_cmd"
-  local vars=()
-
-  while [[ "$cmd" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=[^[:space:]]*(.*) ]]; do
-    vars+=("${BASH_REMATCH[1]}")
-    cmd="${BASH_REMATCH[2]}"
-  done
-
-  if [[ ${#vars[@]} -gt 0 ]]; then
-    local IFS=,
-    export __INLINE_VARS="${vars[*]}"
-  else
+  if [[ -n "${__INLINE_VARS+x}" ]]; then
     unset __INLINE_VARS
   fi
+  # Without these there is no VAR=val in front of a command
+  if [[ "$BASH_COMMAND" != *=* || "$BASH_COMMAND" != *[[:space:]]* ]]; then
+    return "${1:-0}"
+  fi
+
+  # Collect the names of the VAR=val words in front of the command. A value can be long, and bash copies all of it
+  # for each change, so most of it goes in pieces.
+  local rest="$BASH_COMMAND" vars= name piece skip quote
+  while piece="${rest:0:2000}"; name="${piece%%%%=*}"
+    [[ "$name" != "$piece" && "$name" == [A-Za-z_]* && "$name" != *[!A-Za-z0-9_]* ]]; do
+    vars="$vars,$name"
+    rest="${rest:${#name} + 1}"
+    if [[ "$rest" != *=* || "$rest" != *[[:space:]]* ]]; then
+      break
+    fi
+    quote=
+    while [[ -n "$rest" ]]; do
+      piece="${rest:0:2000}"
+      if [[ -n "$quote" ]]; then
+        skip="${piece%%%%"$quote"*}"
+      else
+        skip="${piece%%%%[\'\"\\\$[:space:]]*}"
+      fi
+      rest="${rest:${#skip}}"
+      if [[ "$skip" == "$piece" ]]; then
+        continue
+      elif [[ -n "$quote" ]]; then
+        rest="${rest:1}" quote=
+        continue
+      fi
+      case "$rest" in
+        [[:space:]]*) break ;;
+        \'*|\"*) quote="${rest:0:1}" rest="${rest:1}" ;;
+        '$('*) quote=")" rest="${rest:2}" ;;
+        \\*) rest="${rest:2}" ;;
+        *) rest="${rest:1}" ;;
+      esac
+    done
+    rest="${rest#"${rest%%%%[![:space:]]*}"}"
+  done
+
+  if [[ -n "$vars" ]]; then
+    export __INLINE_VARS="${vars#,}"
+  fi
+  return "${1:-0}"
 }
 
 _graft_resolve_connection () {
@@ -199,23 +331,31 @@ _graft_resolve_connection () {
   export GRAFT_CONNECTION
 }
 
+# Returns the status of the last command, for the commands that follow in PROMPT_COMMAND. The "&& :" after each
+# call keeps an ERR trap from seeing that status again.
 _graft_precmd () {
-  _graft_in_precmd=1
-  _graft_preexec_fired=0
+  local last_status=$?
+  _graft_new_line=1
   _graft_report_cwd
   _graft_resolve_connection
-  _graft_in_precmd=0
+  return $last_status
 }
 
-trap '_graft_preexec' DEBUG
-PROMPT_COMMAND="_graft_precmd;${PROMPT_COMMAND:+$PROMPT_COMMAND}"
-if [[ -z "$GRAFT_PROMPT_DISABLE" ]]; then
-  PS1='${GRAFT_CONNECTION:+[$GRAFT_CONNECTION] }'"$PS1"
+# A string, or the first entry of an array. An entry of its own would run after the end of a string that something
+# like bash-preexec puts into the first one later.
+if [[ "${PROMPT_COMMAND[*]-}" != *_graft_precmd* ]]; then
+  PROMPT_COMMAND="_graft_precmd && :;${PROMPT_COMMAND-}"
 fi
+if [[ -z "${GRAFT_PROMPT_DISABLE-}" && "${PS1-}" != *'${GRAFT_CONNECTION:+'* ]]; then
+  PS1='${GRAFT_CONNECTION:+[$GRAFT_CONNECTION] }'"${PS1-}"
 fi
-`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias, sessionSetup)
-		buf.WriteString(completionScript)
-		fmt.Fprintf(&buf, "complete -o default -o nospace -F __start_graft %s\n", grAlias)
+_graft_report_cwd
+fi
+`, fmt.Sprintf(sessionSetup, binDir, exe, grAlias), exe)
+		// The package splits words at an @ and has no function of this name in some versions.
+		buf.WriteString(strings.Replace(completionScript, "declare -F _init_completion >/dev/null 2>&1", "false", 1))
+		fmt.Fprintf(&buf, bashCompletion, grAlias)
+		buf.WriteString(bashDebugTrap)
 	case "fish":
 		//nolint:dupword
 		fmt.Fprintf(&buf,
@@ -236,17 +376,32 @@ command sh -c 'umask 077 && mkdir -p "$1"' sh $_GC_SHIMS_PATH
 # Tells the daemon that a shell uses the folder, even if a shell that had the same PID left it.
 command touch $_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/activated
 # The shims of an outer shell would make a shim that looks for a local command find another shim.
-set -gx _GC_LOCAL_PATH %[1]s (string match -v -- "$_GC_STATE_HOME/local/sessions/*/shims" $PATH)
+set -gx _GC_LOCAL_PATH (string match -v -- "$_GC_STATE_HOME/local/sessions/*/shims" $PATH)
+# The folder of this graft goes in front only if the PATH has another graft or none.
+if not contains -- %[2]s (command -s graft)
+  set -gx _GC_LOCAL_PATH %[1]s $_GC_LOCAL_PATH
+end
 set -gx PATH $_GC_SHIMS_PATH $_GC_LOCAL_PATH
-function %[3]s; command graft $argv; end
+# A gr that is something else stays.
+if not type -q %[3]s; or string match -q '*graft' -- "" (readlink (command -s %[3]s) 2>/dev/null)
+  function %[3]s; command graft $argv; end
+  complete -c %[3]s -w graft
+end
 
 function _graft_preexec --on-event fish_preexec
-  set -l cmd $argv[1]
+  set -l start 1
   set -l vars
 
-  while string match -rq '^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=[^[:space:]]*(.*)' -- $cmd
-    set -a vars (string match -r '^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=[^[:space:]]*(.*)' -- $cmd)[2]
-    set cmd (string match -r '^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=[^[:space:]]*(.*)' -- $cmd)[3]
+  # Collect the names of the VAR=val words in front of each command of the line
+  printf '%%s' $argv[1] | read --tokenize --null --local --array words
+  for word in (string replace --all \n ';' -- $words)
+    if contains -- $word ';' '&' '&&' '||' '|' '&|' '!' '{' and or not if while else begin time
+      set start 1
+    else if test $start = 1; and string match -rq '^[A-Za-z_][A-Za-z0-9_]*=' -- $word
+      set -a vars (string split -m 1 = -- $word)[1]
+    else
+      set start 0
+    end
   end
 
   if test (count $vars) -gt 0
@@ -256,10 +411,10 @@ function _graft_preexec --on-event fish_preexec
   end
 end
 
-# Tells the daemon about a new directory. The shims are up to date once this returns, so the rest of a command
+# Tells the daemon, if one runs, about a new directory. The shims are up to date once this returns, so the rest of a command
 # line such as "cd project && make" uses those of the new directory.
 function _graft_report_cwd --on-variable PWD --on-event fish_postexec
-  if test "$PWD" != "$_graft_last_reported_cwd"
+  if test "$PWD" != "$_graft_last_reported_cwd"; and test -e $_GC_STATE_HOME/local/graftd.sock
     if %[2]s report-cwd --pid=$GRAFT_SESSION "$PWD" </dev/null &>/dev/null
       set -g _graft_last_reported_cwd $PWD
     end
@@ -274,26 +429,26 @@ function _graft_update_connection
   end
 end
 
+function _graft_precmd_connection --on-event fish_prompt
+  _graft_update_connection
+end
+
 if not set -q GRAFT_PROMPT_DISABLE
   functions -q _graft_original_fish_prompt; or functions -c fish_prompt _graft_original_fish_prompt
   function fish_prompt
-    _graft_update_connection
+    # The first command of this function, so that the user's prompt sees the status of the last command.
+    set -l prompt (_graft_original_fish_prompt | string collect --no-trim-newlines)
     if test -n "$GRAFT_CONNECTION"
       echo -n "[$GRAFT_CONNECTION] "
     end
-    _graft_original_fish_prompt
-  end
-else
-  function _graft_precmd_connection --on-event fish_prompt
-    _graft_update_connection
+    printf '%%s' "$prompt"
   end
 end
 
 _graft_report_cwd
 end
-`, graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath), grAlias)
+`, binDir, exe, grAlias)
 		buf.WriteString(completionScript)
-		fmt.Fprintf(&buf, "complete -c %s -w graft\n", grAlias)
 	default:
 		return "", errors.Errorf("unknown shell '%s'", shellName)
 	}
