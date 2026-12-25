@@ -23,6 +23,10 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
+// spawnIDEnv is an environment variable with a random ID that every command gets. The processes that a command starts
+// inherit it, so a later daemon can tell them from others.
+const spawnIDEnv = "_GRAFT_SPAWN_ID"
+
 // A LocalRunningCommand is a command running natively on a daemon that started by some client's request.
 // Each input/output stream is directly tied to a native process unless redirected. Out-of-band events like
 // signals and window changes, are pushed directly via syscalls to the underlying pty.
@@ -31,6 +35,7 @@ import (
 // simply handled by the process running itself and the input/output streams being handled by the OS.
 type LocalRunningCommand struct {
 	execCmd *exec.Cmd
+	spawnID string // see spawnIDEnv
 	stdin   io.WriteCloser
 	stdoutR io.Reader
 	stdoutW io.Closer
@@ -221,7 +226,13 @@ func ExecuteLocalCommand(
 	slog.DebugContext(ctx, "starting command", "command", command)
 	execCmd := exec.Command(command[0], command[1:]...) //nolint:gosec,noctx // assumed authorized
 
-	execCmd.Env = append(os.Environ(), "_GRAFT_SPAWNED=true")
+	spawnID, err := newCommandID()
+	if err != nil {
+		return nil, err
+	}
+
+	// Daemons before the spawn ID look for the first variable.
+	execCmd.Env = append(os.Environ(), "_GRAFT_SPAWNED=true", spawnIDEnv+"="+spawnID)
 
 	if allocatePty {
 		execCmd.Env = append(execCmd.Env, "TERM=xterm-256color")
@@ -389,7 +400,7 @@ func ExecuteLocalCommand(
 		}
 	}
 
-	return NewLocalRunningCommand(
+	runningCmd := NewLocalRunningCommand(
 		execCmd,
 		stdin,
 		stdoutR,
@@ -398,7 +409,10 @@ func ExecuteLocalCommand(
 		stderrW,
 		allocatePty,
 		childCloser,
-	), nil
+	)
+	runningCmd.spawnID = spawnID
+
+	return runningCmd, nil
 }
 
 // ListeningPort represents a port being listened on by a process.

@@ -107,7 +107,8 @@ type commandStateEntry struct {
 	PID           int    `json:"pid"`
 	StartedAtUnix int64  `json:"startedAtUnix"`
 	Display       string `json:"display"`
-	Held          bool   `json:"held,omitempty"` // runs under a command holder
+	Held          bool   `json:"held,omitempty"`    // runs under a command holder
+	SpawnID       string `json:"spawnId,omitempty"` // see spawnIDEnv, empty for a held command
 }
 
 // ManagedCommandSpec describes a command being registered.
@@ -162,6 +163,7 @@ type ManagedCommand struct {
 	startedAt   time.Time
 
 	cmd        managedProcess
+	spawnID    string         // see spawnIDEnv, empty for a command that this daemon did not spawn itself
 	holder     *holderProcess // the command's holder connection, nil for a command the daemon spawned itself
 	stdoutRing *outputRing
 	stderrRing *outputRing
@@ -485,6 +487,7 @@ func NewCommandRegistry(statePath string) *CommandRegistry {
 // into ring buffers immediately and its exit is reaped by the registry.
 func (reg *CommandRegistry) Register(cmd *LocalRunningCommand, spec ManagedCommandSpec) (*ManagedCommand, error) {
 	mc := reg.newManagedCommand(cmd, spec, time.Now(), 0, 0)
+	mc.spawnID = cmd.spawnID
 
 	// Kill-policy commands are the piped/programmatic ones (scripts, LSP):
 	// their output is data, so they get TCP-like backpressure - writes block
@@ -695,7 +698,7 @@ func (reg *CommandRegistry) adoptHolder(id string) {
 		}
 
 		// The command may outlive its holder in a process group no one owns now.
-		terminateStaleGroup(state.PID, state.StartedAtUnix, reg.killGrace, id, state.Display)
+		terminateStaleGroup(state.PID, state.StartedAtUnix, state.SpawnID, reg.killGrace, id, state.Display)
 		slog.Info("removing files of a command holder that is gone", "id", id, "command", state.Display)
 		reg.addUnseenExit(id, state)
 		removeHolderFiles(files)
@@ -1035,9 +1038,8 @@ func (reg *CommandRegistry) CloseAll() {
 
 // ReconcileStale kills process groups recorded by a prior daemon incarnation.
 // Without a daemon holding their ptys and rings, such processes are
-// unreachable and eventually wedge; a fresh daemon cleans them up. Guards:
-// the pid must still be a process group leader (our commands always are) and,
-// on Linux, must carry the _GRAFT_SPAWNED environment marker.
+// unreachable and eventually wedge; a fresh daemon cleans them up,
+// if isGroupOfCommand is certain that they are the command's.
 func (reg *CommandRegistry) ReconcileStale() {
 	if reg.statePath == "" {
 		return
@@ -1061,7 +1063,7 @@ func (reg *CommandRegistry) ReconcileStale() {
 			continue
 		}
 
-		terminateStaleGroup(entry.PID, entry.StartedAtUnix, reg.killGrace, entry.ID, entry.Display)
+		terminateStaleGroup(entry.PID, entry.StartedAtUnix, entry.SpawnID, reg.killGrace, entry.ID, entry.Display)
 	}
 
 	reg.mu.Lock()
@@ -1070,22 +1072,11 @@ func (reg *CommandRegistry) ReconcileStale() {
 }
 
 // terminateStaleGroup terminates the process group a previous daemon
-// recorded for a command, escalating to SIGKILL after grace. The group id
-// equals the leader pid graft spawned. If the leader is still alive it must
-// both lead its group and carry the graft spawn marker (PID reuse guard). If
-// the leader is gone but the group still has members, those members can only
-// be descendants of that group (group ids are not reused while members
-// remain).
-func terminateStaleGroup(pid int, startedAtUnix int64, grace time.Duration, id, display string) {
-	if pid <= 0 {
-		return
-	}
-
-	if pgid, pgErr := syscall.Getpgid(pid); pgErr == nil {
-		if pgid != pid || !processLooksGraftSpawned(pid, startedAtUnix) {
-			return
-		}
-	} else if syscall.Kill(-pid, syscall.Signal(0)) != nil {
+// recorded for a command, escalating to SIGKILL after grace. It leaves the
+// group alone unless it is the command's for certain, because the id can
+// belong to another group by now, above all after a restart of the host.
+func terminateStaleGroup(pid int, startedAtUnix int64, spawnID string, grace time.Duration, id, display string) {
+	if !isGroupOfCommand(pid, startedAtUnix, spawnID) {
 		return
 	}
 
@@ -1098,80 +1089,49 @@ func terminateStaleGroup(pid int, startedAtUnix int64, grace time.Duration, id, 
 		return
 	}
 
-	go escalateStaleKill(pid, startedAtUnix, grace)
-}
-
-// escalateStaleKill force-kills a stale process group if it survived SIGTERM
-// past the grace period. The group (not just the leader) is probed for
-// liveness: a group id cannot be reused while any member remains, so members
-// that outlived their leader are still covered.
-func escalateStaleKill(pid int, startedAtUnix int64, grace time.Duration) {
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-
-	<-timer.C
-
-	if err := syscall.Kill(-pid, syscall.Signal(0)); err != nil {
-		return
-	}
-
-	// If the leader itself is alive it must still look like ours: the group
-	// was probed above, but the leader pid alone could have been recycled
-	// into a fresh group leader in the interim.
-	if pgid, pgErr := syscall.Getpgid(pid); pgErr == nil {
-		if pgid != pid || !processLooksGraftSpawned(pid, startedAtUnix) {
+	time.AfterFunc(grace, func() {
+		if !isGroupOfCommand(pid, startedAtUnix, spawnID) {
 			return
 		}
-	}
 
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-		slog.Debug("error killing stale command group", "pid", pid, "error", err)
-	}
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			slog.Debug("error killing stale command group", "pid", pid, "error", err)
+		}
+	})
 }
 
-// processLooksGraftSpawned reports whether the pid appears to be the command
-// graft recorded: on Linux via the _GRAFT_SPAWNED environment marker set on
-// every spawned command, on macOS by matching the process start time against
-// the recorded one (the environment is not inspectable there). On other
-// platforms it reports false so reconcile never signals a process it cannot
-// vouch for.
-func processLooksGraftSpawned(pid int, startedAtUnix int64) bool {
-	switch runtime.GOOS {
-	case osLinux:
-		environRd, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
-		if err != nil {
+// isGroupOfCommand returns whether a process group is that of the command that graft started at the given time with the
+// given spawn ID. On Linux a process in it has to have the spawn ID in its environment, which what a command starts
+// inherits. On macOS, where the environment of others can not be read, the command's first process has to be there still,
+// with its start time. It returns false elsewhere, and for a spawn ID that is not known on Linux.
+func isGroupOfCommand(group int, startedAtUnix int64, spawnID string) bool {
+	return slices.ContainsFunc(runningInGroup(group), func(pid int) bool {
+		switch runtime.GOOS {
+		case osLinux:
+			environ, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
+
+			return err == nil && spawnID != "" && slices.Contains(strings.Split(string(environ), "\x00"), spawnIDEnv+"="+spawnID)
+		case osDarwin:
+			return pid == group && processStartedAt(pid, startedAtUnix)
+		default:
 			return false
 		}
+	})
+}
 
-		return strings.Contains(string(environRd), "_GRAFT_SPAWNED=true")
-	case osDarwin:
-		if startedAtUnix == 0 {
-			return false
-		}
-
-		//nolint:noctx,gosec // quick local probe; the only variable input is an integer pid
-		out, err := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
-		if err != nil {
-			return false
-		}
-
-		started, parseErr := time.ParseInLocation(
-			"Mon Jan  2 15:04:05 2006", strings.TrimSpace(string(out)), time.Local) //nolint:gosmopolitan // ps prints machine-local time
-		if parseErr != nil {
-			return false
-		}
-
-		// A recycled pid virtually never starts within the same second as the
-		// process it replaced.
-		diff := started.Unix() - startedAtUnix
-		if diff < 0 {
-			diff = -diff
-		}
-
-		return diff <= 2
-	default:
+// processStartedAt returns whether a process started within 2 seconds of the given time. A recycled PID virtually never
+// belongs to a process that did.
+func processStartedAt(pid int, startedAtUnix int64) bool {
+	//nolint:noctx,gosec // quick local probe; the only variable input is an integer pid
+	out, err := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
 		return false
 	}
+
+	started, err := time.ParseInLocation(
+		"Mon Jan  2 15:04:05 2006", strings.TrimSpace(string(out)), time.Local) //nolint:gosmopolitan // ps prints machine-local time
+
+	return err == nil && max(started.Unix()-startedAtUnix, startedAtUnix-started.Unix()) <= 2
 }
 
 // newUniqueCommandIDLocked generates a command id not already in use.
@@ -1218,6 +1178,7 @@ func (reg *CommandRegistry) writeStateLocked() {
 			StartedAtUnix: mc.startedAt.Unix(),
 			Display:       mc.display,
 			Held:          held,
+			SpawnID:       mc.spawnID,
 		})
 	}
 
