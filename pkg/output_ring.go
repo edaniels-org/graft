@@ -107,6 +107,24 @@ func (r *outputRing) setReleased(offset uint64) {
 	r.space = make(chan struct{})
 }
 
+// discard is setReleased, and also forgets the data, for a ring from which nobody reads it again.
+func (r *outputRing) discard(offset uint64) {
+	r.setReleased(offset)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.released > r.start {
+		drop := min(r.released-r.start, uint64(len(r.buf)))
+		r.start += drop
+		r.buf = r.buf[drop:]
+	}
+
+	if len(r.buf) == 0 {
+		r.buf = nil
+	}
+}
+
 // Write appends p. In the default mode the oldest bytes beyond capacity are
 // evicted; in lossless mode only released bytes may be evicted and the write
 // blocks until it can complete without losing unconfirmed data.
@@ -147,46 +165,77 @@ func (r *outputRing) writeLossless(p []byte) (int, error) {
 	written := 0
 
 	for written < len(p) {
-		r.mu.Lock()
-
-		if r.closed {
-			r.mu.Unlock()
-
-			return written, errors.New("output ring is closed")
+		n, space, err := r.writeSome(p[written:])
+		if err != nil {
+			return written, err
 		}
 
-		// Free space plus whatever confirmed data may be evicted.
-		evictable := 0
-		if r.released > r.start {
-			evictable = min(int(r.released-r.start), len(r.buf)) //nolint:gosec // bounded by len(buf)
-		}
-
-		space := r.capacity - len(r.buf) + evictable
-		if space <= 0 {
-			wait := r.space
-			r.mu.Unlock()
-
-			<-wait
-
-			continue
-		}
-
-		n := min(space, len(p)-written)
-
-		if over := len(r.buf) + n - r.capacity; over > 0 {
-			r.start += uint64(over)
-			r.buf = append(r.buf[:0], r.buf[over:]...)
-		}
-
-		r.buf = append(r.buf, p[written:written+n]...)
 		written += n
 
-		close(r.notify)
-		r.notify = make(chan struct{})
-		r.mu.Unlock()
+		if n == 0 {
+			<-space
+		}
 	}
 
 	return written, nil
+}
+
+// writeSome writes as much of p as fits now without losing unconfirmed data, and returns how much that is. If it is
+// nothing, the returned channel is closed once there may be room.
+func (r *outputRing) writeSome(p []byte) (int, <-chan struct{}, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return 0, nil, errors.New("output ring is closed")
+	}
+
+	// Free space plus whatever confirmed data may be evicted.
+	evictable := 0
+	if r.released > r.start {
+		evictable = min(int(r.released-r.start), len(r.buf)) //nolint:gosec // bounded by len(buf)
+	}
+
+	n := min(r.capacity-len(r.buf)+evictable, len(p))
+	if n <= 0 {
+		return 0, r.space, nil
+	}
+
+	if over := len(r.buf) + n - r.capacity; over > 0 {
+		r.start += uint64(over)
+		r.buf = append(r.buf[:0], r.buf[over:]...)
+	}
+
+	r.buf = append(r.buf, p[:n]...)
+
+	close(r.notify)
+	r.notify = make(chan struct{})
+
+	return n, nil, nil
+}
+
+// waitReleased waits until data past the absolute offset is confirmed, and returns the offset up to which it is. It
+// returns false if the ring or cancel is closed first.
+func (r *outputRing) waitReleased(offset uint64, cancel <-chan struct{}) (uint64, bool) {
+	for {
+		r.mu.Lock()
+		released, closed, space := r.released, r.closed, r.space
+		r.mu.Unlock()
+
+		if released > offset {
+			return released, true
+		}
+
+		if closed {
+			return 0, false
+		}
+
+		select {
+		case <-space:
+		case <-cancel:
+			return 0, false
+		}
+	}
 }
 
 // Close marks the ring as complete; blocked and future end-of-data reads
@@ -211,6 +260,14 @@ func (r *outputRing) StartOffset() uint64 {
 	defer r.mu.Unlock()
 
 	return r.start
+}
+
+// releasedOffset returns the absolute offset below which data is confirmed consumed.
+func (r *outputRing) releasedOffset() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.released
 }
 
 // EndOffset returns the absolute offset one past the last written byte.

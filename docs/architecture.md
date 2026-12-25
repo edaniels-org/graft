@@ -381,6 +381,8 @@ sequenceDiagram
 
 **Missing output.** Output has absolute offsets, so a client that attaches learns where the replay starts, and says how much is missing before it. `exited` carries the same count.
 
+**Input.** The remote daemon counts the stdin that it takes for a command without a terminal, and reports the offset when a client attaches. It confirms with `StdinAck` what the command was given. The local daemon keeps up to 4 MiB that is not confirmed, and after a broken connection goes on at the reported offset (see `pkg/command_stdin.go`). The remote daemon has room for as much, so input that a command does not read holds up neither signals nor the confirmation of its output, unless an earlier client left so much of it that there is no room. The count of each daemon starts at another offset. If the offset can not be right, or there is none, some input may be missing or would arrive twice, so the command ends with an error. Input typed at a terminal is not counted.
+
 **Older daemons.** A remote daemon without `WaitCommand` or `RemoveCommand` answers "unimplemented", which the local daemon turns into an error that says to update it. A remote daemon that does not know names starts the command without one, and `graft run -d --name` says so.
 
 ## Security model

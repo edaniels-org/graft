@@ -659,6 +659,7 @@ message CommandStarted {
   // not end stdin by half-closing the stream.
   bool accepts_stdin_eof = 4;
   string name = 5; // the requested name; empty from a daemon that does not support names
+  uint64 stdin_offset = 6; // see CommandAttached.stdin_offset
 }
 
 // CommandAttached confirms an attach and reports where output replay begins.
@@ -673,6 +674,15 @@ message CommandAttached {
   CommandPersistence persistence = 6; // see CommandStarted.persistence
   bool accepts_stdin_eof = 7; // see CommandStarted.accepts_stdin_eof
   string connection_name = 8; // filled in by the local daemon with the resolved connection
+  // absolute offset of the next stdin byte the daemon expects. A daemon that sends it confirms stdin with
+  // StdinAck, and takes 4 MiB of unconfirmed stdin without delaying other messages. It is 0 for a command with a
+  // pty, and from a daemon that does not count stdin, and never otherwise. Only for the client of a remote daemon.
+  uint64 stdin_offset = 9;
+}
+
+// StdinAck confirms that the command, or its holder, was given all stdin before the absolute offset.
+message StdinAck {
+  uint64 offset = 1;
 }
 
 message RunCommandResponse {
@@ -682,6 +692,7 @@ message RunCommandResponse {
     int64 exit_status = 3;
     CommandStarted started = 4;
     CommandAttached attached = 5;
+    StdinAck stdin_ack = 6;
   }
 }
 
