@@ -861,6 +861,10 @@ func (srv *Server) syncFilesToConnection(
 	}
 
 	if req.GetResetIgnores() {
+		if err := conn.checkSyncDestination(ctx, sourceDir, toRemote); err != nil {
+			return nil, err
+		}
+
 		if resetErr := resetSyncIgnores(sourceDir); resetErr != nil {
 			return nil, resetErr
 		}

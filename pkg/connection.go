@@ -749,21 +749,16 @@ func (conn *Connection) establishSynchronization(
 		return nil, nil
 	}
 
-	resolvedPath, resolveErr := quickCommands{conn.lockedDaemon()}.RunOneShotCommand(ctx, resolveRemotePathCommand(syncIntent.ToRemote))
-	if resolveErr != nil {
-		return nil, errors.WrapPrefix(resolveErr, "error resolving sync to remote path")
+	syncIntent.ToRemote, err = conn.resolveRemotePath(ctx, syncIntent.ToRemote)
+	if err != nil {
+		return nil, err
 	}
-
-	syncIntent.ToRemote = trimResolvedPath(resolvedPath)
 
 	// Re-check after resolution: an unresolved intent (e.g., "~/foo") may now match
 	// an already-active resolved entry.
 	if existing, ok := synchronizations[syncIntent.FromLocal]; ok {
 		if existing.destination != syncIntent.ToRemote {
-			return nil, errors.Errorf(
-				"synchronization for %q already exists with destination %q (cannot override to %q)",
-				syncIntent.FromLocal, existing.destination, syncIntent.ToRemote,
-			)
+			return nil, otherDestinationError(syncIntent.FromLocal, existing.destination, syncIntent.ToRemote)
 		}
 
 		if syncModesCompatible(existing.defaultFileMode, existing.defaultDirectoryMode,
@@ -854,6 +849,33 @@ func (conn *Connection) establishSynchronization(
 	release = keep
 
 	return shadowed, conn.recordNewSync(ctx, syncManager, syncIntent, sessionID)
+}
+
+// resolveRemotePath returns a remote path with a leading ~/ expanded.
+func (conn *Connection) resolveRemotePath(ctx context.Context, path string) (string, error) {
+	output, err := quickCommands{conn.lockedDaemon()}.RunOneShotCommand(ctx, resolveRemotePathCommand(path))
+
+	return trimResolvedPath(output), errors.WrapPrefix(err, "error resolving sync to remote path")
+}
+
+func otherDestinationError(fromLocal, destination, requested string) error {
+	return errors.Errorf("synchronization for %q already exists with destination %q (cannot override to %q)",
+		fromLocal, destination, requested)
+}
+
+// checkSyncDestination returns an error if a local directory is synced already, and with another remote directory.
+func (conn *Connection) checkSyncDestination(ctx context.Context, fromLocal, toRemote string) error {
+	existing, ok := conn.syncOf(fromLocal)
+	if !ok || existing.ToRemote == toRemote {
+		return nil
+	}
+
+	resolved, err := conn.resolveRemotePath(ctx, toRemote)
+	if err == nil && existing.ToRemote != resolved {
+		return otherDestinationError(fromLocal, existing.ToRemote, resolved)
+	}
+
+	return err
 }
 
 // recordNewSync records a sync whose primary session is established, and
