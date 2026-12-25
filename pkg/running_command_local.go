@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unicode"
 
@@ -36,6 +37,7 @@ type LocalRunningCommand struct {
 	stderrR io.Reader
 	stderrW io.Closer
 
+	ended       atomic.Bool // whether the process has ended and was not reaped
 	isPty       bool
 	childCloser func() error // any child process cleanup (like tty slave close on parents end)
 }
@@ -88,9 +90,8 @@ func (rc *LocalRunningCommand) Signal(sig string) error {
 	return signalCommandGroup(rc.execCmd.Process.Pid, sig)
 }
 
-// signalCommandGroup sends the named signal to the process group led by pid,
-// or to pid alone if the group is already gone. It returns errUnknownSignal
-// for a name signalFromName does not know.
+// signalCommandGroup sends the named signal to the process group led by pid.
+// It returns errUnknownSignal for a name signalFromName does not know.
 func signalCommandGroup(pid int, sig string) error {
 	sigNum, err := signalFromName(sig)
 	if err != nil {
@@ -100,9 +101,7 @@ func signalCommandGroup(pid int, sig string) error {
 	// Commands are started as process group leaders (Setsid for pty commands,
 	// Setpgid otherwise), so signal the whole group to reach grandchildren.
 	if err := syscall.Kill(-pid, sigNum); err != nil {
-		if err := syscall.Kill(pid, sigNum); err != nil {
-			return errors.WrapPrefix(err, "error sending kill signal via syscall")
-		}
+		return errors.WrapPrefix(err, "error sending kill signal via syscall")
 	}
 
 	return nil
@@ -148,27 +147,30 @@ func (rc *LocalRunningCommand) PID() int {
 // Wait simply waits on the underlying process to finish, cleans up any
 // resources it created after waiting, and returns either the exit status or an unexpected error.
 // Like in a shell, the status of a process that a signal ended is 128 plus the signal's number.
+// The process is not reaped before Release, so until then no other process or process group has its PID.
 func (rc *LocalRunningCommand) Wait() (int, error) {
 	defer errors.UncheckedFunc(rc.childCloser)
 
-	state, err := rc.execCmd.Process.Wait()
+	exitStatus, err := waitWithoutReaping(rc.execCmd.Process.Pid)
 	if err != nil {
-		return -1, errors.Wrap(err)
+		return -1, err
 	}
 
-	if waitStatus, ok := state.Sys().(syscall.WaitStatus); ok && waitStatus.Signaled() {
-		return 128 + int(waitStatus.Signal()), nil
-	}
+	rc.ended.Store(true)
 
-	return state.ExitCode(), nil
+	return exitStatus, nil
 }
 
-// Release cleans up the stdout/err pipes/ptys which is important to do after Wait
+// Release reaps the process if Wait saw it end, and cleans up the stdout/err pipes/ptys which is important to do after Wait
 // since a pty may have buffered data that if we were to close it during wait, may
 // be racily discarded by readers of the command.
 func (rc *LocalRunningCommand) Release() {
 	defer rc.stdoutW.Close()
 	defer rc.stderrW.Close()
+
+	if rc.ended.Swap(false) {
+		errors.UncheckedValue(rc.execCmd.Process.Wait())
+	}
 }
 
 // ForceCloseOutputs closes the command's output readers, unblocking reads

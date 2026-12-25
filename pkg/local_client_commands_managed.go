@@ -96,8 +96,9 @@ func exitStatusText(exitStatus int64) string {
 	return strconv.FormatInt(exitStatus, 10)
 }
 
-// KillManagedCommand signals a managed command's process group. An empty
-// signal means SIGTERM; an empty connectionName searches all connections.
+// KillManagedCommand signals a managed command's process group, or what is
+// left of it if the command has exited. An empty signal means SIGTERM; an
+// empty connectionName searches all connections.
 func (client *LocalClient) KillManagedCommand(ctx context.Context, commandID, connectionName, signal string) error {
 	resp, err := client.KillCommand(ctx, &graftv1.KillCommandRequest{
 		CommandId:      commandID,
@@ -109,7 +110,12 @@ func (client *LocalClient) KillManagedCommand(ctx context.Context, commandID, co
 	}
 
 	if resp.GetWasExited() {
-		fmt.Fprintf(client.outWriter, "already exited (status %s)\n", exitStatusText(resp.GetExitStatus()))
+		var rest string
+		if resp.GetRestSignaled() {
+			rest = "; sent " + strings.ToUpper(cmp.Or(signal, SignalTerminate)) + " to the processes it left running"
+		}
+
+		fmt.Fprintf(client.outWriter, "already exited (status %s)%s\n", exitStatusText(resp.GetExitStatus()), rest)
 	}
 
 	return nil

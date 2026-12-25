@@ -31,7 +31,7 @@ const (
 
 	// groupExitPollInterval is how often a terminated command group is checked for members that are
 	// still running after its leader exited.
-	groupExitPollInterval = 20 * time.Millisecond
+	groupExitPollInterval = 50 * time.Millisecond
 
 	// defaultDetachKillDelay is how long a kill-policy command survives after
 	// its client stream breaks without an explicit goodbye. Deliberate exits
@@ -142,7 +142,6 @@ func (a *commandAttachment) Canceled() <-chan struct{} {
 type managedProcess interface {
 	PID() int
 	Stdin() io.WriteCloser
-	Signal(sig string) error
 	NotifyWindowChange(h, w int) error
 	Wait() (int, error)
 	ForceCloseOutputs()
@@ -181,6 +180,10 @@ type ManagedCommand struct {
 	exitedAt   time.Time
 	exitStatus int
 	exitErr    error
+	rest       []groupMember // what was left of the process group when the command exited, nil if that is not known
+	reaped     bool          // whether the first process of a command without a holder was reaped, or is about to be
+
+	kills sync.WaitGroup // the killGroupWithGrace calls that still need the process group
 }
 
 // ID returns the command's registry identifier.
@@ -296,14 +299,13 @@ func (mc *ManagedCommand) outRing() *outputRing { return mc.stdoutRing }
 // errRing returns the ring holding drained stderr.
 func (mc *ManagedCommand) errRing() *outputRing { return mc.stderrRing }
 
-// Signal signals the command's process group. It returns an error once the command has exited, because
-// another process group can have its id by then.
+// Signal is signalGroup for a command that has not exited, and returns errCommandFinished for any other.
 func (mc *ManagedCommand) Signal(sig string) error {
 	if _, exited, _ := mc.ExitStatus(); exited { //nolint:errcheck // liveness peek only
-		return errors.New("command has exited")
+		return errors.Wrap(errCommandFinished)
 	}
 
-	return errors.Wrap(mc.cmd.Signal(sig))
+	return mc.signalGroup(sig)
 }
 
 // NotifyWindowChange delegates to the underlying command's pty.
@@ -388,55 +390,41 @@ func (mc *ManagedCommand) KillWithEscalation() {
 	go mc.killGroupWithGrace(mc.reg.killGrace)
 }
 
-// killGroupWithGrace terminates the command's process group, escalating to
-// SIGKILL if any of it is still running after the grace period.
+// killGroupWithGrace terminates the command's process group, and sends SIGKILL to what is left of it after the grace
+// period. The group outlives its leader when a shell dies from the SIGTERM and the command it ran does not. It returns once
+// nothing is left. It does nothing if the command has exited.
 func (mc *ManagedCommand) killGroupWithGrace(grace time.Duration) {
-	if _, exited, _ := mc.ExitStatus(); exited { //nolint:errcheck // liveness peek only
-		// Already gone; signaling the recorded (possibly reused) pid would be
-		// worse than doing nothing.
+	mc.mu.Lock()
+
+	if mc.exited {
+		mc.mu.Unlock()
+
 		return
 	}
 
-	if err := mc.Signal(SignalTerminate); err != nil {
+	mc.kills.Add(1)
+	mc.mu.Unlock()
+
+	defer mc.kills.Done()
+
+	if err := mc.signalGroup(SignalTerminate); err != nil {
 		slog.Debug("error terminating command group", "id", mc.id, "error", err)
 	}
 
 	graceOver := time.After(grace)
-
-	select {
-	case <-mc.done:
-		mc.killRestOfGroup(graceOver)
-
-		return
-	case <-graceOver:
-	}
-
-	if err := mc.Signal(SignalKill); err != nil {
-		slog.Debug("error killing command group", "id", mc.id, "error", err)
-	}
-}
-
-// killRestOfGroup waits for the rest of the command's process group to exit after its leader did, and
-// sends SIGKILL to what is left once graceOver fires. The group outlives its leader when a shell dies
-// from the SIGTERM and the command it ran does not. Its id cannot be reused while it has members, so it
-// is left alone as soon as it is seen empty.
-func (mc *ManagedCommand) killRestOfGroup(graceOver <-chan time.Time) {
 	ticker := time.NewTicker(groupExitPollInterval)
+
 	defer ticker.Stop()
 
-	for killNow := false; syscall.Kill(-mc.PID(), syscall.Signal(0)) == nil; {
-		if killNow {
-			if err := syscall.Kill(-mc.PID(), syscall.SIGKILL); err != nil {
-				slog.Debug("error killing what is left of the command group", "id", mc.id, "error", err)
-			}
-
-			return
-		}
-
+	for len(runningInGroup(mc.PID())) > 0 {
 		select {
 		case <-ticker.C:
 		case <-graceOver:
-			killNow = true
+			if err := mc.signalGroup(SignalKill); err != nil {
+				slog.Debug("error killing command group", "id", mc.id, "error", err)
+			}
+
+			return
 		}
 	}
 }
@@ -630,6 +618,15 @@ func (reg *CommandRegistry) registerHeld(
 	mc.id = id
 	mc.holder = hp
 
+	state, err := readHolderState(commandHolderFiles(reg.holderDir, id).state)
+	if err != nil {
+		hp.disconnect()
+
+		return nil, err
+	}
+
+	hp.holderPID = state.HolderPID
+
 	reg.mu.Lock()
 
 	if _, exists := reg.commands[id]; reg.closed || exists {
@@ -789,6 +786,13 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 	mc.exitedAt = time.Now()
 	mc.exitStatus = status
 	mc.exitErr = waitErr
+
+	if mc.holder == nil {
+		mc.rest = groupMembers(mc.PID())
+	} else {
+		mc.rest = mc.holder.rest
+	}
+
 	// A kill-policy command that exits with nobody attached has no one left
 	// to deliver its status to by design; forget it immediately.
 	forget := mc.persistence == persistenceKill && mc.current == nil
@@ -809,9 +813,16 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 	reg.writeStateLocked()
 	reg.mu.Unlock()
 
-	// A command holder exits on this, so the command must be saved by now.
-	mc.cmd.Release()
 	close(mc.done)
+
+	mc.kills.Wait()
+	mc.mu.Lock()
+	mc.reaped = true
+	mc.mu.Unlock()
+
+	// This gives the PID free, and with it the id of the process group. A command holder exits on it, so the command must
+	// be saved by now.
+	mc.cmd.Release()
 }
 
 // Get returns the managed command with the given id, or else the one with the given name. Of several

@@ -88,8 +88,12 @@ var (
 )
 
 var killCmd = &cobra.Command{
-	Use:               "kill <id or name>",
-	Short:             "Signal a managed command's process group",
+	Use:   "kill <id or name>",
+	Short: "Signal a managed command's process group",
+	Long: "Signal a managed command's process group, SIGTERM by default.\n\n" +
+		"It sends one signal and does not follow up with SIGKILL. A program that\n" +
+		"ignores SIGTERM ends with --signal KILL, also after the command that\n" +
+		"started it has ended, as long as 'graft ps' lists that command.",
 	Args:              cobra.ExactArgs(1),
 	ValidArgsFunction: completeCommandIDs,
 	RunE: func(cmd *cobra.Command, args []string) error {

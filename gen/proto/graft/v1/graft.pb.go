@@ -4664,9 +4664,11 @@ func (x *KillCommandRequest) GetEscalate() bool {
 
 type KillCommandResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The command had already exited, so nothing was signaled.
-	WasExited     bool  `protobuf:"varint,1,opt,name=was_exited,json=wasExited,proto3" json:"was_exited,omitempty"`
-	ExitStatus    int64 `protobuf:"varint,2,opt,name=exit_status,json=exitStatus,proto3" json:"exit_status,omitempty"` // meaningful only when was_exited is true
+	// The command had already exited.
+	WasExited  bool  `protobuf:"varint,1,opt,name=was_exited,json=wasExited,proto3" json:"was_exited,omitempty"`
+	ExitStatus int64 `protobuf:"varint,2,opt,name=exit_status,json=exitStatus,proto3" json:"exit_status,omitempty"` // meaningful only when was_exited is true
+	// Processes that the exited command left in its process group were signaled.
+	RestSignaled  bool `protobuf:"varint,3,opt,name=rest_signaled,json=restSignaled,proto3" json:"rest_signaled,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4713,6 +4715,13 @@ func (x *KillCommandResponse) GetExitStatus() int64 {
 		return x.ExitStatus
 	}
 	return 0
+}
+
+func (x *KillCommandResponse) GetRestSignaled() bool {
+	if x != nil {
+		return x.RestSignaled
+	}
+	return false
 }
 
 type DetachCommandRequest struct {
@@ -6348,12 +6357,13 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
 	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\x12\x16\n" +
 	"\x06signal\x18\x03 \x01(\tR\x06signal\x12\x1a\n" +
-	"\bescalate\x18\x04 \x01(\bR\bescalate\"U\n" +
+	"\bescalate\x18\x04 \x01(\bR\bescalate\"z\n" +
 	"\x13KillCommandResponse\x12\x1d\n" +
 	"\n" +
 	"was_exited\x18\x01 \x01(\bR\twasExited\x12\x1f\n" +
 	"\vexit_status\x18\x02 \x01(\x03R\n" +
-	"exitStatus\"^\n" +
+	"exitStatus\x12#\n" +
+	"\rrest_signaled\x18\x03 \x01(\bR\frestSignaled\"^\n" +
 	"\x14DetachCommandRequest\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +

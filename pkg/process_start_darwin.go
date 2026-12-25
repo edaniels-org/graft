@@ -20,3 +20,43 @@ func processStartTime(pid int) (string, error) {
 
 	return fmt.Sprintf("%d.%06d", started.Sec, started.Usec), nil
 }
+
+// processParent returns the PID of the parent of a process, or 0 if that is not known.
+func processParent(pid int) int {
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return 0
+	}
+
+	return int(info.Eproc.Ppid)
+}
+
+const syscallWaitID = unix.SYS_WAITID //nolint:staticcheck // libSystem has it too, but no Go package wraps it
+
+// waitInfo is siginfo_t as waitid fills it.
+type waitInfo struct {
+	Signo, Errno, Code, PID int32
+	UID                     uint32
+	Status                  int32
+	_                       [80]byte
+}
+
+// processGroupPIDs returns the PIDs of the running processes of a process group. A process that ended does not count,
+// also if nothing took its exit status yet.
+func processGroupPIDs(group int) []int {
+	const processEnded = 5 // SZOMB in sys/proc.h
+
+	infos, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", group)
+	if err != nil {
+		return nil
+	}
+
+	pids := make([]int, 0, len(infos))
+	for i := range infos {
+		if infos[i].Proc.P_stat != processEnded {
+			pids = append(pids, int(infos[i].Proc.P_pid))
+		}
+	}
+
+	return pids
+}

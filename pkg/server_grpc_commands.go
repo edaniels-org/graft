@@ -135,7 +135,7 @@ func listConnectionCommands(ctx context.Context, conn *Connection, label string)
 	return commands, nil
 }
 
-// KillCommand signals a managed command's process group.
+// KillCommand signals a managed command's process group, or what is left of it if the command has exited.
 func (srv *Server) KillCommand(
 	ctx context.Context,
 	req *graftv1.KillCommandRequest,
@@ -151,24 +151,49 @@ func (srv *Server) KillCommand(
 			return nil, errors.Wrap(status.Error(codes.NotFound, "no such command: "+req.GetCommandId()))
 		}
 
-		if exitStatus, exited, _ := managed.ExitStatus(); exited { //nolint:errcheck // liveness peek only
-			// Nothing left to signal, and nobody left to deliver a kill-policy command's exit to.
-			srv.removeDelivered(managed)
+		if _, exited, _ := managed.ExitStatus(); !exited { //nolint:errcheck // liveness peek only
+			if req.GetEscalate() {
+				managed.KillWithEscalation()
 
-			return &graftv1.KillCommandResponse{WasExited: true, ExitStatus: int64(exitStatus)}, nil
+				return &graftv1.KillCommandResponse{}, nil
+			}
+
+			err := managed.Signal(sig)
+			if err == nil {
+				return &graftv1.KillCommandResponse{}, nil
+			}
+
+			if !errors.Is(err, errCommandFinished) && status.Code(err) != codes.FailedPrecondition {
+				return nil, err
+			}
+
+			// The shell is gone, and the command counts as exited once its output is closed, some seconds later.
+			select {
+			case <-managed.Done():
+			case <-time.After(managed.reg.killGrace + managed.reg.drainGrace):
+				return nil, err
+			case <-ctx.Done():
+				return nil, err
+			}
 		}
 
-		if req.GetEscalate() {
-			managed.KillWithEscalation()
+		exitStatus, _, _ := managed.ExitStatus() //nolint:errcheck // reported to attached clients
+		resp := &graftv1.KillCommandResponse{WasExited: true, ExitStatus: int64(exitStatus)}
 
-			return &graftv1.KillCommandResponse{}, nil
+		// Only a client that is gone asks for escalation. What the command left running then stays.
+		if !req.GetEscalate() {
+			err := managed.signalGroup(sig)
+			if err != nil && !errors.Is(err, errCommandFinished) {
+				return nil, err
+			}
+
+			resp.RestSignaled = err == nil
 		}
 
-		if err := managed.Signal(sig); err != nil {
-			return nil, err
-		}
+		// Nobody is left to deliver a kill-policy command's exit to.
+		srv.removeDelivered(managed)
 
-		return &graftv1.KillCommandResponse{}, nil
+		return resp, nil
 	}
 
 	conn, err := srv.findCommandConnection(ctx, req.GetConnectionName(), req.GetCommandId())

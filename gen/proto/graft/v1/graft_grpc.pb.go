@@ -176,7 +176,8 @@ type GraftServiceClient interface {
 	// ListCommands lists managed commands. On a local daemon, results are aggregated
 	// across connections; on a remote daemon, they are its own managed commands.
 	ListCommands(ctx context.Context, in *ListCommandsRequest, opts ...grpc.CallOption) (*ListCommandsResponse, error)
-	// KillCommand signals a managed command's process group.
+	// KillCommand signals a managed command's process group, or what is left of it if the command has exited. It fails
+	// if it can not tell whether a group with that id is still the command's.
 	KillCommand(ctx context.Context, in *KillCommandRequest, opts ...grpc.CallOption) (*KillCommandResponse, error)
 	// DetachCommand disconnects a managed command's attached client (if any),
 	// leaving the command running and re-attachable. The command is flipped to
@@ -734,7 +735,8 @@ type GraftServiceServer interface {
 	// ListCommands lists managed commands. On a local daemon, results are aggregated
 	// across connections; on a remote daemon, they are its own managed commands.
 	ListCommands(context.Context, *ListCommandsRequest) (*ListCommandsResponse, error)
-	// KillCommand signals a managed command's process group.
+	// KillCommand signals a managed command's process group, or what is left of it if the command has exited. It fails
+	// if it can not tell whether a group with that id is still the command's.
 	KillCommand(context.Context, *KillCommandRequest) (*KillCommandResponse, error)
 	// DetachCommand disconnects a managed command's attached client (if any),
 	// leaving the command running and re-attachable. The command is flipped to

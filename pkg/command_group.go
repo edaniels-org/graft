@@ -1,0 +1,96 @@
+package graft
+
+import (
+	"slices"
+	"syscall"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/edaniels/graft/errors"
+)
+
+// A groupMember is a process of a command's process group. Its [processStartTime] tells it from a later process with the
+// same PID.
+type groupMember struct {
+	PID     int    `json:"pid"`
+	Started string `json:"started"`
+}
+
+// runningInGroup returns the PIDs of the running processes of a process group. A process that has ended does not count,
+// also if nothing took its exit status yet.
+func runningInGroup(group int) []int {
+	// Zero and -1 mean other processes than those of a group.
+	if group <= 1 || errors.Is(syscall.Kill(-group, 0), syscall.ESRCH) {
+		return nil
+	}
+
+	pids := processGroupPIDs(group)
+	if len(pids) == 0 {
+		// The list is not read at once, so a process that starts another one and ends meanwhile can hide both.
+		pids = processGroupPIDs(group)
+	}
+
+	return pids
+}
+
+// groupMembers returns the running processes of a process group. It returns nil only if there are some, but the host does
+// not tell when they started.
+func groupMembers(group int) []groupMember {
+	members := []groupMember{}
+	pids := runningInGroup(group)
+
+	for _, pid := range pids {
+		// A process can be gone by now.
+		if started, err := processStartTime(pid); err == nil {
+			members = append(members, groupMember{PID: pid, Started: started})
+		}
+	}
+
+	if len(pids) > 0 && len(members) == 0 {
+		return nil
+	}
+
+	return members
+}
+
+// ownsGroup returns whether the process group with the command's id is the command's for certain. It is while the
+// command's first process has not been reaped, because its PID is not given out again before that. Afterwards it is as
+// long as a process is in it that the command left there. Assumes mc.mu held.
+func (mc *ManagedCommand) ownsGroup(running []int) bool {
+	if mc.holder == nil && !mc.reaped {
+		return true
+	}
+
+	// The holder has no other child, and one from before this check reaps it at once.
+	if mc.holder != nil && processParent(mc.PID()) == mc.holder.holderPID {
+		return true
+	}
+
+	return slices.ContainsFunc(mc.rest, func(member groupMember) bool {
+		started, err := processStartTime(member.PID)
+
+		return err == nil && started == member.Started && slices.Contains(running, member.PID)
+	})
+}
+
+// signalGroup signals the process group of a command, which can outlive the command. It returns errCommandFinished if
+// nothing is left of the group, and FailedPrecondition if the group can be another one that got the id later.
+func (mc *ManagedCommand) signalGroup(sig string) error {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+
+	running := runningInGroup(mc.PID())
+
+	if len(running) == 0 || mc.rest != nil && len(mc.rest) == 0 {
+		return errors.Wrap(errCommandFinished)
+	}
+
+	if !mc.ownsGroup(running) {
+		return errors.Wrap(status.Errorf(codes.FailedPrecondition,
+			"command %s has ended, and graft can not tell whether process group %d on its host is what is left of it; "+
+				"look for the group in 'ps -eo pgid,pid,args' there, and end it with 'kill -- -%d'", mc.id, mc.PID(), mc.PID()))
+	}
+
+	return signalCommandGroup(mc.PID(), sig)
+}

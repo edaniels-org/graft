@@ -517,6 +517,11 @@ func TestCommandRegistryKillReachesGroupThatOutlivesItsLeader(t *testing.T) {
 	}{
 		{"ignores SIGTERM", `trap "" TERM; echo $$; exec sleep 300`, 500 * time.Millisecond, false},
 		{
+			"ignores SIGTERM and hands over to a child",
+			`trap "" TERM; echo $$; exec >/dev/null 2>&1; sleep 0.2; sleep 300 &`,
+			500 * time.Millisecond, false,
+		},
+		{
 			"cleans up within the grace period",
 			`trap "sleep 0.5; touch ` + cleanedPath + `; exit" TERM; echo $$; while :; do sleep 0.05; done`,
 			30 * time.Second, true,
@@ -536,13 +541,14 @@ func TestCommandRegistryKillReachesGroupThatOutlivesItsLeader(t *testing.T) {
 			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 			test.That(t, err, test.ShouldBeNil)
 			t.Cleanup(func() {
-				_ = syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // best-effort test cleanup
+				_ = syscall.Kill(-managed.PID(), syscall.SIGKILL) //nolint:errcheck // best-effort test cleanup
 			})
 
 			start := time.Now()
 
 			reg.CloseAll()
 			waitForProcessGone(t, pid)
+			test.That(t, waitFor(t, func() bool { return len(runningInGroup(managed.PID())) == 0 }), test.ShouldBeNil)
 
 			// Shutdown must not sit out a grace period that nothing needs.
 			test.That(t, time.Since(start), test.ShouldBeLessThan, 10*time.Second)

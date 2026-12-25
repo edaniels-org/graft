@@ -5,6 +5,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/edaniels/graft/errors"
 )
@@ -17,19 +20,88 @@ func processStartTime(pid int) (string, error) {
 		return "", errors.Wrap(err)
 	}
 
+	fields, err := readProcessStat(pid)
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(bootID)) + "." + fields[statStartTime], nil
+}
+
+// processParent returns the PID of the parent of a process, or 0 if that is not known.
+func processParent(pid int) int {
+	fields, err := readProcessStat(pid)
+	if err != nil {
+		return 0
+	}
+
+	parent, err := strconv.Atoi(fields[statParent])
+	if err != nil {
+		return 0
+	}
+
+	return parent
+}
+
+const syscallWaitID = unix.SYS_WAITID
+
+// waitInfo is siginfo_t as waitid fills it.
+type waitInfo struct {
+	Signo, Errno, Code, _ int32
+	PID                   int32
+	UID                   uint32
+	Status                int32
+	_                     [100]byte
+}
+
+// Fields that readProcessStat returns, and how many it returns at least.
+const (
+	statState     = 0
+	statParent    = 1
+	statStartTime = 19
+	statFields    = 20
+)
+
+// readProcessStat returns the fields of a process's stat file that come after the name of the program.
+func readProcessStat(pid int) ([]string, error) {
 	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
-		return "", errors.Wrap(err)
+		return nil, errors.Wrap(err)
 	}
 
-	// The second field is the name of the program in parentheses, which can hold spaces and parentheses. The
-	// start time is field 22, so the 20th one after the name.
-	const startTimeIndex = 19
-
+	// The name is in parentheses, which can hold spaces and parentheses.
 	fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
-	if len(fields) <= startTimeIndex {
-		return "", errors.Errorf("unexpected contents of the stat file of process %d", pid)
+	if len(fields) < statFields {
+		return nil, errors.Errorf("unexpected contents of the stat file of process %d", pid)
 	}
 
-	return strings.TrimSpace(string(bootID)) + "." + fields[startTimeIndex], nil
+	return fields, nil
+}
+
+// processGroupPIDs returns the PIDs of the running processes of a process group. A process that ended does not count,
+// also if nothing takes its exit status, as in a container without an init.
+func processGroupPIDs(group int) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil || len(entries) == 0 {
+		return []int{group} // there is no list without /proc, and the group exists
+	}
+
+	var pids []int
+
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+
+		if pgid, err := syscall.Getpgid(pid); err != nil || pgid != group {
+			continue
+		}
+
+		if fields, err := readProcessStat(pid); err == nil && fields[statState] != "Z" {
+			pids = append(pids, pid)
+		}
+	}
+
+	return pids
 }

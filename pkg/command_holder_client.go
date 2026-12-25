@@ -205,14 +205,15 @@ func handshakeCommandHolder(conn net.Conn) (*holderProcess, error) {
 }
 
 // A holderProcess is a daemon's connection to a command holder. It stands in
-// for the held command. Input and signals go to the holder as frames, and
-// drainInto copies the holder's output and exit into the daemon's registry.
+// for the held command. Input goes to the holder as frames, and drainInto
+// copies the holder's output and exit into the daemon's registry.
 type holderProcess struct {
 	conn         net.Conn
 	reader       *bufio.Reader
 	pid          int
 	stdoutOffset uint64 // where the holder's output starts on this connection
 	stderrOffset uint64
+	holderPID    int
 
 	sendMu sync.Mutex
 
@@ -220,6 +221,7 @@ type holderProcess struct {
 	gotExit    bool
 	exitStatus int
 	exitErr    error
+	rest       []groupMember // see ManagedCommand.rest, nil from a holder that does not tell
 }
 
 // send writes one frame to the holder.
@@ -260,6 +262,7 @@ func (hp *holderProcess) drainInto(stdoutRing, stderrRing *outputRing, wg *sync.
 
 			hp.gotExit = true
 			hp.exitStatus = exit.Status
+			hp.rest = exit.Rest
 
 			if exit.Error != "" {
 				hp.exitErr = errors.New(exit.Error)
@@ -289,13 +292,6 @@ func (hp *holderProcess) PID() int { return hp.pid }
 // Stdin returns a writer that sends stdin frames. Closing it does nothing, since
 // held commands keep stdin open for later attachments.
 func (hp *holderProcess) Stdin() io.WriteCloser { return holderStdin{hp: hp} }
-
-// Signal signals the command's process group directly rather than through
-// the holder, so a stdin backlog in the holder cannot delay a kill. It
-// returns errUnknownSignal for a name signalFromName does not know.
-func (hp *holderProcess) Signal(sig string) error {
-	return signalCommandGroup(hp.pid, sig)
-}
 
 // NotifyWindowChange asks the holder to resize the command's pty.
 func (hp *holderProcess) NotifyWindowChange(h, w int) error {
