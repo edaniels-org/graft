@@ -244,9 +244,10 @@ func (eps *EnvProviderSet) discoverAndCacheSearchPaths(ctx context.Context, dir 
 }
 
 // bashMiseHook evaluates mise before each command. The argument of the function sets $_ again to what it was, and the
-// redirections hide the hook from set -x and the message of a shell that has no DEBUG trap.
+// redirections hide the hook from set -x and the message of a shell that has no DEBUG trap. For the newline at the end see
+// makeCommandWrappedInShell.
 const bashMiseHook = `_graft_mise_hook() { eval "$(mise hook-env -s bash 2>/dev/null)"; }; ` +
-	`trap '{ _graft_mise_hook "$_"; } 2>/dev/null' DEBUG 2>/dev/null; `
+	`trap '{ _graft_mise_hook "$_"; } 2>/dev/null' DEBUG 2>/dev/null` + "\n"
 
 // zshMiseHook evaluates mise now, after each change of directory and after each mise command. It keeps
 // the user's own chpwd and mise functions.
