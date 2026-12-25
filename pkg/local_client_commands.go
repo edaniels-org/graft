@@ -2,6 +2,7 @@ package graft
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -810,7 +811,7 @@ func quoteEmptyArguments(arguments []string) []string {
 }
 
 // RunCommandMultiTarget runs a command on all connections whose names match the given glob pattern.
-// Output from each connection is prefixed with [connection-name]. Stdin is broadcast to all.
+// Each line of output is prefixed with [connection-name]. Stdin is broadcast to all.
 // Returns the highest exit code across all connections.
 func (client *LocalClient) RunCommandMultiTarget(
 	ctx context.Context,
@@ -840,7 +841,7 @@ func (client *LocalClient) RunCommandMultiTarget(
 
 	arguments = quoteEmptyArguments(arguments)
 
-	if err := checkUTF8(append([]string{command}, arguments...)...); err != nil {
+	if err := checkUTF8(append([]string{client.cwd, command}, arguments...)...); err != nil {
 		return 0, err
 	}
 
@@ -859,13 +860,15 @@ func (client *LocalClient) RunCommandMultiTarget(
 	for _, name := range names {
 		pr, pw := io.Pipe()
 		stdinWriters = append(stdinWriters, pw)
+		variables := client.variablesForCommand(ctx, RunCommandOptions{ConnectionName: name})
 
 		wg.Add(1)
 
-		go func(connName string, stdin io.Reader) {
+		go func(connName string, stdin *io.PipeReader) {
 			defer wg.Done()
+			defer stdin.Close()
 
-			code, err := client.runCommandOnTarget(ctx, connName, command, arguments, stdin, &writeMu)
+			code, err := client.runCommandOnTarget(ctx, connName, command, arguments, variables, stdin, &writeMu)
 			if err != nil {
 				writeMu.Lock()
 				fmt.Fprintf(client.errWriter, "[%s] error: %s\n", connName, Printable(err.Error()))
@@ -884,29 +887,43 @@ func (client *LocalClient) RunCommandMultiTarget(
 		}(name, pr)
 	}
 
-	go func() {
-		writers := make([]io.Writer, len(stdinWriters))
-		for i, pw := range stdinWriters {
-			writers[i] = pw
-		}
-
-		//nolint:errcheck
-		io.Copy(io.MultiWriter(writers...), os.Stdin)
-
-		for _, pw := range stdinWriters {
-			pw.Close()
-		}
-	}()
+	go copyToAll(client.stdin, stdinWriters)
 
 	wg.Wait()
 
 	return maxExit, nil
 }
 
+// copyToAll copies from a reader to every pipe until its read side is closed, and closes the pipes at the end.
+func copyToAll(from io.Reader, to []*io.PipeWriter) {
+	defer func() {
+		for _, pipe := range to {
+			pipe.Close()
+		}
+	}()
+
+	var buf [32 << 10]byte
+
+	for len(to) > 0 {
+		n, err := from.Read(buf[:])
+		if n > 0 {
+			to = slices.DeleteFunc(to, func(pipe *io.PipeWriter) bool {
+				_, writeErr := pipe.Write(buf[:n])
+
+				return writeErr != nil
+			})
+		}
+
+		if err != nil {
+			return
+		}
+	}
+}
+
 func (client *LocalClient) runCommandOnTarget(
 	ctx context.Context,
 	connectionName, command string,
-	arguments []string,
+	arguments, variables []string,
 	stdin io.Reader,
 	writeMu *sync.Mutex,
 ) (int, error) {
@@ -919,8 +936,10 @@ func (client *LocalClient) runCommandOnTarget(
 		Data: &graftv1.RunCommandRequest_Start{
 			Start: &graftv1.StartCommand{
 				ConnectionName: connectionName,
+				Cwd:            client.cwd,
 				Command:        command,
 				Arguments:      arguments,
+				ExtraEnv:       variables,
 				ExactCommand:   true,
 				Sudo:           os.Geteuid() == 0,
 				RedirectStdout: true,
@@ -951,7 +970,7 @@ func (client *LocalClient) runCommandOnTarget(
 	go func() {
 		defer runningCmd.Stdin().Close()
 
-		if _, err := io.Copy(runningCmd.Stdin(), stdin); err != nil {
+		if _, err := io.Copy(runningCmd.Stdin(), stdin); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 			slog.ErrorContext(ctx, "error copying stdin", "connection", connectionName, "error", err)
 		}
 	}()
@@ -959,12 +978,16 @@ func (client *LocalClient) runCommandOnTarget(
 	var outputWg sync.WaitGroup
 
 	outputWg.Go(func() {
+		defer outW.finish()
+
 		if _, err := io.Copy(outW, runningCmd.Stdout()); err != nil {
 			slog.ErrorContext(ctx, "error copying stdout", "connection", connectionName, "error", err)
 		}
 	})
 
 	outputWg.Go(func() {
+		defer errW.finish()
+
 		if _, err := io.Copy(errW, runningCmd.Stderr()); err != nil {
 			slog.ErrorContext(ctx, "error copying stderr", "connection", connectionName, "error", err)
 		}
@@ -981,26 +1004,54 @@ func (client *LocalClient) runCommandOnTarget(
 	return waitStatus, nil
 }
 
+// maxHeldLine is how much of a line without an end a prefixWriter holds back.
+const maxHeldLine = 64 << 10
+
+// A prefixWriter puts a prefix before each line. It writes only whole lines, so that those of several writers do not mix.
 type prefixWriter struct {
 	prefix []byte
 	w      io.Writer
-	mu     *sync.Mutex
+	mu     *sync.Mutex // guards w
+	held   []byte      // the start of a line that has not ended
 }
 
 func (pw *prefixWriter) Write(p []byte) (int, error) {
+	pw.held = append(pw.held, p...)
+
+	end := bytes.LastIndexByte(pw.held, '\n') + 1
+	if err := pw.writeLines(pw.held[:end]); err != nil {
+		return 0, err
+	}
+
+	pw.held = append(pw.held[:0], pw.held[end:]...)
+	if len(pw.held) > maxHeldLine {
+		pw.finish()
+	}
+
+	return len(p), nil
+}
+
+// finish writes what is held back as a line.
+func (pw *prefixWriter) finish() {
+	if len(pw.held) > 0 {
+		errors.Unchecked(pw.writeLines(append(pw.held, '\n')))
+
+		pw.held = nil
+	}
+}
+
+func (pw *prefixWriter) writeLines(lines []byte) error {
+	var prefixed []byte
+	for line := range bytes.Lines(lines) {
+		prefixed = append(append(prefixed, pw.prefix...), line...)
+	}
+
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 
-	if _, err := pw.w.Write(pw.prefix); err != nil {
-		return 0, errors.Wrap(err)
-	}
+	_, err := pw.w.Write(prefixed)
 
-	n, err := pw.w.Write(p)
-	if err != nil {
-		return n, errors.Wrap(err)
-	}
-
-	return n, nil
+	return errors.Wrap(err)
 }
 
 // RunCommandDetached starts a command that keeps running with no client
@@ -1143,7 +1194,7 @@ func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
 	go func() {
 		defer h.runningCmd.Stdin().Close()
 
-		if _, err := io.Copy(h.runningCmd.Stdin(), stdin); err != nil {
+		if _, err := io.Copy(h.runningCmd.Stdin(), stdin); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 			slog.ErrorContext(ctx, "error copying stdin", "error", err)
 		}
 	}()
