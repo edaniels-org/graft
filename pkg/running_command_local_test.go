@@ -3,6 +3,7 @@ package graft
 import (
 	"bufio"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -146,6 +147,24 @@ func TestCommandRunsOnlyInItsDirectory(t *testing.T) {
 	}
 }
 
+func TestLocalCommandClosesItsPipes(t *testing.T) {
+	cmd, err := ExecuteLocalCommand(t.Context(), []string{"true"}, false, false, false)
+	test.That(t, err, test.ShouldBeNil)
+
+	_, err = cmd.Wait()
+	test.That(t, err, test.ShouldBeNil)
+
+	cmd.Release()
+
+	_, err = cmd.Stdin().Write([]byte("x"))
+	test.That(t, err, test.ShouldWrap, os.ErrClosed)
+
+	for _, output := range []io.Reader{cmd.Stdout(), cmd.Stderr()} {
+		_, err = output.Read(make([]byte, 1))
+		test.That(t, err, test.ShouldWrap, os.ErrClosed)
+	}
+}
+
 func TestExecuteLocalCommandRedirectStdoutCompletes(t *testing.T) {
 	// This test verifies that a command with redirected stdout
 	// properly delivers output and exits without hanging. Previously,
@@ -161,6 +180,7 @@ func TestExecuteLocalCommandRedirectStdoutCompletes(t *testing.T) {
 		false, // no redirect stderr
 	)
 	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(cmd.Release)
 
 	done := make(chan struct{})
 
@@ -176,7 +196,6 @@ func TestExecuteLocalCommandRedirectStdoutCompletes(t *testing.T) {
 	}()
 
 	waitStatus, waitErr := cmd.Wait()
-	cmd.Release()
 
 	select {
 	case <-done:
@@ -199,6 +218,7 @@ func TestExecuteLocalCommandRedirectStderrCompletes(t *testing.T) {
 		true,  // redirect stderr
 	)
 	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(cmd.Release)
 
 	done := make(chan struct{})
 
@@ -214,7 +234,6 @@ func TestExecuteLocalCommandRedirectStderrCompletes(t *testing.T) {
 	}()
 
 	waitStatus, waitErr := cmd.Wait()
-	cmd.Release()
 
 	select {
 	case <-done:

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -212,6 +213,27 @@ func TestCommandRegistryDrainForcedWhenDescendantHoldsOutput(t *testing.T) {
 	data, _, err := managed.outRing().ReadAt(0, nil)
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, string(data), test.ShouldEqual, "started\n")
+}
+
+func TestPipedCommandInputAfterItsShellEnded(t *testing.T) {
+	managed := startManagedCommand(t, NewCommandRegistry(""),
+		[]string{"bash", "-c", "exec 3<&0; sh -c 'read line; echo got $line' <&3 &"}, ManagedCommandSpec{Persistence: persistenceKill})
+	managed.attach()
+	test.That(t, waitFor(t, func() bool { return !slices.Contains(runningInGroup(managed.PID()), managed.PID()) }), test.ShouldBeNil)
+
+	// The input is on its way for longer than the daemon needs to see the shell end.
+	select {
+	case <-managed.Done():
+		t.Fatal("the output ended although a program holds it")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	_, err := managed.Stdin().Write([]byte("late\n"))
+	test.That(t, err, test.ShouldBeNil)
+	waitDone(t, managed)
+
+	output, _ := managed.outRing().retained()
+	test.That(t, string(output), test.ShouldEqual, "got late\n")
 }
 
 func TestCommandRegistryAttachSteals(t *testing.T) {

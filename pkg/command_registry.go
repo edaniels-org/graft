@@ -784,6 +784,12 @@ func (mc *ManagedCommand) outputEnds(drained <-chan struct{}) bool {
 func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 	status, waitErr := mc.cmd.Wait()
 
+	// A program that is left may still read the input of a piped command. One that keeps stdin open without reading it would
+	// block the holder of a kept command, which then does not learn of a signal.
+	if mc.currentPersistence() == persistenceKeep {
+		errors.Unchecked(mc.cmd.Stdin().Close())
+	}
+
 	// The drain normally ends moments after the process exits (write ends
 	// close, reads hit EOF). A descendant that inherited the output fds (e.g.
 	// a background job left behind in a shell) would hold the drain open

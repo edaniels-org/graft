@@ -336,6 +336,39 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 	}
 }
 
+// The holder has to get to the messages behind the stdin that nobody reads: the signal, which keeps the output open for
+// longer, and the one that lets the holder end.
+func TestHeldCommandWithUnreadStdin(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hd-") //nolint:usetesting // t.TempDir path too long for Unix socket
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Cleanup(func() { killTestCommandHolders(t, dir) })
+
+	reg := NewCommandRegistry("")
+	reg.holderDir = dir
+
+	// The holder has the default times, and the program needs longer than the output stays open without a signal.
+	managed, err := reg.StartHeld(holderLaunch{Argv: []string{
+		"sh", "-c", `exec 3<&0; ` +
+			`sh -c 'trap "sleep 2.5; echo cleaned; exec sleep 300 >/dev/null 2>&1" TERM; echo up; while :; do sleep 0.01; done' & wait`,
+	}}, ManagedCommandSpec{Persistence: persistenceKeep})
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() { errors.Unchecked(syscall.Kill(-managed.PID(), syscall.SIGKILL)) })
+
+	_, _, err = managed.outRing().ReadAt(0, nil)
+	test.That(t, err, test.ShouldBeNil)
+
+	// Far more than the pipe and the socket can buffer, so this does not end before the signal.
+	go func() { errors.UncheckedValue(managed.Stdin().Write(make([]byte, 16<<20))) }()
+
+	test.That(t, managed.Signal(SignalTerminate), test.ShouldBeNil)
+	waitDone(t, managed)
+
+	output, _ := managed.outRing().retained()
+	test.That(t, string(output), test.ShouldEqual, "up\ncleaned\n")
+	test.That(t, waitFor(t, func() bool { return !localPathExists(commandHolderFiles(dir, managed.ID()).state) }), test.ShouldBeNil)
+}
+
 func TestCommandRegistryAdoptHolders(t *testing.T) {
 	for _, tc := range []struct {
 		name string

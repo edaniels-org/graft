@@ -176,10 +176,12 @@ func (rc *LocalRunningCommand) Reap() {
 
 // Release reaps the process if Wait saw it end, and cleans up the stdout/err pipes/ptys which is important to do after Wait
 // since a pty may have buffered data that if we were to close it during wait, may
-// be racily discarded by readers of the command.
+// be racily discarded by readers of the command. For the same reason all output has to be read by now.
 func (rc *LocalRunningCommand) Release() {
 	defer rc.stdoutW.Close()
 	defer rc.stderrW.Close()
+	defer rc.ForceCloseOutputs()
+	defer rc.Stdin().Close()
 
 	rc.Reap()
 }
