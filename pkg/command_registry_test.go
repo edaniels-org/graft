@@ -15,6 +15,7 @@ import (
 
 	"go.viam.com/test"
 
+	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
@@ -276,46 +277,17 @@ func TestCommandRegistryStateFile(t *testing.T) {
 
 func TestCommandRegistryReconcileStaleKillsLeftovers(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "commands.json")
-
-	// Simulate a prior daemon incarnation: a process group leader it spawned
-	// is still running and recorded in the state file.
-	leftover, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "read line"}, false, false, false)
-	test.That(t, err, test.ShouldBeNil)
-
-	startedAt := time.Now().Unix()
-	entries := []commandStateEntry{{
-		ID: "deadbeef", PID: leftover.PID(), StartedAtUnix: startedAt, Display: "read line", SpawnID: leftover.spawnID,
-	}}
+	leftover := startManagedCommand(t, NewCommandRegistry(statePath), []string{"sh", "-c", "read line"}, ManagedCommandSpec{})
 
 	// On Linux the environment of a process is empty for a moment after it has started.
-	test.That(t, waitFor(t, func() bool { return isGroupOfCommand(leftover.PID(), startedAt, leftover.spawnID) }), test.ShouldBeNil)
+	test.That(t, waitFor(t, func() bool { return isGroupOfCommand(leftover.PID(), leftover.started, leftover.spawnID) }), test.ShouldBeNil)
 
-	entriesJSON, err := json.Marshal(entries)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, os.WriteFile(statePath, entriesJSON, 0o600), test.ShouldBeNil)
-
-	// Reap in the background so the process can leave zombie state once the
-	// reconcile pass kills it.
-	waitCh := make(chan error, 1)
-
-	go func() {
-		_, waitErr := leftover.Wait()
-		leftover.Release()
-
-		waitCh <- waitErr
-	}()
-
+	// The next daemon only has the state file.
 	reg := NewCommandRegistry(statePath)
 	reg.killGrace = 100 * time.Millisecond
 	reg.ReconcileStale()
 
-	select {
-	case waitErr := <-waitCh:
-		test.That(t, waitErr, test.ShouldBeNil)
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for leftover process to be killed")
-	}
-
+	waitDone(t, leftover)
 	waitForProcessGone(t, leftover.PID())
 
 	// The state file was reset so the next startup doesn't re-reconcile.
@@ -334,7 +306,6 @@ func TestIsGroupOfCommandWithoutItsLeader(t *testing.T) {
 	leftover, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "sleep 300 >/dev/null 2>&1 &"}, false, false, false)
 	test.That(t, err, test.ShouldBeNil)
 
-	startedAt := time.Now().Unix()
 	_, err = leftover.Wait()
 	leftover.Release()
 	test.That(t, err, test.ShouldBeNil)
@@ -343,10 +314,31 @@ func TestIsGroupOfCommandWithoutItsLeader(t *testing.T) {
 
 	t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL) }) //nolint:errcheck // best-effort test cleanup
 
-	test.That(t, isGroupOfCommand(group, startedAt, "0badf00d"), test.ShouldBeFalse)
-	test.That(t, isGroupOfCommand(group, startedAt, ""), test.ShouldBeFalse)
+	test.That(t, isGroupOfCommand(group, leftover.started, "0badf00d"), test.ShouldBeFalse)
+	test.That(t, isGroupOfCommand(group, leftover.started, ""), test.ShouldBeFalse)
 	// macOS does not tell whose it is.
-	test.That(t, isGroupOfCommand(group, startedAt, leftover.spawnID), test.ShouldEqual, runtime.GOOS == osLinux)
+	test.That(t, isGroupOfCommand(group, leftover.started, leftover.spawnID), test.ShouldEqual, runtime.GOOS == osLinux)
+}
+
+// On macOS only the start time tells the first process of a command from a later one with its PID, which can start in the
+// same second.
+func TestIsGroupOfCommandWithAnotherStartTime(t *testing.T) {
+	other, err := ExecuteLocalCommand(t.Context(), []string{"sleep", "300"}, false, false, false)
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() {
+		errors.Unchecked(other.Signal(SignalKill))
+		errors.UncheckedValue(other.Wait())
+		other.Release()
+	})
+
+	earlier, err := processStartTime(os.Getpid())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, other.started, test.ShouldNotBeEmpty)
+
+	for _, started := range []string{"", earlier, other.started} {
+		test.That(t, isGroupOfCommand(other.PID(), started, "0badf00d"), test.ShouldEqual,
+			runtime.GOOS == osDarwin && started == other.started)
+	}
 }
 
 func TestCommandRegistryReconcileStaleSkipsNonGroupLeaders(t *testing.T) {

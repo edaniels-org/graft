@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"runtime"
 	"slices"
 	"strconv"
@@ -109,6 +108,7 @@ type commandStateEntry struct {
 	Display       string `json:"display"`
 	Held          bool   `json:"held,omitempty"`    // runs under a command holder
 	SpawnID       string `json:"spawnId,omitempty"` // see spawnIDEnv, empty for a held command
+	Started       string `json:"started,omitempty"` // see LocalRunningCommand.started, empty for a held command
 }
 
 // ManagedCommandSpec describes a command being registered.
@@ -164,6 +164,7 @@ type ManagedCommand struct {
 
 	cmd        managedProcess
 	spawnID    string         // see spawnIDEnv, empty for a command that this daemon did not spawn itself
+	started    string         // see LocalRunningCommand.started, empty like spawnID
 	holder     *holderProcess // the command's holder connection, nil for a command the daemon spawned itself
 	stdoutRing *outputRing
 	stderrRing *outputRing
@@ -492,6 +493,7 @@ func NewCommandRegistry(statePath string) *CommandRegistry {
 func (reg *CommandRegistry) Register(cmd *LocalRunningCommand, spec ManagedCommandSpec) (*ManagedCommand, error) {
 	mc := reg.newManagedCommand(cmd, spec, time.Now(), 0, 0)
 	mc.spawnID = cmd.spawnID
+	mc.started = cmd.started
 
 	// Kill-policy commands are the piped/programmatic ones (scripts, LSP):
 	// their output is data, so they get TCP-like backpressure - writes block
@@ -702,7 +704,7 @@ func (reg *CommandRegistry) adoptHolder(id string) {
 		}
 
 		// The command may outlive its holder in a process group no one owns now.
-		terminateStaleGroup(state.PID, state.StartedAtUnix, state.SpawnID, reg.killGrace, id, state.Display)
+		terminateStaleGroup(state.PID, state.Started, state.SpawnID, reg.killGrace, id, state.Display)
 		slog.Info("removing files of a command holder that is gone", "id", id, "command", state.Display)
 		reg.addUnseenExit(id, state)
 		removeHolderFiles(files)
@@ -1068,7 +1070,7 @@ func (reg *CommandRegistry) ReconcileStale() {
 			continue
 		}
 
-		terminateStaleGroup(entry.PID, entry.StartedAtUnix, entry.SpawnID, reg.killGrace, entry.ID, entry.Display)
+		terminateStaleGroup(entry.PID, entry.Started, entry.SpawnID, reg.killGrace, entry.ID, entry.Display)
 	}
 
 	reg.mu.Lock()
@@ -1080,8 +1082,8 @@ func (reg *CommandRegistry) ReconcileStale() {
 // recorded for a command, escalating to SIGKILL after grace. It leaves the
 // group alone unless it is the command's for certain, because the id can
 // belong to another group by now, above all after a restart of the host.
-func terminateStaleGroup(pid int, startedAtUnix int64, spawnID string, grace time.Duration, id, display string) {
-	if !isGroupOfCommand(pid, startedAtUnix, spawnID) {
+func terminateStaleGroup(pid int, started, spawnID string, grace time.Duration, id, display string) {
+	if !isGroupOfCommand(pid, started, spawnID) {
 		return
 	}
 
@@ -1095,7 +1097,7 @@ func terminateStaleGroup(pid int, startedAtUnix int64, spawnID string, grace tim
 	}
 
 	time.AfterFunc(grace, func() {
-		if !isGroupOfCommand(pid, startedAtUnix, spawnID) {
+		if !isGroupOfCommand(pid, started, spawnID) {
 			return
 		}
 
@@ -1105,11 +1107,11 @@ func terminateStaleGroup(pid int, startedAtUnix int64, spawnID string, grace tim
 	})
 }
 
-// isGroupOfCommand returns whether a process group is that of the command that graft started at the given time with the
-// given spawn ID. On Linux a process in it has to have the spawn ID in its environment, which what a command starts
-// inherits. On macOS, where the environment of others can not be read, the command's first process has to be there still,
-// with its start time. It returns false elsewhere, and for a spawn ID that is not known on Linux.
-func isGroupOfCommand(group int, startedAtUnix int64, spawnID string) bool {
+// isGroupOfCommand returns whether a process group is that of the command with the given start time and spawn ID. On Linux
+// a process in it has to have the spawn ID in its environment, which what a command starts inherits. On macOS, where the
+// environment of others can not be read, the command's first process has to be there still, with its start time. It returns
+// false elsewhere, and if what it needs is not known.
+func isGroupOfCommand(group int, started, spawnID string) bool {
 	return slices.ContainsFunc(runningInGroup(group), func(pid int) bool {
 		switch runtime.GOOS {
 		case osLinux:
@@ -1117,26 +1119,13 @@ func isGroupOfCommand(group int, startedAtUnix int64, spawnID string) bool {
 
 			return err == nil && spawnID != "" && slices.Contains(strings.Split(string(environ), "\x00"), spawnIDEnv+"="+spawnID)
 		case osDarwin:
-			return pid == group && processStartedAt(pid, startedAtUnix)
+			startTime, err := processStartTime(pid)
+
+			return err == nil && pid == group && startTime == started
 		default:
 			return false
 		}
 	})
-}
-
-// processStartedAt returns whether a process started within 2 seconds of the given time. A recycled PID virtually never
-// belongs to a process that did.
-func processStartedAt(pid int, startedAtUnix int64) bool {
-	//nolint:noctx,gosec // quick local probe; the only variable input is an integer pid
-	out, err := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return false
-	}
-
-	started, err := time.ParseInLocation(
-		"Mon Jan  2 15:04:05 2006", strings.TrimSpace(string(out)), time.Local) //nolint:gosmopolitan // ps prints machine-local time
-
-	return err == nil && max(started.Unix()-startedAtUnix, startedAtUnix-started.Unix()) <= 2
 }
 
 // newUniqueCommandIDLocked generates a command id not already in use.
@@ -1184,6 +1173,7 @@ func (reg *CommandRegistry) writeStateLocked() {
 			Display:       mc.display,
 			Held:          held,
 			SpawnID:       mc.spawnID,
+			Started:       mc.started,
 		})
 	}
 

@@ -570,6 +570,12 @@ func TestCommandOutlivesItsHolder(t *testing.T) {
 
 	holder, err := readHolderState(commandHolderFiles(remoteDaemon.cmdRegistry.holderDir, commandID).state)
 	test.That(t, err, test.ShouldBeNil)
+
+	// The next daemon needs it to clean up.
+	started, err := processStartTime(holder.PID)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, holder.Started, test.ShouldEqual, started)
+
 	test.That(t, syscall.Kill(holder.HolderPID, syscall.SIGKILL), test.ShouldBeNil)
 	waitForProcessGone(t, holder.HolderPID)
 	<-managed.Done()

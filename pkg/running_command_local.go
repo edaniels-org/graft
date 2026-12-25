@@ -36,6 +36,7 @@ const spawnIDEnv = "_GRAFT_SPAWN_ID"
 type LocalRunningCommand struct {
 	execCmd *exec.Cmd
 	spawnID string // see spawnIDEnv
+	started string // the processStartTime of the process, empty if that is not known
 	stdin   io.WriteCloser
 	stdoutR io.Reader
 	stdoutW io.Closer
@@ -416,6 +417,13 @@ func ExecuteLocalCommand(
 		childCloser,
 	)
 	runningCmd.spawnID = spawnID
+
+	started, startedErr := processStartTime(runningCmd.PID())
+	if startedErr != nil {
+		slog.DebugContext(ctx, "error reading the start time of a command", "error", startedErr)
+	}
+
+	runningCmd.started = started
 
 	return runningCmd, nil
 }

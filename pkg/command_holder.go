@@ -137,6 +137,7 @@ type holderState struct {
 	StartedAtUnix int64  `json:"startedAtUnix"`
 	Name          string `json:"name,omitempty"`
 	SpawnID       string `json:"spawnId"` // see spawnIDEnv
+	Started       string `json:"started"` // see LocalRunningCommand.started
 }
 
 // holderFiles are the paths of one holder's files.
@@ -317,9 +318,10 @@ func startCommandHolder(dir, id string, launchReader io.Reader) (*commandHolder,
 		StartedAtUnix: launch.StartedAtUnix,
 		Name:          launch.Name,
 		SpawnID:       cmd.spawnID,
+		Started:       cmd.started,
 	}
 
-	if err := writeHolderState(files.state, state); err != nil {
+	if err := writeJSONFile(files.state, state); err != nil {
 		listener.Close()
 		managed.KillWithEscalation()
 
@@ -332,11 +334,6 @@ func startCommandHolder(dir, id string, launchReader io.Reader) (*commandHolder,
 		files:     files,
 		exitAcked: make(chan struct{}),
 	}, nil
-}
-
-// writeHolderState writes a holder state file atomically.
-func writeHolderState(path string, state holderState) error {
-	return writeJSONFile(path, state)
 }
 
 // writeJSONFile atomically writes value as JSON to a file that only its owner can read.
