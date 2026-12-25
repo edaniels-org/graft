@@ -186,6 +186,14 @@ func (w *LinuxRecursiveWatcher) open(path string) (*os.File, error) {
 	} else if path == "" {
 		return directory, nil
 	}
+
+	// One step is enough if the kernel can refuse links on the whole way. Linux
+	// has that since 5.6.
+	how := &unix.OpenHow{Flags: openFlags, Resolve: unix.RESOLVE_NO_SYMLINKS}
+	if descriptor, err := unix.Openat2(int(directory.Fd()), path, how); err == nil {
+		directory.Close()
+		return newDirectory(descriptor)
+	}
 	for _, name := range strings.Split(path, "/") {
 		next, err := openIn(directory, name)
 		directory.Close()
