@@ -247,6 +247,34 @@ echo "completed=[${COMPREPLY[*]}]"
 	})
 }
 
+func TestCompletionRunsNothingOfTheLine(t *testing.T) {
+	// Each of these would make a file. The end of the first two is still completed, and the start of the value in the third
+	// goes another way.
+	const lines = `
+complete_line 'graft sync "$(touch made1)" ` + "`touch made2`" + ` >made3 <(touch made4) --dest'
+complete_line '$HOME/bin/graft sync {made5,made6} --dest'
+complete_line 'graft sync --dest-dir=$(:>made7)='
+`
+
+	for shell, startupFile := range map[string]string{
+		shellBash: activateBash + `complete_line() { COMP_LINE="$1"; COMP_POINT=${#COMP_LINE}; COMP_TYPE=9
+_graft_complete; echo "completed=[${COMPREPLY[*]}]"; }
+`,
+		shellZsh: activateZsh + `autoload -Uz compinit; compinit -u -D
+_describe () { echo "completed=[$completions]"; }
+complete_line() { words=(${(z)1}); CURRENT=$#words; _graft; }
+`,
+	} {
+		t.Run(shell, func(t *testing.T) {
+			output := runInteractiveShell(t, shell, startupFile+lines, "ls\n")
+			test.That(t, strings.Count(output, "completed=[--dest-dir"), test.ShouldEqual, 2)
+			test.That(t, output, test.ShouldNotContainSubstring, "made")
+		})
+	}
+
+	test.That(t, generateCompletion(shellFish, "graft"), test.ShouldNotContainSubstring, "(eval")
+}
+
 func TestActivateKeepsAnotherGr(t *testing.T) {
 	for shell, activate := range map[string]string{shellBash: activateBash, shellZsh: activateZsh} {
 		t.Run(shell, func(t *testing.T) {
