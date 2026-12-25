@@ -95,6 +95,7 @@ type remoteDaemon struct {
 	agentForwardFailures map[string]int
 	portForwards         map[string]*activePortForward
 	explicitPorts        map[string]PortForwardSpec // keyed by portForwardKey(protocol, remotePort)
+	forwardsMu           sync.Mutex                 // held before mu until forwards that start are in portForwards
 	explicitPortRemoved  bool                       // set until the next reconciliation
 
 	remoteRoots                  atomic.Pointer[[]string]
@@ -252,6 +253,10 @@ func (d *remoteDaemon) AddExplicitPortForward(ctx context.Context, spec PortForw
 	key := spec.key()
 	host := loopbackIPv4
 
+	// Otherwise an automatic forward that starts at the same time has the local port.
+	d.forwardsMu.Lock()
+	defer d.forwardsMu.Unlock()
+
 	d.mu.Lock()
 
 	if explicit, ok := d.explicitPorts[key]; ok {
@@ -291,18 +296,14 @@ func (d *remoteDaemon) AddExplicitPortForward(ctx context.Context, spec PortForw
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// Another request for the same can have been faster.
-	if explicit, ok := d.explicitPorts[key]; ok || newFwd.conflict || d.closed {
+	if newFwd.conflict || d.closed {
 		newFwd.stop()
 
-		switch {
-		case ok:
-			return checkSameLocalPort(explicit, spec)
-		case d.closed:
+		if d.closed {
 			return errors.New("daemon is closed")
-		default:
-			return errors.New(newFwd.conflictReason)
 		}
+
+		return errors.New(newFwd.conflictReason)
 	}
 
 	// An auto-detected forward to another local port ends only now that this one works.
@@ -348,6 +349,9 @@ func (fwd *activePortForward) close() {
 // port was an explicit forward and was removed, false if it was only auto-detected.
 func (d *remoteDaemon) RemoveExplicitPortForward(spec PortForwardSpec) bool {
 	key := spec.key()
+
+	d.forwardsMu.Lock()
+	defer d.forwardsMu.Unlock()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1606,6 +1610,9 @@ func (d *remoteDaemon) needsPortReconciliation() bool {
 //
 //nolint:gocognit // reconciliation logic with explicit port injection is inherently branchy
 func (d *remoteDaemon) reconcilePortForwards(ctx context.Context, remotePorts []*graftv1.PortInfo) {
+	d.forwardsMu.Lock()
+	defer d.forwardsMu.Unlock()
+
 	d.mu.Lock()
 
 	d.explicitPortRemoved = false
@@ -1705,8 +1712,7 @@ func (d *remoteDaemon) reconcilePortForwards(ctx context.Context, remotePorts []
 	defer d.mu.Unlock()
 
 	for key, fwd := range newForwards {
-		// The user can have added one meanwhile.
-		if _, ok := d.portForwards[key]; ok || d.closed {
+		if d.closed {
 			fwd.stop()
 
 			continue
@@ -2175,6 +2181,14 @@ func (d *remoteDaemon) DumpLogs(ctx context.Context) (string, string, error) {
 	}
 
 	return outLogs, errLogs, nil
+}
+
+// hasExplicitPortForward returns whether the remote port of spec is forwarded to its local port, as the user requested.
+func (d *remoteDaemon) hasExplicitPortForward(spec PortForwardSpec) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.explicitPorts[spec.key()] == spec
 }
 
 // Close tears down the daemon. Shutdown ordering:

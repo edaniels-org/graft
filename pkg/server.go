@@ -626,7 +626,8 @@ func (srv *Server) endForwards(conn *Connection, conf ConnectionConfig) {
 	}
 
 	for _, port := range conf.Ports {
-		if spec, err := ParsePortSpec(port); err == nil && !slices.Contains(kept, spec) {
+		// Another connection can have the remote port on another local port.
+		if spec, err := ParsePortSpec(port); err == nil && !slices.Contains(kept, spec) && daemon.hasExplicitPortForward(spec) {
 			daemon.RemoveExplicitPortForward(spec)
 		}
 	}
