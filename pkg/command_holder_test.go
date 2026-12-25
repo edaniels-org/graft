@@ -134,13 +134,7 @@ func TestRemoteDaemonRestartKeepsHeldCommands(t *testing.T) {
 	detachTestCommandHolders(t)
 
 	// A port no one listens on, for the command that listens after adoption.
-	var listenConfig net.ListenConfig
-
-	probe, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	test.That(t, err, test.ShouldBeNil)
-
-	listenPort := probe.Addr().(*net.TCPAddr).Port //nolint:forcetypeassert // a tcp listener
-	test.That(t, probe.Close(), test.ShouldBeNil)
+	listenPort := int(freePort(t))
 
 	for _, tc := range []struct {
 		name string
