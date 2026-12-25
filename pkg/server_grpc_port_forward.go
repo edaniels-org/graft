@@ -97,6 +97,26 @@ func listeningPortsToProto(ports []ListeningPort) *graftv1.WatchPortsResponse {
 	return resp
 }
 
+const (
+	loopbackIPv4 = "127.0.0.1"
+	loopbackIPv6 = "::1"
+)
+
+// dialableHost returns the address on which a program can be reached that listens on host. That is host, unless it means
+// all addresses (including IPv6-mapped forms like ::ffff:0.0.0.0).
+func dialableHost(host string) string {
+	ip := net.ParseIP(host)
+
+	switch {
+	case host == "", ip != nil && ip.IsUnspecified() && ip.To4() != nil:
+		return loopbackIPv4
+	case ip != nil && ip.IsUnspecified():
+		return loopbackIPv6
+	default:
+		return host
+	}
+}
+
 // ForwardPort handles a single forwarded TCP connection or UDP session.
 // The first message must be ForwardPortStart identifying the target; subsequent messages
 // relay raw bytes between the gRPC stream and a local network connection on the remote.
@@ -121,20 +141,7 @@ func (srv *Server) ForwardPort(stream graftv1.GraftService_ForwardPortServer) er
 		return errors.Errorf("unsupported protocol %q; must be \"tcp\" or \"udp\"", protocol)
 	}
 
-	host := startMsg.GetHost()
-
-	// Normalize unspecified addresses (including IPv6-mapped forms like ::ffff:0.0.0.0)
-	// to loopback for dialing.
-	if host == "" {
-		host = "127.0.0.1"
-	} else if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-		if ip.To4() != nil {
-			host = "127.0.0.1"
-		} else {
-			host = "::1"
-		}
-	}
-
+	host := dialableHost(startMsg.GetHost())
 	addr := net.JoinHostPort(host, strconv.Itoa(int(startMsg.GetPort())))
 
 	slog.DebugContext(stream.Context(), "forwarding port",
@@ -145,9 +152,18 @@ func (srv *Server) ForwardPort(stream graftv1.GraftService_ForwardPortServer) er
 	}
 
 	conn, err := dialer.DialContext(stream.Context(), protocol, addr)
+	if other := map[string]string{loopbackIPv4: loopbackIPv6, loopbackIPv6: loopbackIPv4}[host]; err != nil && other != "" {
+		// Nobody says on which one a program listens that graft did not start, or that has just restarted.
+		otherAddr := net.JoinHostPort(other, strconv.Itoa(int(startMsg.GetPort())))
+		if otherConn, otherErr := dialer.DialContext(stream.Context(), protocol, otherAddr); otherErr == nil {
+			conn, err = otherConn, nil
+		}
+	}
+
 	if err != nil {
 		return errors.WrapPrefix(err, "error dialing forwarded port")
 	}
+
 	defer conn.Close()
 
 	return relayBidi(stream, conn)
@@ -165,6 +181,7 @@ func (srv *Server) ForwardPort(stream graftv1.GraftService_ForwardPortServer) er
 //nolint:gocognit,cyclop // bidirectional relay inherently has branching in two goroutines
 func relayBidi(stream graftv1.GraftService_ForwardPortServer, conn net.Conn) error {
 	errCh := make(chan error, 2) //nolint:mnd // two directions
+	_, isPacket := conn.(*net.UDPConn)
 
 	// gRPC stream -> network connection
 	go func() {
@@ -187,7 +204,8 @@ func relayBidi(stream graftv1.GraftService_ForwardPortServer, conn net.Conn) err
 				return
 			}
 
-			if payload := req.GetPayload(); len(payload) > 0 {
+			// An empty UDP packet is one too.
+			if payload := req.GetPayload(); len(payload) > 0 || isPacket {
 				if _, err := conn.Write(payload); err != nil {
 					errCh <- err
 
@@ -203,7 +221,7 @@ func relayBidi(stream graftv1.GraftService_ForwardPortServer, conn net.Conn) err
 
 		for {
 			n, err := conn.Read(buf)
-			if n > 0 {
+			if n > 0 || isPacket && err == nil {
 				if sendErr := stream.Send(&graftv1.ForwardPortResponse{
 					Payload: buf[:n],
 				}); sendErr != nil {
@@ -269,14 +287,16 @@ func (srv *Server) AddPortForwards(
 
 	daemon := conn.lockedDaemon()
 
-	// Add each forward and collect spec strings for config persistence.
+	// Add each forward and collect spec strings for config persistence. Those before one that fails stay.
 	specStrs := make([]string, 0, len(req.GetPorts()))
+
+	var addErr error
 
 	for _, p := range req.GetPorts() {
 		spec := PortForwardSpecFromProto(p)
 
-		if err := daemon.AddExplicitPortForward(ctx, spec); err != nil {
-			return nil, err
+		if addErr = daemon.AddExplicitPortForward(ctx, spec); addErr != nil {
+			break
 		}
 
 		specStrs = append(specStrs, spec.String())
@@ -296,12 +316,17 @@ func (srv *Server) AddPortForwards(
 		}
 	}
 
-	srv.persistConfig()
+	saveErr := srv.saveConfig()
 
-	return &graftv1.AddPortForwardsResponse{}, nil
+	if addErr != nil {
+		return nil, addErr
+	}
+
+	return &graftv1.AddPortForwardsResponse{}, saveErr
 }
 
-// RemovePortForwards removes explicit port forwards from a connection.
+// RemovePortForwards removes explicit port forwards from a connection. The local port of a forward does not matter. An error
+// is returned if one of the ports is not forwarded at all, and then none is removed.
 func (srv *Server) RemovePortForwards(
 	_ context.Context,
 	req *graftv1.RemovePortForwardsRequest,
@@ -316,37 +341,61 @@ func (srv *Server) RemovePortForwards(
 
 	daemon := conn.lockedDaemon()
 
-	var autoDetected []*graftv1.ExplicitPortForwardSpec
+	conf := srv.configOf(conn)
+	if conf == nil {
+		return nil, errors.WrapSuffix(errConnectionNotFound, conn.Name())
+	}
 
-	toRemove := make(map[string]struct{}, len(req.GetPorts()))
+	isFor := func(key string) func(string) bool {
+		return func(saved string) bool {
+			spec, err := ParsePortSpec(saved)
+
+			return err == nil && spec.key() == key
+		}
+	}
+
+	autoDetected := make([]*graftv1.ExplicitPortForwardSpec, 0, len(req.GetPorts()))
 
 	for _, p := range req.GetPorts() {
 		spec := PortForwardSpecFromProto(p)
 
-		if !daemon.RemoveExplicitPortForward(spec) {
-			autoDetected = append(autoDetected, p)
+		if slices.ContainsFunc(conf.Ports, isFor(spec.key())) || daemon.IsExplicitPortForward(spec.Protocol, spec.RemotePort) {
+			continue
 		}
 
-		toRemove[spec.String()] = struct{}{}
-	}
-
-	for idx, connConfig := range srv.rootConfig.Connections {
-		if connConfig.Name == conn.Name() {
-			connConfig.Ports = slices.DeleteFunc(connConfig.Ports, func(s string) bool {
-				_, remove := toRemove[s]
-
-				return remove
-			})
-
-			srv.rootConfig.Connections[idx] = connConfig
-
-			break
+		if err := daemon.checkForwarded(spec); err != nil {
+			return nil, err
 		}
+
+		autoDetected = append(autoDetected, p)
 	}
 
-	srv.persistConfig()
+	for _, p := range req.GetPorts() {
+		spec := PortForwardSpecFromProto(p)
+		daemon.RemoveExplicitPortForward(spec)
+		conf.Ports = slices.DeleteFunc(conf.Ports, isFor(spec.key()))
+	}
 
 	return &graftv1.RemovePortForwardsResponse{
 		AutoDetectedPorts: autoDetected,
-	}, nil
+	}, srv.saveConfig()
+}
+
+// checkForwarded returns an error if the remote port of spec is not forwarded, which names the one that is forwarded to a
+// local port of that number, if any.
+func (d *remoteDaemon) checkForwarded(spec PortForwardSpec) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if _, ok := d.portForwards[spec.key()]; ok {
+		return nil
+	}
+
+	for _, fwd := range d.portForwards {
+		if fwd.localPort == spec.RemotePort && fwd.protocol == spec.EffectiveProtocol() {
+			return errors.Errorf("remote port %d is not forwarded. Local port %[1]d is that of remote port %d", spec.RemotePort, fwd.remotePort)
+		}
+	}
+
+	return errors.Errorf("remote port %d is not forwarded", spec.RemotePort)
 }

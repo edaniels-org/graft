@@ -858,7 +858,9 @@ func (srv *Server) reconcilePortForwards(ctx context.Context, conn *Connection, 
 
 		// AddExplicitPortForward is idempotent (no-op when the spec is already
 		// recorded as explicit), so it's safe to call every tick.
-		if err := daemon.AddExplicitPortForward(ctx, parsed); err != nil {
+		if err := daemon.AddExplicitPortForward(ctx, parsed); errors.Is(err, errPortForwardedElsewhere) {
+			slog.DebugContext(ctx, "reconcile: port forward is ignored", "name", conf.Name, "spec", portSpec, "error", err)
+		} else if err != nil {
 			slog.WarnContext(ctx, "reconcile: error establishing port forward",
 				"name", conf.Name, "spec", portSpec, "error", err)
 		}
@@ -1013,6 +1015,12 @@ func (srv *Server) saveConfig() error {
 // UpdateForwardCommands updates the commands to forward for the connection associated with the destination label and
 // then persists them; if an error happens updating, the config is not persisted.
 func (srv *Server) UpdateForwardCommands(commands []ForwardCommandIntent, toDestination string) error {
+	for _, cmd := range commands {
+		if err := checkNoPortSpec(cmd.Name); err != nil {
+			return err
+		}
+	}
+
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
