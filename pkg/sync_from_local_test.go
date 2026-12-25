@@ -488,8 +488,15 @@ func TestContextOfSyncLastsUntilConnectionCloses(t *testing.T) {
 	test.That(t, handler.contexts["/remote/failing"].Err(), test.ShouldNotBeNil)
 
 	test.That(t, conn.Close(), test.ShouldBeNil)
-	test.That(t, handler.contexts["/remote/synced"].Err(), test.ShouldNotBeNil)
-	test.That(t, handler.contexts["/remote/synced/.git"].Err(), test.ShouldNotBeNil)
+
+	// They end in goroutines of their own, soon after Close.
+	for _, path := range []string{"/remote/synced", "/remote/synced/.git"} {
+		select {
+		case <-handler.contexts[path].Done():
+		case <-time.After(5 * time.Second):
+			test.That(t, "the context of "+path+" did not end", test.ShouldBeEmpty)
+		}
+	}
 }
 
 // closingSyncProtocolHandler vends stubEndpoints, and closes conn while it does.
