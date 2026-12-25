@@ -36,7 +36,17 @@ func (s *fakeListConnectionsServer) ListConnections(
 func (s *fakeListConnectionsServer) Status(
 	_ context.Context, _ *graftv1.StatusRequest,
 ) (*graftv1.StatusResponse, error) {
-	return &graftv1.StatusResponse{Healthy: true}, nil
+	return &graftv1.StatusResponse{Healthy: true, VersionInfo: BuildVersion(), RecentLogs: []string{`{"level":"INFO","msg":"started"}`}}, nil
+}
+
+// The output of a test is not a terminal, like a pipe.
+func TestDaemonLogsWithoutColorsInPipe(t *testing.T) {
+	client, stdout := newTestLocalClient(t, &fakeListConnectionsServer{})
+
+	test.That(t, client.PrintDaemonStatus(t.Context(), ""), test.ShouldBeNil)
+	test.That(t, client.PrintDaemonLogs(t.Context()), test.ShouldBeNil)
+	test.That(t, stdout.String(), test.ShouldEndWith, "\n  INFO  started\nINFO  started\n")
+	test.That(t, stdout.String(), test.ShouldNotContainSubstring, "\x1b")
 }
 
 type nopWriteCloser struct {

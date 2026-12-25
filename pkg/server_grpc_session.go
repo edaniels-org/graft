@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"slices"
 
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
@@ -60,6 +61,13 @@ func (srv *Server) SessionSelectConnection(
 	}
 
 	for _, syncIntent := range conn.Synchronizations() {
+		// The roots of a connection are usually synced too.
+		if slices.ContainsFunc(resp.GetPathRemappings(), func(have *graftv1.PathRemapping) bool {
+			return have.GetFromPrefix() == syncIntent.FromLocal && have.GetToPrefix() == syncIntent.ToRemote
+		}) {
+			continue
+		}
+
 		resp.PathRemappings = append(resp.PathRemappings, &graftv1.PathRemapping{
 			FromPrefix: syncIntent.FromLocal,
 			ToPrefix:   syncIntent.ToRemote,
