@@ -282,7 +282,7 @@ graph LR
 
 When `graft sync` is called, the local daemon:
 
-1. Reads `.gitignore` rules from the source directory
+1. Reads `.gitignore` rules from the source directory, and ignores graft's own state folder if the synced directory contains it
 2. Creates the remote directory
 3. Creates a mutagen sync session with `TwoWayResolved` mode, or resumes the paused one
 4. If the session is halted or can not scan a side, resumes it to see whether the cause is gone, and otherwise returns an error that says what is wrong

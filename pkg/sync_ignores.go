@@ -18,8 +18,11 @@ import (
 )
 
 // settleSyncIgnores returns the ignore patterns for a synced directory, and saves them. If .gitignore ignores less than the
-// saved ones, or those of the session if none are saved, these stay, and its new rules follow.
-func settleSyncIgnores(ctx context.Context, syncManager *synchronization.Manager, sessionName, fromLocal string) ([]string, error) {
+// saved ones, or those of the session if none are saved, these stay, and its new rules follow. The session also has the given
+// patterns of graft itself.
+func settleSyncIgnores(
+	ctx context.Context, syncManager *synchronization.Manager, sessionName, fromLocal string, ownPatterns []string,
+) ([]string, error) {
 	ignores, readErr := parseGitignoreToMutagenIgnores(fromLocal)
 
 	before := savedSyncIgnores(fromLocal)
@@ -33,7 +36,9 @@ func settleSyncIgnores(ctx context.Context, syncManager *synchronization.Manager
 			return nil, err
 		}
 
-		before = session.GetConfiguration().GetIgnores()
+		before = slices.DeleteFunc(slices.Clone(session.GetConfiguration().GetIgnores()), func(pattern string) bool {
+			return slices.Contains(ownPatterns, pattern)
+		})
 	}
 
 	beforeAt := lastPositions(before)

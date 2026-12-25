@@ -766,13 +766,16 @@ func (conn *Connection) EstablishSynchronization(
 	// Assembled here, past the no-op returns above, so the shadowed-include
 	// check runs only when a session is genuinely (re)created rather than on
 	// every reconcile tick.
-	ignores, err := settleSyncIgnores(ctx, syncManager, syncSessionName(conn.Name(), syncIntent), syncIntent.FromLocal)
+	stateFolders := stateFolderIgnores(syncIntent, conn.HomeDir())
+
+	ignores, err := settleSyncIgnores(ctx, syncManager, syncSessionName(conn.Name(), syncIntent), syncIntent.FromLocal, stateFolders)
 	if err != nil {
 		return nil, err
 	}
 
 	ignores = applySyncIncludes(ignores, syncIntent.SyncInclude)
 	shadowed := shadowedSyncIncludes(ignores, syncIntent.SyncInclude)
+	ignores = append(ignores, stateFolders...)
 
 	betaConfig, betaErr := syncBetaConfiguration(syncIntent)
 	if betaErr != nil {

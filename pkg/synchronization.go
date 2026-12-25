@@ -219,6 +219,37 @@ func findExistingSessionByName(
 	return existing, nil
 }
 
+// stateFolderIgnores returns ignore patterns for graft's own state folder on both sides, for a sync that contains it, such
+// as one of a home directory. The folder has files that were kept from other remotes, and each side has its own.
+func stateFolderIgnores(intent SynchronizationIntent, remoteHome string) []string {
+	var ignores []string
+
+	add := func(folder, root string) {
+		escape := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `{`, `\{`)
+		if inside, ok := hasPathPrefix(folder, root); ok && inside != "" {
+			ignores = append(ignores, escape.Replace(inside))
+		}
+	}
+
+	if home, err := os.UserHomeDir(); err == nil {
+		// Either can be named by a link, such as a home directory.
+		add(withoutLinks(graftStateHome(home)), withoutLinks(intent.FromLocal))
+	}
+
+	add(graftStateHomeRemote(remoteHome), filepath.Clean(intent.ToRemote))
+
+	return slices.Compact(ignores)
+}
+
+// withoutLinks returns the path without symbolic links, or as it is if that fails.
+func withoutLinks(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+
+	return path
+}
+
 // copySyncHistory gives the paused session toID what both sides of the paused session fromID had in common.
 func copySyncHistory(fromID, toID string) error {
 	archives, err := filesystem.Mutagen(false, filesystem.MutagenSynchronizationArchivesDirectoryName)
