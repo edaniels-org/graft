@@ -166,3 +166,40 @@ func TestRunningInGroup(t *testing.T) {
 	test.That(t, runningInGroup(0), test.ShouldBeEmpty)
 	test.That(t, runningInGroup(1), test.ShouldBeEmpty)
 }
+
+// A program that prints while it cleans up must not die from the closed output of its shell, also if the shell has a trap
+// and an exit status of its own.
+func TestOutputStaysOpenAfterSignal(t *testing.T) {
+	// The holder has the default times, and the program needs longer than the output stays open without a signal.
+	const slow = `sh -c 'trap "sleep 2.5; echo cleaned; exit" TERM; echo up; while :; do sleep 0.01; done' & wait`
+
+	sockPath := startTestRemoteDaemon(t)
+	client := graftv1.NewGraftServiceClient(connectToTestDaemon(t, sockPath).ClientConn())
+
+	commands := []struct {
+		script      string
+		persistence graftv1.CommandPersistence
+		wantStatus  int64
+		runClient   graftv1.GraftService_RunCommandClient
+	}{
+		{slow, graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP, 143, nil},
+		{"trap 'exit 0' TERM; " + slow, graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP, 0, nil},
+		{"trap 'exit 5' TERM; " + slow, graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL, 5, nil},
+	}
+
+	// They clean up at the same time, which makes the test faster.
+	for i, command := range commands {
+		runClient, commandID, _ := startCommandOnDaemon(t, client, command.script, command.persistence)
+		recvUntilStdoutContains(t, runClient, "up\n")
+
+		_, err := client.KillCommand(t.Context(), &graftv1.KillCommandRequest{CommandId: commandID})
+		test.That(t, err, test.ShouldBeNil)
+
+		commands[i].runClient = runClient
+	}
+
+	for _, command := range commands {
+		recvUntilStdoutContains(t, command.runClient, "cleaned\n")
+		test.That(t, recvExitStatus(t, command.runClient), test.ShouldEqual, command.wantStatus)
+	}
+}

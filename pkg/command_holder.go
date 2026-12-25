@@ -78,9 +78,11 @@ const (
 	holderFrameStdin   holderFrameType = 'I'
 	holderFrameResize  holderFrameType = 'W'
 	holderFrameExitAck holderFrameType = 'X'
-	holderFrameStdout  holderFrameType = 'O'
-	holderFrameStderr  holderFrameType = 'E'
-	holderFrameExit    holderFrameType = 'Z'
+	// holderFrameSignaled tells the holder that the daemon signaled the command. Older holders ignore it.
+	holderFrameSignaled holderFrameType = 'S'
+	holderFrameStdout   holderFrameType = 'O'
+	holderFrameStderr   holderFrameType = 'E'
+	holderFrameExit     holderFrameType = 'Z'
 )
 
 // holderHello is the daemon's first frame, with the protocol version it speaks and
@@ -547,6 +549,10 @@ func (holder *commandHolder) forwardInput(reader *bufio.Reader, closeConn func()
 			if err := managed.NotifyWindowChange(rows, cols); err != nil {
 				slog.Debug("error resizing command pty", "error", err)
 			}
+		case holderFrameSignaled:
+			managed.mu.Lock()
+			managed.signaled = true
+			managed.mu.Unlock()
 		case holderFrameExitAck:
 			select {
 			case <-managed.Done():

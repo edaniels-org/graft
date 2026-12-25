@@ -182,6 +182,7 @@ type ManagedCommand struct {
 	exitErr    error
 	rest       []groupMember // what was left of the process group when the command exited, nil if that is not known
 	reaped     bool          // whether the first process of a command without a holder was reaped, or is about to be
+	signaled   bool          // whether graft has signaled the process group
 
 	kills sync.WaitGroup // the killGroupWithGrace calls that still need the process group
 }
@@ -741,6 +742,32 @@ func drainIntoRing(reader io.Reader, ring *outputRing, wg *sync.WaitGroup) {
 	}
 }
 
+// outputEnds waits for drained to close, which means that no process holds the output of the ended command any more. It
+// returns false if that takes longer than the drain grace, or than the kill grace if graft signaled the command. A program
+// that handles the signal can still print while it cleans up, and closing its output would end it.
+func (mc *ManagedCommand) outputEnds(drained <-chan struct{}) bool {
+	select {
+	case <-drained:
+		return true
+	case <-time.After(mc.reg.drainGrace):
+	}
+
+	mc.mu.Lock()
+	signaled := mc.signaled
+	mc.mu.Unlock()
+
+	if !signaled {
+		return false
+	}
+
+	select {
+	case <-drained:
+		return true
+	case <-time.After(mc.reg.killGrace - mc.reg.drainGrace):
+		return false
+	}
+}
+
 // waitAndReap waits for the command to exit, finishes draining, records the
 // exit, and updates the state file. A retained command stays listed (as exited)
 // until it is removed or the reaper takes it, any other one until its exit status
@@ -760,9 +787,7 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 		close(drained)
 	}()
 
-	select {
-	case <-drained:
-	case <-time.After(reg.drainGrace):
+	if !mc.outputEnds(drained) {
 		slog.Debug("output drain outlived the command; forcing it closed", "id", mc.id)
 		mc.cmd.ForceCloseOutputs()
 		// A lossless drainer can also be blocked writing into a full ring

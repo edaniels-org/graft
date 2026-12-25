@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"log/slog"
 	"slices"
 	"syscall"
 
@@ -92,5 +93,20 @@ func (mc *ManagedCommand) signalGroup(sig string) error {
 				"look for the group in 'ps -eo pgid,pid,args' there, and end it with 'kill -- -%d'", mc.id, mc.PID(), mc.PID()))
 	}
 
-	return signalCommandGroup(mc.PID(), sig)
+	if err := signalCommandGroup(mc.PID(), sig); err != nil {
+		return err
+	}
+
+	mc.signaled = true
+
+	// The holder keeps the output open. A stdin backlog there must not delay the signal, so it is told after that.
+	if mc.holder != nil && !mc.exited {
+		go func() {
+			if err := mc.holder.send(holderFrameSignaled, nil); err != nil {
+				slog.Debug("error telling command holder about a signal", "id", mc.id, "error", err)
+			}
+		}()
+	}
+
+	return nil
 }
