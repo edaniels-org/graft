@@ -283,9 +283,14 @@ func testDaemonForRelay(remoteConn RemoteDaemonConnection) *remoteDaemon {
 	return d
 }
 
-// waitFor polls fn until it returns true or the test context expires.
+// waitForLimit is long enough for a busy machine, and shorter than the limit of go test.
+const waitForLimit = 2 * time.Minute
+
+// waitFor polls fn until it returns true. An error is returned if that takes too long or the test context expires.
 func waitFor(t *testing.T, fn func() bool) error {
 	t.Helper()
+
+	limit := time.After(waitForLimit)
 
 	for {
 		if fn() {
@@ -295,6 +300,8 @@ func waitFor(t *testing.T, fn func() bool) error {
 		select {
 		case <-t.Context().Done():
 			return errors.Wrap(t.Context().Err())
+		case <-limit:
+			return errors.Errorf("not so after %s", waitForLimit)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

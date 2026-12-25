@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mutagen-io/mutagen/pkg/selection"
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/core"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/rsync"
@@ -51,7 +52,8 @@ func (st *syncTest) keptRemoteFiles(t *testing.T) map[string]string {
 func TestSyncWithoutHistoryKeepsRemoteFiles(t *testing.T) {
 	st := newSyncTest(t, map[string]string{"same": "1", "a": "1", "d/x": "1", "was dir": "1", "link": "1"})
 
-	st.disconnect(t)
+	// A connect would start to sync with the history before it is discarded.
+	test.That(t, st.srv.synchronizationManager.Pause(t.Context(), &selection.Selection{All: true}, ""), test.ShouldBeNil)
 	writeFiles(t, st.localDir, map[string]string{"a": "local"})
 	test.That(t, os.RemoveAll(st.remoteDir), test.ShouldBeNil)
 	writeFiles(t, st.remoteDir, map[string]string{
@@ -59,7 +61,6 @@ func TestSyncWithoutHistoryKeepsRemoteFiles(t *testing.T) {
 	})
 	test.That(t, os.Chmod(filepath.Join(st.remoteDir, "d/x"), 0o700), test.ShouldBeNil)
 	test.That(t, os.Symlink("same", filepath.Join(st.remoteDir, "link")), test.ShouldBeNil)
-	st.connect(t)
 	test.That(t, st.sync(t, true), test.ShouldBeNil)
 
 	st.waitForFiles(t, map[string]string{
