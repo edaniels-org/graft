@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -128,12 +129,18 @@ func findShellPaths(t *testing.T, names ...string) []string {
 	return paths
 }
 
-// fakeRunCommandServer is a graft service that records the StartCommand of each RunCommand stream and then
+// fakeRunCommandServer is a graft service with the connection conn1 that records the StartCommand of each RunCommand stream and then
 // fails the stream.
 type fakeRunCommandServer struct {
 	graftv1.UnimplementedGraftServiceServer
 
 	startCommands chan *graftv1.StartCommand
+}
+
+func (s *fakeRunCommandServer) ListConnections(
+	context.Context, *graftv1.ListConnectionsRequest,
+) (*graftv1.ListConnectionsResponse, error) {
+	return &graftv1.ListConnectionsResponse{Connections: map[string]*graftv1.ConnectionStatus{"conn1": {}}}, nil
 }
 
 func (s *fakeRunCommandServer) RunCommand(stream graftv1.GraftService_RunCommandServer) error {

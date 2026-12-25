@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	grpcstatus "google.golang.org/grpc/status"
 
+	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
@@ -84,6 +86,7 @@ func newTestLocalClient(t *testing.T, server graftv1.GraftServiceServer) (*Local
 
 	return &LocalClient{
 		GraftServiceClient:    graftv1.NewGraftServiceClient(conn),
+		stdin:                 strings.NewReader(""),
 		outWriter:             nopWriteCloser{&outBuf},
 		errWriter:             nopWriteCloser{&errBuf},
 		handleErrorMiddleware: func(err error) error { return err },
@@ -490,4 +493,120 @@ func TestSignalBeforeTheCommandStarted(t *testing.T) {
 			test.That(t, <-forwarded, test.ShouldEqual, want)
 		})
 	}
+}
+
+// fakeTargetsServer has the connections down, early and echo. A command fails on the first, ends on the second without
+// reading its stdin, and prints its stdin on the third.
+type fakeTargetsServer struct {
+	graftv1.UnimplementedGraftServiceServer
+}
+
+func (fakeTargetsServer) ListConnections(
+	context.Context, *graftv1.ListConnectionsRequest,
+) (*graftv1.ListConnectionsResponse, error) {
+	return &graftv1.ListConnectionsResponse{
+		Connections: map[string]*graftv1.ConnectionStatus{"down": {}, "early": {}, "echo": {}},
+	}, nil
+}
+
+func (fakeTargetsServer) RunCommand(stream graftv1.GraftService_RunCommandServer) error {
+	req, err := stream.Recv()
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	name := req.GetStart().GetConnectionName()
+	if name == "down" {
+		return errors.Wrap(grpcstatus.Error(grpccodes.Unavailable, "not connected"))
+	}
+
+	if err := stream.Send(&graftv1.RunCommandResponse{Data: &graftv1.RunCommandResponse_Started{
+		Started: &graftv1.CommandStarted{AcceptsStdinEof: true},
+	}}); err != nil {
+		return errors.Wrap(err)
+	}
+
+	for name == "echo" {
+		req, err := stream.Recv()
+		if err != nil {
+			return errors.Wrap(err)
+		}
+
+		if req.GetStdinEof() != nil {
+			break
+		}
+
+		if err := stream.Send(&graftv1.RunCommandResponse{
+			Data: &graftv1.RunCommandResponse_Stdout{Stdout: req.GetStdin()},
+		}); err != nil {
+			return errors.Wrap(err)
+		}
+	}
+
+	return errors.Wrap(stream.Send(&graftv1.RunCommandResponse{Data: &graftv1.RunCommandResponse_ExitStatus{}}))
+}
+
+func TestRunCommandMultiTargetGoesOnWithoutTheOthers(t *testing.T) {
+	client, outBuf := newTestLocalClient(t, fakeTargetsServer{})
+	client.stdin = strings.NewReader(strings.Repeat("line\n", 200_000))
+
+	exitCode, err := client.RunCommandMultiTarget(t.Context(), "cat", nil, "*")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, exitCode, test.ShouldEqual, 1)
+	test.That(t, outBuf.String() == strings.Repeat("[echo] line\n", 200_000), test.ShouldBeTrue)
+}
+
+func TestRunCommandMultiTargetIsLikeRunCommand(t *testing.T) {
+	t.Setenv("__INLINE_VARS", "INLINE")
+	t.Setenv("INLINE", "value")
+
+	server := &fakeRunCommandServer{startCommands: make(chan *graftv1.StartCommand, 1)}
+	client, _ := newTestLocalClient(t, server)
+	client.cwd = "/work"
+
+	_, err := client.RunCommandMultiTarget(t.Context(), "true", []string{""}, "*")
+	test.That(t, err, test.ShouldBeNil)
+
+	multi := <-server.startCommands
+
+	_, err = client.RunCommand(t.Context(), "true", []string{""}, "conn1")
+	test.That(t, err, test.ShouldNotBeNil)
+
+	single := <-server.startCommands
+	test.That(t, multi.GetConnectionName(), test.ShouldEqual, single.GetConnectionName())
+	test.That(t, multi.GetCwd(), test.ShouldEqual, "/work")
+	test.That(t, multi.GetCwd(), test.ShouldEqual, single.GetCwd())
+	test.That(t, multi.GetExtraEnv(), test.ShouldResemble, []string{"INLINE=value"})
+	test.That(t, multi.GetExtraEnv(), test.ShouldResemble, single.GetExtraEnv())
+	test.That(t, multi.GetArguments(), test.ShouldResemble, single.GetArguments())
+}
+
+func TestPrefixWriterWritesWholeLines(t *testing.T) {
+	var (
+		output bytes.Buffer
+		mu     sync.Mutex
+	)
+
+	one := &prefixWriter{prefix: []byte("[one] "), w: &output, mu: &mu}
+	two := &prefixWriter{prefix: []byte("[two] "), w: &output, mu: &mu}
+
+	for _, write := range []struct {
+		writer *prefixWriter
+		text   string
+	}{{one, "a\n\nb"}, {two, "c"}, {one, "b\nend"}, {two, "c\n"}} {
+		n, err := write.writer.Write([]byte(write.text))
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, n, test.ShouldEqual, len(write.text))
+	}
+
+	one.finish()
+	two.finish()
+	test.That(t, output.String(), test.ShouldEqual, "[one] a\n[one] \n[one] bb\n[two] cc\n[one] end\n")
+
+	// A program that never ends its line can not fill the memory.
+	output.Reset()
+
+	_, err := one.Write(bytes.Repeat([]byte("x"), maxHeldLine+1))
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, output.Len(), test.ShouldBeGreaterThan, maxHeldLine)
 }

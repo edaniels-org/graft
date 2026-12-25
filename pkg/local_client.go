@@ -36,6 +36,7 @@ type LocalClient struct {
 	ppid uint64
 	cwd  string
 
+	stdin                 io.Reader
 	outWriter             io.WriteCloser
 	errWriter             io.WriteCloser
 	handleErrorMiddleware func(err error) error
@@ -163,6 +164,7 @@ func NewLocalClient(
 		ClientConn:            clientConn,
 		GraftServiceClient:    svcClient,
 		cancel:                cancel,
+		stdin:                 os.Stdin,
 		outWriter:             outWriter,
 		errWriter:             errWriter,
 		handleErrorMiddleware: handleErr,
