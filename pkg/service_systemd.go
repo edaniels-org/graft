@@ -18,18 +18,23 @@ import (
 
 const systemdUnit = "graft-daemon"
 
-var unitTemplate = template.Must(template.New("unit").Parse(`[Unit]
+var unitTemplate = template.Must(template.New("unit").Funcs(template.FuncMap{
+	"literal": func(text string) string { return strings.ReplaceAll(text, "%", "%%") },
+	"quote": func(text string) string {
+		return `"` + strings.NewReplacer("%", "%%", `\`, `\\`, `"`, `\"`).Replace(text) + `"`
+	},
+}).Parse(`[Unit]
 Description=Graft Daemon
 After=network.target
 
 [Service]
 Type=simple
-ExecStart={{ .BinaryPath }} daemon --replace
+ExecStart={{ quote .BinaryPath }} daemon --replace
 Restart=on-failure
 RestartSec=5
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:{{ .HomeLocalBin }}
-StandardOutput=append:{{ .OutLogPath }}
-StandardError=append:{{ .ErrLogPath }}
+{{ range .Environment }}Environment={{ printf "%s=%s" .Name .Value | quote }}
+{{ end }}StandardOutput=append:{{ literal .OutLogPath }}
+StandardError=append:{{ literal .ErrLogPath }}
 
 [Install]
 WantedBy=default.target
@@ -61,18 +66,18 @@ func (m *SystemdServiceManager) unitFilePath() string {
 }
 
 type unitData struct {
-	BinaryPath   string
-	OutLogPath   string
-	ErrLogPath   string
-	HomeLocalBin string
+	BinaryPath  string
+	OutLogPath  string
+	ErrLogPath  string
+	Environment []serviceVariable
 }
 
 func (m *SystemdServiceManager) generateUnitFile(binaryPath, logDir string) ([]byte, error) {
 	data := unitData{
-		BinaryPath:   binaryPath,
-		OutLogPath:   filepath.Join(logDir, "out.log"),
-		ErrLogPath:   filepath.Join(logDir, "error.log"),
-		HomeLocalBin: filepath.Join(m.homeDir, ".local", "bin"),
+		BinaryPath:  binaryPath,
+		OutLogPath:  filepath.Join(logDir, "out.log"),
+		ErrLogPath:  filepath.Join(logDir, "error.log"),
+		Environment: serviceEnvironment(m.homeDir, "/usr/local/bin:/usr/bin:/bin"),
 	}
 
 	var buf bytes.Buffer
@@ -84,9 +89,9 @@ func (m *SystemdServiceManager) generateUnitFile(binaryPath, logDir string) ([]b
 }
 
 func (m *SystemdServiceManager) Install(binaryPath string) error {
-	logDir := filepath.Join(m.homeDir, ".local", "state", "graft", "local", "logs")
-	if err := os.MkdirAll(logDir, DirPerms); err != nil {
-		return errors.Wrap(err)
+	logDir, err := makeServiceLogDir(m.homeDir)
+	if err != nil {
+		return err
 	}
 
 	unit, err := m.generateUnitFile(binaryPath, logDir)
@@ -202,7 +207,7 @@ func (m *SystemdServiceManager) Stop() error {
 	return nil
 }
 
-var execStartPathRegex = regexp.MustCompile(`path=([^ ;]+)`)
+var execStartPathRegex = regexp.MustCompile(`path=(.+?) ;`)
 
 type systemctlShowResult struct {
 	Loaded     bool

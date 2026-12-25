@@ -45,7 +45,7 @@ This lets graft track your working directory so commands like `run`, `shell`, `s
 graft daemon service install   # auto-start on login
 ```
 
-The daemon runs in the background and manages your remote connections.
+The daemon runs in the background and manages your remote connections. It gets the `PATH` and the `XDG_*`, `GRAFT_*` and `DOCKER_*` settings of the shell that you install it from. If those change, uninstall and install the service again.
 
 **3. Connect to a remote machine:**
 

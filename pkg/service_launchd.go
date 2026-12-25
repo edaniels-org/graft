@@ -5,6 +5,7 @@ package graft
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,14 @@ import (
 
 const launchdLabel = "run.graft.daemon"
 
-var plistTemplate = template.Must(template.New("plist").Parse(`<?xml version="1.0" encoding="UTF-8"?>
+var plistTemplate = template.Must(template.New("plist").Funcs(template.FuncMap{
+	"xml": func(text string) (string, error) {
+		var escaped strings.Builder
+		err := xml.EscapeText(&escaped, []byte(text))
+
+		return escaped.String(), errors.Wrap(err)
+	},
+}).Parse(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -26,7 +34,7 @@ var plistTemplate = template.Must(template.New("plist").Parse(`<?xml version="1.
 	<string>{{ .Label }}</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>{{ .BinaryPath }}</string>
+		<string>{{ xml .BinaryPath }}</string>
 		<string>daemon</string>
 		<string>--replace</string>
 	</array>
@@ -35,13 +43,15 @@ var plistTemplate = template.Must(template.New("plist").Parse(`<?xml version="1.
 	<key>KeepAlive</key>
 	<true/>
 	<key>StandardOutPath</key>
-	<string>{{ .OutLogPath }}</string>
+	<string>{{ xml .OutLogPath }}</string>
 	<key>StandardErrorPath</key>
-	<string>{{ .ErrLogPath }}</string>
+	<string>{{ xml .ErrLogPath }}</string>
 	<key>EnvironmentVariables</key>
 	<dict>
-		<key>PATH</key>
-		<string>{{ .Path }}</string>
+{{- range .Environment }}
+		<key>{{ .Name }}</key>
+		<string>{{ xml .Value }}</string>
+{{- end }}
 	</dict>
 </dict>
 </plist>
@@ -73,22 +83,20 @@ func (m *LaunchdServiceManager) plistPath() string {
 }
 
 type plistData struct {
-	Label      string
-	BinaryPath string
-	OutLogPath string
-	ErrLogPath string
-	Path       string
+	Label       string
+	BinaryPath  string
+	OutLogPath  string
+	ErrLogPath  string
+	Environment []serviceVariable
 }
 
 func (m *LaunchdServiceManager) generatePlist(binaryPath, logDir string) ([]byte, error) {
-	pathEnv := "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + filepath.Join(m.homeDir, ".local", "bin")
-
 	data := plistData{
-		Label:      launchdLabel,
-		BinaryPath: binaryPath,
-		OutLogPath: filepath.Join(logDir, "out.log"),
-		ErrLogPath: filepath.Join(logDir, "error.log"),
-		Path:       pathEnv,
+		Label:       launchdLabel,
+		BinaryPath:  binaryPath,
+		OutLogPath:  filepath.Join(logDir, "out.log"),
+		ErrLogPath:  filepath.Join(logDir, "error.log"),
+		Environment: serviceEnvironment(m.homeDir, "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
 	}
 
 	var buf bytes.Buffer
@@ -100,9 +108,9 @@ func (m *LaunchdServiceManager) generatePlist(binaryPath, logDir string) ([]byte
 }
 
 func (m *LaunchdServiceManager) Install(binaryPath string) error {
-	logDir := filepath.Join(m.homeDir, ".local", "state", "graft", "local", "logs")
-	if err := os.MkdirAll(logDir, DirPerms); err != nil {
-		return errors.Wrap(err)
+	logDir, err := makeServiceLogDir(m.homeDir)
+	if err != nil {
+		return err
 	}
 
 	plist, err := m.generatePlist(binaryPath, logDir)

@@ -28,7 +28,7 @@ func TestGenerateUnitFile(t *testing.T) {
 	}
 
 	// Check ExecStart
-	test.That(t, strings.Contains(unitStr, "ExecStart=/usr/local/bin/graft daemon --replace"), test.ShouldBeTrue)
+	test.That(t, strings.Contains(unitStr, "ExecStart=\"/usr/local/bin/graft\" daemon --replace"), test.ShouldBeTrue)
 
 	// Check Restart policy
 	test.That(t, strings.Contains(unitStr, "Restart=on-failure"), test.ShouldBeTrue)
@@ -49,6 +49,28 @@ func TestGenerateUnitFile(t *testing.T) {
 
 	// All paths should be absolute (no ~)
 	test.That(t, strings.Contains(unitStr, "~"), test.ShouldBeFalse)
+}
+
+func TestUnitFileOfUnusualPaths(t *testing.T) {
+	home := `/home/50% "a\b" $HOME`
+	t.Setenv("PATH", home+"/bin:relative:"+home+"/state/local/sessions/12/shims:/usr/bin")
+	t.Setenv("GRAFT_STATE_HOME", home+"/state")
+
+	mgr := &SystemdServiceManager{homeDir: "/home/me"}
+	unit, err := mgr.generateUnitFile(home+"/graft", home+"/logs")
+	test.That(t, err, test.ShouldBeNil)
+
+	quoted := `/home/50%% \"a\\b\" $HOME`
+	test.That(t, string(unit), test.ShouldContainSubstring, "\nExecStart=\""+quoted+"/graft\" daemon --replace\n")
+	test.That(t, string(unit), test.ShouldContainSubstring,
+		"\nEnvironment=\"PATH="+quoted+"/bin:/usr/bin:/usr/local/bin:/bin:/home/me/.local/bin\"\n")
+	test.That(t, string(unit), test.ShouldContainSubstring, "\nEnvironment=\"GRAFT_STATE_HOME="+quoted+"/state\"\n")
+
+	// systemd reads this one to the end of the line, without quotes.
+	test.That(t, string(unit), test.ShouldContainSubstring, "\nStandardError=append:/home/50%% \"a\\b\" $HOME/logs/error.log\n")
+
+	shown := "ExecStart={ path=" + home + "/graft ; argv[]=" + home + "/graft daemon --replace ; }"
+	test.That(t, parseSystemctlShow(shown).BinaryPath, test.ShouldEqual, home+"/graft")
 }
 
 func TestParseSystemctlShowRunning(t *testing.T) {
@@ -91,6 +113,7 @@ ExecStart=`
 
 func TestInstallWritesUnitFileAndEnables(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Setenv("GRAFT_STATE_HOME", filepath.Join(tmpDir, ".local", "state", "graft"))
 
 	var commands []string
 
@@ -111,7 +134,7 @@ func TestInstallWritesUnitFileAndEnables(t *testing.T) {
 	unitPath := filepath.Join(tmpDir, ".config", "systemd", "user", "graft-daemon.service")
 	data, err := os.ReadFile(unitPath)
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, strings.Contains(string(data), "ExecStart=/usr/local/bin/graft"), test.ShouldBeTrue)
+	test.That(t, strings.Contains(string(data), "ExecStart=\"/usr/local/bin/graft\""), test.ShouldBeTrue)
 
 	// Verify log directory was created
 	logsDir := filepath.Join(tmpDir, ".local", "state", "graft", "local", "logs")
