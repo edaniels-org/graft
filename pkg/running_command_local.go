@@ -600,6 +600,9 @@ func makeShellCommand(shellPath string, cwd string) []string {
 	return append(cmd, "-c", fmt.Sprintf("cd %s && %s", QuotePathForShell(cwd), QuotePathForShell(shellPath)))
 }
 
+// doubleQuoteEscaper escapes what would end double quotes in a shell, and backslashes.
+var doubleQuoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 // makeCommandWrappedInShell sets up a command to for running a command in a chosen shell starting in a CWD.
 //
 // The command starts on a line of its own. Bash 3.2 replaces itself with the last program only if nothing else is on its
@@ -629,10 +632,11 @@ func makeCommandWrappedInShell(
 
 	wrappedCmd = append(wrappedCmd, rawCommand)
 
-	// reconstruct the arguments into one string, adding quotes where needed
+	// reconstruct the arguments into one string, adding quotes where needed. Variables expand in the quotes too. Shims
+	// split an argument at its spaces, so an empty one is not an empty argument here.
 	for _, arg := range arguments {
 		if strings.ContainsFunc(arg, unicode.IsSpace) {
-			arg = fmt.Sprintf("%q", arg)
+			arg = `"` + doubleQuoteEscaper.Replace(arg) + `"`
 		}
 
 		wrappedCmd = append(wrappedCmd, " "+arg)

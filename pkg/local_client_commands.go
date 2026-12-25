@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fatih/color"
 	"golang.org/x/term"
@@ -790,9 +791,22 @@ func (client *LocalClient) RunCommand(
 		CallerPID:      client.ppid,
 		CWD:            client.cwd,
 		Command:        command,
-		Arguments:      arguments,
+		Arguments:      quoteEmptyArguments(arguments),
 		ExactCommand:   true,
 	})
+}
+
+// quoteEmptyArguments returns the arguments with quotes for the empty ones, which the remote shell would not see otherwise.
+func quoteEmptyArguments(arguments []string) []string {
+	quoted := slices.Clone(arguments)
+
+	for i, argument := range quoted {
+		if argument == "" {
+			quoted[i] = `""`
+		}
+	}
+
+	return quoted
 }
 
 // RunCommandMultiTarget runs a command on all connections whose names match the given glob pattern.
@@ -823,6 +837,12 @@ func (client *LocalClient) RunCommandMultiTarget(
 	}
 
 	slices.Sort(names)
+
+	arguments = quoteEmptyArguments(arguments)
+
+	if err := checkUTF8(append([]string{command}, arguments...)...); err != nil {
+		return 0, err
+	}
 
 	if len(names) == 0 {
 		return 0, errors.Errorf("no connections matched pattern %q", pattern)
@@ -998,7 +1018,7 @@ func (client *LocalClient) RunCommandDetached(
 		CallerPID:      client.ppid,
 		CWD:            client.cwd,
 		Command:        command,
-		Arguments:      arguments,
+		Arguments:      quoteEmptyArguments(arguments),
 		ExactCommand:   true,
 		Detach:         true,
 		ForcePty:       forcePty,
@@ -1255,23 +1275,9 @@ func (client *LocalClient) commandSignaler(
 	}
 }
 
-func (client *LocalClient) runCommand(
-	ctx context.Context,
-	opts RunCommandOptions,
-) (int, error) {
-	// The stream must not die on Ctrl-C once the command runs: SIGINT is
-	// forwarded to it then (see Handle). Until it has started, which can take
-	// as long as the daemon waits for the connection, Ctrl-C ends the stream.
-	streamCtx, endStream := context.WithCancel(context.WithoutCancel(ctx))
-	defer endStream()
-
-	unfollow := context.AfterFunc(ctx, endStream)
-
-	runClient, err := client.GraftServiceClient.RunCommand(streamCtx)
-	if err != nil {
-		return interruptedOr(ctx, client.handleError(err))
-	}
-
+// variablesForCommand returns the variables to run a command with. It leaves out those that are not valid UTF-8, which gRPC
+// can not carry, and says so.
+func (client *LocalClient) variablesForCommand(ctx context.Context, opts RunCommandOptions) []string {
 	var envToPass []string
 	// Security (see main.go): Export env vars directly input from the command line, not the environment
 	if inlineVars := os.Getenv("__INLINE_VARS"); inlineVars != "" {
@@ -1296,6 +1302,51 @@ func (client *LocalClient) runCommand(
 		}
 	}
 
+	return slices.DeleteFunc(envToPass, func(keyVal string) bool {
+		if utf8.ValidString(keyVal) {
+			return false
+		}
+
+		name, _, _ := strings.Cut(keyVal, "=")
+		fmt.Fprintf(client.errWriter, "graft: left out the variable %q, because it is not valid UTF-8\n", name)
+
+		return true
+	})
+}
+
+// checkUTF8 returns an error that names the first word that is not valid UTF-8, if there is one.
+func checkUTF8(words ...string) error {
+	for _, word := range words {
+		if !utf8.ValidString(word) {
+			return errors.Errorf("can not run a command with %q, because it is not valid UTF-8", word)
+		}
+	}
+
+	return nil
+}
+
+func (client *LocalClient) runCommand(
+	ctx context.Context,
+	opts RunCommandOptions,
+) (int, error) {
+	if err := checkUTF8(append([]string{opts.CWD, opts.Command}, opts.Arguments...)...); err != nil {
+		return 0, err
+	}
+
+	// The stream must not die on Ctrl-C once the command runs: SIGINT is
+	// forwarded to it then (see Handle). Until it has started, which can take
+	// as long as the daemon waits for the connection, Ctrl-C ends the stream.
+	streamCtx, endStream := context.WithCancel(context.WithoutCancel(ctx))
+	defer endStream()
+
+	unfollow := context.AfterFunc(ctx, endStream)
+
+	runClient, err := client.GraftServiceClient.RunCommand(streamCtx)
+	if err != nil {
+		return interruptedOr(ctx, client.handleError(err))
+	}
+
+	envToPass := client.variablesForCommand(ctx, opts)
 	stdinIsTerminal := term.IsTerminal(int(os.Stdin.Fd()))
 	stdoutIsTerminal := true
 
