@@ -141,7 +141,7 @@ func (srv *Server) runManagedLocalCommand(
 var commandNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // checkCommandName returns InvalidArgument for a malformed command name and AlreadyExists for one that a
-// running command has.
+// running command has, or that is the id of a command.
 func (srv *Server) checkCommandName(name string) error {
 	if !commandNamePattern.MatchString(name) {
 		return errors.Wrap(status.Errorf(codes.InvalidArgument,
@@ -149,6 +149,10 @@ func (srv *Server) checkCommandName(name string) error {
 	}
 
 	if managed, ok := srv.cmdRegistry.Get(name); ok {
+		if managed.ID() == name {
+			return errors.Wrap(status.Errorf(codes.AlreadyExists, "invalid command name %q: it is the id of a command", name))
+		}
+
 		if _, exited, _ := managed.ExitStatus(); !exited { //nolint:errcheck // liveness peek only
 			return errors.Wrap(status.Errorf(codes.AlreadyExists, "command %s is running with the name %q", managed.ID(), name))
 		}

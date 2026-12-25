@@ -546,6 +546,14 @@ func TestOneRunningCommandPerName(t *testing.T) {
 
 	_, err := startNamed(t, remote, "$(id)", "true")
 	test.That(t, status.Code(err), test.ShouldEqual, codes.InvalidArgument)
+
+	// An id goes before a name, also that of a command that has ended.
+	commandID, err := startNamed(t, remote, "", "true")
+	test.That(t, err, test.ShouldBeNil)
+	recvExited(t, startWait(t.Context(), t, remote, commandID))
+
+	_, err = startNamed(t, remote, commandID, "true")
+	test.That(t, status.Code(err), test.ShouldEqual, codes.AlreadyExists)
 }
 
 // TestCommandOutlivesItsHolder kills the holder, as the kernel does when memory runs out.

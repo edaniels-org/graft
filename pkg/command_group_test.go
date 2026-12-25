@@ -38,7 +38,7 @@ func TestKillCommandReachesWhatOutlivesTheShell(t *testing.T) {
 		var output bytes.Buffer
 
 		cli := &LocalClient{GraftServiceClient: client, outWriter: nopWriteCloser{&output}}
-		test.That(t, cli.KillManagedCommand(t.Context(), commandID, "", ""), test.ShouldBeNil)
+		test.That(t, cli.KillManagedCommand(t.Context(), commandID, "", "term"), test.ShouldBeNil)
 
 		return output.String()
 	}
