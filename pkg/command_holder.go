@@ -136,6 +136,7 @@ type holderState struct {
 	Pty           bool   `json:"pty"`
 	StartedAtUnix int64  `json:"startedAtUnix"`
 	Name          string `json:"name,omitempty"`
+	SpawnID       string `json:"spawnId"` // see spawnIDEnv
 }
 
 // holderFiles are the paths of one holder's files.
@@ -315,6 +316,7 @@ func startCommandHolder(dir, id string, launchReader io.Reader) (*commandHolder,
 		Pty:           launch.Pty,
 		StartedAtUnix: launch.StartedAtUnix,
 		Name:          launch.Name,
+		SpawnID:       cmd.spawnID,
 	}
 
 	if err := writeHolderState(files.state, state); err != nil {

@@ -392,7 +392,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 					}
 				})
 
-				writeTestHolderState(t, dir, "gone0001", exited.Process.Pid, orphan.PID())
+				writeTestHolderState(t, dir, "gone0001", exited.Process.Pid, orphan.PID(), orphan.spawnID)
 
 				return "gone0001"
 			},
@@ -407,7 +407,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 				test.That(t, err, test.ShouldBeNil)
 				socket.SetUnlinkOnClose(false)
 				test.That(t, socket.Close(), test.ShouldBeNil)
-				writeTestHolderState(t, dir, "gone0002", os.Getpid(), 0)
+				writeTestHolderState(t, dir, "gone0002", os.Getpid(), 0, "")
 
 				return "gone0002"
 			},
@@ -425,7 +425,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 					errors.Unchecked(alive.Wait())
 				})
 
-				writeTestHolderState(t, dir, "mute0001", alive.Process.Pid, 0)
+				writeTestHolderState(t, dir, "mute0001", alive.Process.Pid, 0, "")
 
 				return "mute0001"
 			},
@@ -438,7 +438,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 				t.Helper()
 
 				serveTestHolderWelcome(t, commandHolderFiles(dir, "newv0001").socket, holderProtocolVersion+1)
-				writeTestHolderState(t, dir, "newv0001", os.Getpid(), 0)
+				writeTestHolderState(t, dir, "newv0001", os.Getpid(), 0, "")
 
 				return "newv0001"
 			},
@@ -506,8 +506,8 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 }
 
 // writeTestHolderState writes a holder state file and log for a holder pid
-// and its command pid.
-func writeTestHolderState(t *testing.T, dir, id string, holderPID, pid int) {
+// and its command.
+func writeTestHolderState(t *testing.T, dir, id string, holderPID, pid int, spawnID string) {
 	t.Helper()
 
 	files := commandHolderFiles(dir, id)
@@ -520,6 +520,7 @@ func writeTestHolderState(t *testing.T, dir, id string, holderPID, pid int) {
 		PID:           pid,
 		Display:       "test",
 		StartedAtUnix: time.Now().Unix(),
+		SpawnID:       spawnID,
 	}), test.ShouldBeNil)
 	test.That(t, os.WriteFile(files.log, nil, 0o600), test.ShouldBeNil)
 }

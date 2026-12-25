@@ -421,7 +421,7 @@ A known_hosts file or `~/.ssh/config` that exists but cannot be read stops the c
 | `~/.local/state/graft/local/graftd.pid` | Local daemon PID file |
 | `~/.local/state/graft/local/sessions/` | Per-session shim directories and state (see [Session folders](#session-folders)) |
 | `~/.local/state/graft/local/connection_roots` | CWD-to-connection mapping (used internally by the daemon) |
-| `~/.local/state/graft/remote/commands.json` | On the remote: running process groups, for cleanup after a crash |
+| `~/.local/state/graft/remote/commands.json` | On the remote: running process groups, for cleanup after a crash. A group is ended only if it is a command's for certain |
 | `~/.local/state/graft/remote/commands/` | On the remote: files of running command holders |
 | `~/.local/state/graft/remote/commands-finished/` | On the remote: finished commands with the end of their output, readable by their owner only |
 | `~/.local/state/graft/local/logs/` | Local daemon logs. Each is moved to a `.1` file, replacing the last one, once it passes 2 MiB |

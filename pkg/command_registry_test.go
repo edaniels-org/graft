@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -282,10 +283,12 @@ func TestCommandRegistryReconcileStaleKillsLeftovers(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 
 	startedAt := time.Now().Unix()
-	entries := []commandStateEntry{{ID: "deadbeef", PID: leftover.PID(), StartedAtUnix: startedAt, Display: "read line"}}
+	entries := []commandStateEntry{{
+		ID: "deadbeef", PID: leftover.PID(), StartedAtUnix: startedAt, Display: "read line", SpawnID: leftover.spawnID,
+	}}
 
 	// On Linux the environment of a process is empty for a moment after it has started.
-	test.That(t, waitFor(t, func() bool { return processLooksGraftSpawned(leftover.PID(), startedAt) }), test.ShouldBeNil)
+	test.That(t, waitFor(t, func() bool { return isGroupOfCommand(leftover.PID(), startedAt, leftover.spawnID) }), test.ShouldBeNil)
 
 	entriesJSON, err := json.Marshal(entries)
 	test.That(t, err, test.ShouldBeNil)
@@ -323,6 +326,27 @@ func TestCommandRegistryReconcileStaleKillsLeftovers(t *testing.T) {
 
 	test.That(t, json.Unmarshal(stateRd, &after), test.ShouldBeNil)
 	test.That(t, after, test.ShouldBeEmpty)
+}
+
+// The shell of a command dies with the daemon on Linux, and leaves what it started. After that the id of its group can go
+// to another one, whose leader can have ended too.
+func TestIsGroupOfCommandWithoutItsLeader(t *testing.T) {
+	leftover, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "sleep 300 >/dev/null 2>&1 &"}, false, false, false)
+	test.That(t, err, test.ShouldBeNil)
+
+	startedAt := time.Now().Unix()
+	_, err = leftover.Wait()
+	leftover.Release()
+	test.That(t, err, test.ShouldBeNil)
+
+	group := leftover.PID()
+
+	t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL) }) //nolint:errcheck // best-effort test cleanup
+
+	test.That(t, isGroupOfCommand(group, startedAt, "0badf00d"), test.ShouldBeFalse)
+	test.That(t, isGroupOfCommand(group, startedAt, ""), test.ShouldBeFalse)
+	// macOS does not tell whose it is.
+	test.That(t, isGroupOfCommand(group, startedAt, leftover.spawnID), test.ShouldEqual, runtime.GOOS == osLinux)
 }
 
 func TestCommandRegistryReconcileStaleSkipsNonGroupLeaders(t *testing.T) {
