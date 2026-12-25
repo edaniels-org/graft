@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -1159,55 +1160,82 @@ func terminateStaleGroup(pid int, started, spawnID string, grace time.Duration, 
 // environment of others can not be read, the command's first process has to be there still, with its start time. It returns
 // false elsewhere, and if what it needs is not known.
 func isGroupOfCommand(group int, started, spawnID string) bool {
-	var starting bool
-
-	isOfCommand := func(pid int) bool {
-		switch runtime.GOOS {
-		case osLinux:
-			environ, complete := processEnvironment(pid)
-			starting = starting || !complete
-
-			return spawnID != "" && slices.Contains(environ, spawnIDEnv+"="+spawnID)
-		case osDarwin:
+	switch runtime.GOOS {
+	case osLinux:
+		return groupHasSpawnID(group, spawnID, environmentWait, processEnvironment)
+	case osDarwin:
+		return slices.ContainsFunc(runningInGroup(group), func(pid int) bool {
 			startTime, err := processStartTime(pid)
 
 			return err == nil && pid == group && startTime == started
-		default:
-			return false
-		}
+		})
+	default:
+		return false
+	}
+}
+
+// groupHasSpawnID returns whether a process of a group has the spawn ID in its environment, as read by the given function.
+// It looks again for as long as limit while an environment is not known.
+func groupHasSpawnID(group int, spawnID string, limit time.Duration, readEnvironment func(pid int) ([]string, error)) bool {
+	if spawnID == "" {
+		return false
 	}
 
-	for deadline := time.Now().Add(environmentWait); ; time.Sleep(groupExitPollInterval) {
-		starting = false
+	for deadline := time.Now().Add(limit); ; time.Sleep(groupExitPollInterval) {
+		var unknown error // why an environment is not known
 
-		if slices.ContainsFunc(runningInGroup(group), isOfCommand) {
+		running := runningInGroup(group)
+
+		if slices.ContainsFunc(running, func(pid int) bool {
+			environ, err := readEnvironment(pid)
+			if err != nil && (!errors.Is(err, os.ErrPermission) || isOwnProcess(pid)) {
+				unknown = err
+			}
+
+			return slices.Contains(environ, spawnIDEnv+"="+spawnID)
+		}) {
 			return true
 		}
 
-		if !starting || time.Now().After(deadline) {
+		if unknown == nil || time.Now().After(deadline) {
+			slog.Debug("process group does not show that it is the command's", "group", group, "running", running, "error", unknown)
+
 			return false
 		}
 	}
 }
 
-// processEnvironment returns the environment of a process on Linux, or none if it can not be read, and whether that is
-// complete. While the process starts a program, the file is empty or ends too early.
-func processEnvironment(pid int) ([]string, bool) {
+var errEnvironmentIncomplete = errors.New("the process is starting a program")
+
+// processEnvironment returns the environment of a process on Linux. While the process starts a program, that is empty, ends
+// too early or can not be read. An error is returned then, with the variables that were read.
+func processEnvironment(pid int) ([]string, error) {
 	file, err := os.Open("/proc/" + strconv.Itoa(pid) + "/environ")
 	if err != nil {
-		return nil, true
+		return nil, errors.Wrap(err)
 	}
 	defer file.Close()
 
-	environ, err := io.ReadAll(file)
+	data, err := io.ReadAll(file)
+	environ := strings.Split(string(data), "\x00")
+
 	if err != nil {
-		return nil, true
+		return environ, errors.Wrap(err)
 	}
 
 	// Once the process has started another program, nothing can be read from this file any more, not even its start.
-	n, _ := file.ReadAt(make([]byte, 1), 0) //nolint:errcheck // it is the end of the file then
+	if n, _ := file.ReadAt(make([]byte, 1), 0); n == 0 || !bytes.HasSuffix(data, []byte{0}) { //nolint:errcheck // as above
+		return environ, errors.Wrap(errEnvironmentIncomplete)
+	}
 
-	return strings.Split(string(environ), "\x00"), len(environ) > 0 && n > 0
+	return environ, nil
+}
+
+// isOwnProcess returns whether a process on Linux is one of this user that lets the user look into it.
+func isOwnProcess(pid int) bool {
+	var stat syscall.Stat_t
+
+	return syscall.Stat("/proc/"+strconv.Itoa(pid), &stat) == nil && int(stat.Uid) == os.Geteuid()
 }
 
 // newUniqueCommandIDLocked generates a command id not already in use.

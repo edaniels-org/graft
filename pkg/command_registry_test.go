@@ -3,6 +3,7 @@ package graft
 import (
 	"encoding/json"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -341,6 +342,8 @@ func TestIsGroupOfCommandWithoutItsLeader(t *testing.T) {
 
 // Linux does not show the environment of a process while it starts a program, which this command does all the time.
 func TestIsGroupOfCommandThatStartsPrograms(t *testing.T) {
+	defer slog.SetLogLoggerLevel(slog.SetLogLoggerLevel(slog.LevelDebug)) // says why the group is not the command's
+
 	t.Setenv("LONG", strings.Repeat("x", 100_000)) // takes several reads
 
 	script := filepath.Join(t.TempDir(), "again")
@@ -357,6 +360,39 @@ func TestIsGroupOfCommandThatStartsPrograms(t *testing.T) {
 	for range 50 {
 		test.That(t, isGroupOfCommand(command.PID(), command.started, command.spawnID), test.ShouldBeTrue)
 	}
+}
+
+func TestGroupHasSpawnIDWithUnreadableEnvironment(t *testing.T) {
+	if runtime.GOOS != osLinux {
+		t.Skip("only Linux shows the environment")
+	}
+
+	command, err := ExecuteLocalCommand(t.Context(), []string{"sleep", "300"}, nil, false, false)
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() {
+		errors.Unchecked(command.Signal(SignalKill))
+		errors.UncheckedValue(command.Wait())
+		command.Release()
+	})
+
+	failures := []error{syscall.ESRCH, syscall.EIO, syscall.EACCES, errEnvironmentIncomplete}
+
+	test.That(t, groupHasSpawnID(command.PID(), command.spawnID, time.Hour, func(pid int) ([]string, error) {
+		if len(failures) == 0 {
+			return processEnvironment(pid)
+		}
+
+		err := failures[0]
+		failures = failures[1:]
+
+		return nil, err
+	}), test.ShouldBeTrue)
+	test.That(t, failures, test.ShouldBeEmpty)
+
+	// An ID that was read counts, also if the rest was not.
+	test.That(t, groupHasSpawnID(command.PID(), "abc", 0, func(int) ([]string, error) {
+		return []string{spawnIDEnv + "=abc"}, errEnvironmentIncomplete
+	}), test.ShouldBeTrue)
 }
 
 // On macOS only the start time tells the first process of a command from a later one with its PID, which can start in the
