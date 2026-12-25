@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"go.viam.com/test"
 
@@ -18,8 +19,13 @@ func TestPersistReplacesConfigInOneStep(t *testing.T) {
 	before := []byte("connections: []\n")
 
 	test.That(t, os.WriteFile(target, before, 0o600), test.ShouldBeNil)
-	test.That(t, os.Chmod(target, 0o640), test.ShouldBeNil)
+	test.That(t, os.Chmod(target, 0o644), test.ShouldBeNil)
 	test.That(t, os.Symlink("dotfiles.yml", link), test.ShouldBeNil)
+
+	// A daemon that was killed while it saved leaves this.
+	left := filepath.Join(dir, ".dotfiles.yml.1234")
+	test.That(t, os.WriteFile(left, []byte("conn"), 0o600), test.ShouldBeNil)
+	test.That(t, os.Chtimes(left, time.Time{}, time.Now().Add(-2*time.Hour)), test.ShouldBeNil)
 
 	reader, err := os.Open(link)
 	test.That(t, err, test.ShouldBeNil)
@@ -44,7 +50,7 @@ func TestPersistReplacesConfigInOneStep(t *testing.T) {
 
 	info, err := os.Stat(target)
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, info.Mode().Perm(), test.ShouldEqual, os.FileMode(0o640))
+	test.That(t, info.Mode().Perm(), test.ShouldEqual, os.FileMode(0o600))
 
 	entries, err := os.ReadDir(dir)
 	test.That(t, err, test.ShouldBeNil)

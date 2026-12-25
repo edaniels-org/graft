@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/edaniels/graft/errors"
 )
@@ -49,7 +50,7 @@ func serviceEnvironment(homeDir, defaultPath string) []serviceVariable {
 
 	for _, dir := range filepath.SplitList(os.Getenv("PATH") + ":" + defaultPath + ":" + filepath.Join(homeDir, ".local", "bin")) {
 		// The shims are those of the shell and go away with it.
-		if _, isShims := hasPathPrefix(dir, sessions); filepath.IsAbs(dir) && !isShims {
+		if _, isShims := hasPathPrefix(dir, sessions); filepath.IsAbs(dir) && !isShims && !hasControl(dir) {
 			dirs = append(dirs, dir)
 		}
 	}
@@ -57,12 +58,17 @@ func serviceEnvironment(homeDir, defaultPath string) []serviceVariable {
 	variables := []serviceVariable{{"PATH", dedupePATH(strings.Join(dirs, ":"))}}
 
 	for _, name := range serviceVariables {
-		if value := os.Getenv(name); value != "" {
+		if value := os.Getenv(name); value != "" && !hasControl(value) {
 			variables = append(variables, serviceVariable{name, value})
 		}
 	}
 
 	return variables
+}
+
+// hasControl returns whether text has a character such as a line break, which would end the setting in a systemd unit.
+func hasControl(text string) bool {
+	return strings.ContainsFunc(text, unicode.IsControl)
 }
 
 // makeServiceLogDir makes the directory for the logs of the login service, where the other commands look for them.
