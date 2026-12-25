@@ -449,6 +449,8 @@ type mutagenSyncProtocolHandler struct {
 	// when the named connection differs from the one the session creator
 	// had in mind.
 	resolveConn func(name string) (*grpc.ClientConn, error)
+	// replacedFilesDir is where remote files that a sync replaces or deletes are kept.
+	replacedFilesDir string
 }
 
 // syncConnResolver builds the resolveConn for the protocol handler: look up
@@ -513,7 +515,9 @@ func (handler *mutagenSyncProtocolHandler) Connect(
 		return nil, errors.Wrap(err)
 	}
 
-	return &remoteSyncEndpoint{Endpoint: endpoint}, nil
+	return &remoteSyncEndpoint{Endpoint: newKeepingSyncEndpoint(
+		endpoint, handler.replacedFilesDir, replacedRemoteFiles(url.GetHost(), url.GetPath()), version, configuration,
+	)}, nil
 }
 
 type binaryDataMessage interface {

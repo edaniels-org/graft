@@ -36,6 +36,7 @@ type Server struct {
 	runCtx                 context.Context
 	role                   ServerRole
 	synchronizationManager *synchronization.Manager
+	replacedFilesDir       string // has the files that syncs replaced or deleted
 	rootConfig             *RootConfig
 	connMgr                *ConnectionManager
 	sessMgr                *SessionManager
@@ -248,6 +249,7 @@ func NewServer(
 		pidPath:        pidPath,
 
 		synchronizationManager: synchronizationManager,
+		replacedFilesDir:       filepath.Join(filepath.Dir(syncStateDir), "replaced"),
 
 		oobListeners:   map[*oobListener]struct{}{},
 		buffLineWriter: buffLineWriter,
@@ -255,8 +257,10 @@ func NewServer(
 		startedAt: time.Now(),
 	}
 	synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = &mutagenSyncProtocolHandler{
-		resolveConn: syncConnResolver(server.connMgr),
+		resolveConn:      syncConnResolver(server.connMgr),
+		replacedFilesDir: server.replacedFilesDir,
 	}
+	synchronization.ProtocolHandlers[urlpkg.Protocol_Local] = &localSyncProtocolHandler{server.replacedFilesDir}
 	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(server.OOBUnaryServerInterceptor))
 	graftv1.RegisterGraftServiceServer(grpcServer, server)
 	reflection.Register(grpcServer)
@@ -547,6 +551,7 @@ func (srv *Server) reconcileConnections(ctx context.Context) {
 	// connection has come up yet.
 	if anyConnected && time.Since(srv.lastOrphanReap) >= orphanReapInterval {
 		srv.reapOrphanSyncs(ctx, pending)
+		removeOldReplacedFiles(srv.replacedFilesDir)
 		srv.lastOrphanReap = time.Now()
 	}
 }

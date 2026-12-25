@@ -126,7 +126,10 @@ you want a one-shot push of a specific source.
 A sync halts, without changing any file, when one side has lost all its files. The
 command then fails and says which side. Do not run `--discard-history` on your own:
 it fills that side from the other one, which is wrong if the files are to come back,
-and the remote version of everything that differs is lost.
+and the local version of everything that differs wins.
+
+If the command warns that the sync replaced or deleted files, tell the user. They are
+kept for 7 days in the folder that the warning names. Do not copy them back on your own.
 
 ### `graft logs <connection>`
 

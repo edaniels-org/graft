@@ -106,6 +106,7 @@ func registerStubSyncProtocolHandler(t *testing.T) {
 	proto := urlpkg.Protocol(syncProtoNum)
 	prev, had := synchronization.ProtocolHandlers[proto]
 	synchronization.ProtocolHandlers[proto] = stubSyncProtocolHandler{}
+	synchronization.ProtocolHandlers[urlpkg.Protocol_Local] = &localSyncProtocolHandler{t.TempDir()}
 
 	t.Cleanup(func() {
 		if had {

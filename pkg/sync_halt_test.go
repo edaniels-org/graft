@@ -7,10 +7,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/mutagen-io/mutagen/pkg/selection"
+	"github.com/mutagen-io/mutagen/pkg/synchronization"
 	"go.viam.com/test"
 
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
@@ -102,13 +104,23 @@ func (st *syncTest) sync(t *testing.T, discardHistory bool) error {
 	return err
 }
 
-// waitForFiles waits until both sides have exactly these files, by path.
+// waitForFiles waits until both sides have exactly these files, by path, and the cycle that made them has ended. The history
+// does not have them before.
 func (st *syncTest) waitForFiles(t *testing.T, want map[string]string) {
 	t.Helper()
 
 	for _, dir := range []string{st.localDir, st.remoteDir} {
 		test.That(t, waitFor(t, func() bool { return maps.Equal(readFiles(t, dir), want) }), test.ShouldBeNil)
 	}
+
+	test.That(t, waitFor(t, func() bool {
+		_, states, err := st.srv.synchronizationManager.List(t.Context(), &selection.Selection{All: true}, 0)
+		test.That(t, err, test.ShouldBeNil)
+
+		return !slices.ContainsFunc(states, func(state *synchronization.State) bool {
+			return state.GetStatus() != synchronization.Status_Watching
+		})
+	}), test.ShouldBeNil)
 }
 
 func writeFiles(t *testing.T, dir string, files map[string]string) {

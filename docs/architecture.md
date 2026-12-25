@@ -292,6 +292,17 @@ A session keeps a history of what both sides had in common. A file that is in it
 
 A halt lasts until `graft sync`, also across a lost connection, but it is not saved. When the local daemon restarts, or the connection is made again after `graft disconnect`, the session scans both sides again, and goes on if the remote has any of the synced files. The others then count as deleted. So files have to be restored in another directory, which is moved into place when it is complete.
 
+Neither the history nor the halts can tell for certain that a side is what it was, since the remote can be an old copy, a disk that was set back or another machine at the same address. So `keepingSyncEndpoint` in `pkg/sync_replaced.go`, which wraps both sides of a session in the local daemon, copies files before mutagen replaces or deletes them:
+
+| Side | Kept | Why |
+|---|---|---|
+| Remote | Files that differ from the history, at any time | `TwoWayResolved` lets the local version win over them, and only the remote has them |
+| Local | All files that the first cycle after a connect replaces or deletes | They are what both sides had in common, so mutagen takes whatever the remote has for newer |
+| Both | All files, if a cycle deletes everything that both sides had in common | The other side can be a disk that is not mounted any more. Mutagen halts for that only from two entries at the top |
+| Remote `.git` replica | As for the remote, but only in the first cycle after a connect | While graft is connected, `.git` is read-only on the remote |
+
+The first cycle lasts until one ends in which all changes were made. The files come through `Supply`, with which mutagen itself reads a side, and their digests must match the scan. A change whose files can not be kept is left out and reported as a problem, and the others are made. It does not get into the history, so it is still a conflict in the next cycle, and `Poll` ends early to start one, after 5 seconds or 10 times what the copy took. This works with any version of the remote daemon, and the files are still there if the remote is gone. They are in `replaced/<time>/local/<path>` and `replaced/<time>/remote-<connection>/<path>` in the state directory of the local daemon, and folders older than 7 days are removed while any connection is up. A folder whose copy is not complete ends in `.part`.
+
 The history is discarded in these cases, and the session then syncs as if for the first time, without a halt:
 
 - `graft sync --discard-history`.
@@ -428,6 +439,7 @@ A known_hosts file or `~/.ssh/config` that exists but cannot be read stops the c
 | `~/.local/state/graft/local/graftd.sock` | Local daemon socket |
 | `~/.local/state/graft/local/graftd.pid` | Local daemon PID file |
 | `~/.local/state/graft/local/sessions/` | Per-session shim directories and state (see [Session folders](#session-folders)) |
+| `~/.local/state/graft/local/<daemon identity>/replaced/` | Files that a sync replaced or deleted, for 7 days (see [File synchronization](#file-synchronization)) |
 | `~/.local/state/graft/local/connection_roots` | CWD-to-connection mapping (used internally by the daemon) |
 | `~/.local/state/graft/remote/commands.json` | On the remote: running process groups, for cleanup after a crash. A group is ended only if it is a command's for certain |
 | `~/.local/state/graft/remote/commands/` | On the remote: files of running command holders |
