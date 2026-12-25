@@ -89,6 +89,8 @@ If the network drops mid-command (laptop sleep, SSH blip), attached commands res
 
 Signals sent to graft during a run or attach (Ctrl-C, SIGTERM, SIGQUIT, SIGUSR1/2) are forwarded to the remote command, like a local foreground process. A command that a signal ends has the exit status that its shell gives it, which is 128 plus the signal's number if the signal ended the shell, such as 143 for SIGTERM. That is so even if a program that the shell was running handled the signal and exited with a status of its own. Closing the terminal (SIGHUP) detaches instead of forwarding, so kept commands survive it. Ctrl-] in an interactive run or attach leaves the same way, and `graft detach <id>` from another terminal detaches a command and keeps it alive.
 
+If the remote has [mise](https://mise.jdx.dev), its tools follow the directory within a command line, as in `graft run 'cd web && node -v'`. In bash before 5.1 that makes `PIPESTATUS` unusable for all but the last command of a pipeline. Use `set -o pipefail` there, but not for a pipeline in the background, whose status can still be wrong.
+
 ## Use with Claude Code
 
 If you use [Claude Code](https://claude.com/claude-code), install the graft plugin so Claude knows how to use graft for remote development. It covers running commands, syncing files, forwarding ports, and diagnosing connection issues:
