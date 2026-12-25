@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Masterminds/semver/v3"
 
@@ -44,10 +45,36 @@ const (
 	maxReleaseDownloadSize = 256 << 20 // 256 MB
 	maxReleaseNotesSize    = 1 << 20   // 1 MB
 	maxVersionSize         = 1024
+
+	// releaseServerTimeout is how long a release server can send nothing.
+	releaseServerTimeout = 30 * time.Second
 )
 
-// httpGet fetches a URL with size limits, shared by both release client implementations.
+var errReleaseServerSilent = errors.NewBare("the server stopped answering")
+
+// httpGet fetches a URL with size limits, shared by both release client implementations. It gives up on a server
+// that sends nothing for a while, however long the whole download takes.
 func httpGet(ctx context.Context, client *http.Client, url string, maxSize int64) ([]byte, error) {
+	return httpGetWithin(ctx, client, url, maxSize, releaseServerTimeout)
+}
+
+func httpGetWithin(
+	ctx context.Context, client *http.Client, url string, maxSize int64, silence time.Duration,
+) ([]byte, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	timer := time.AfterFunc(silence, func() { cancel(errReleaseServerSilent) })
+	defer timer.Stop()
+
+	fetchError := func(err error) error {
+		if errors.Is(context.Cause(ctx), errReleaseServerSilent) {
+			return errors.WrapPrefix(errReleaseServerSilent, url)
+		}
+
+		return errors.Wrap(err)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, errors.Wrap(err)
@@ -55,7 +82,7 @@ func httpGet(ctx context.Context, client *http.Client, url string, maxSize int64
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.Wrap(err)
+		return nil, fetchError(err)
 	}
 	defer resp.Body.Close()
 
@@ -63,9 +90,9 @@ func httpGet(ctx context.Context, client *http.Client, url string, maxSize int64
 		return nil, errors.Errorf("%s: %d %s", url, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
+	data, err := io.ReadAll(progressReader{io.LimitReader(resp.Body, maxSize+1), func() { timer.Reset(silence) }})
 	if err != nil {
-		return nil, errors.Wrap(err)
+		return nil, fetchError(err)
 	}
 
 	if int64(len(data)) > maxSize {
@@ -73,6 +100,22 @@ func httpGet(ctx context.Context, client *http.Client, url string, maxSize int64
 	}
 
 	return data, nil
+}
+
+// progressReader calls progress after each read that got something.
+type progressReader struct {
+	io.Reader
+
+	progress func()
+}
+
+func (r progressReader) Read(buf []byte) (int, error) {
+	n, err := r.Reader.Read(buf)
+	if n > 0 {
+		r.progress()
+	}
+
+	return n, err //nolint:wrapcheck // the caller wraps it
 }
 
 // ReleaseClient abstracts how release artifacts are fetched, allowing
@@ -115,6 +158,11 @@ func CheckForUpdate(ctx context.Context, client ReleaseClient, currentVersion st
 	if err != nil {
 		slog.DebugContext(ctx, "failed to fetch latest version", "error", err)
 
+		return nil, errors.WrapPrefix(err, "checking for update")
+	}
+
+	// A proxy or a login page can answer with something else.
+	if err := validateVersionString(latestVersion); err != nil {
 		return nil, errors.WrapPrefix(err, "checking for update")
 	}
 
@@ -220,7 +268,12 @@ func DownloadAndVerify(ctx context.Context, client ReleaseClient, version string
 		return "", "", errors.Errorf("checksum verification failed\n  expected: %s\n  actual:   %s", expectedChecksum, actualChecksum)
 	}
 
-	if err := os.Chmod(tmpFilePath, ExecFilePerms); err != nil {
+	mode, err := updatedBinaryMode(resolvedTarget)
+	if err == nil {
+		err = os.Chmod(tmpFilePath, mode)
+	}
+
+	if err != nil {
 		os.Remove(tmpFilePath)
 
 		return "", "", errors.WrapPrefix(err, "setting permissions")
@@ -229,6 +282,22 @@ func DownloadAndVerify(ctx context.Context, client ReleaseClient, version string
 	slog.DebugContext(ctx, "binary downloaded and verified", "path", tmpFilePath, "version", version)
 
 	return tmpFilePath, resolvedTarget, nil
+}
+
+// updatedBinaryMode returns the permissions for the binary that replaces the one at targetPath, which are those of
+// that one. Its owner is whoever runs the update.
+func updatedBinaryMode(targetPath string) (os.FileMode, error) {
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		return 0, errors.Wrap(err)
+	}
+
+	// Earlier updates set this mode whatever the binary had before, so a new installation's is the best guess.
+	if info.Mode().Perm() == ExecFilePerms {
+		return 0o755, nil
+	}
+
+	return info.Mode().Perm(), nil
 }
 
 // PlatformBinaryName returns the expected binary asset name for the current platform.

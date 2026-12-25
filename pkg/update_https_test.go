@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"go.viam.com/test"
+
+	"github.com/edaniels/graft/errors"
 )
 
 func newTestHTTPSServer(t *testing.T, objects map[string][]byte) *HTTPSReleaseClient {
@@ -212,4 +215,21 @@ func TestHTTPSReleaseClientReleaseNotes(t *testing.T) {
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, notes, test.ShouldEqual, "- Fixed bug")
 	})
+}
+
+func TestReleaseServerStopsAnswering(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/half" {
+			w.Write([]byte("half")) //nolint:errcheck
+			http.NewResponseController(w).Flush()
+		}
+
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+
+	for _, path := range []string{"/nothing", "/half"} {
+		_, err := httpGetWithin(t.Context(), server.Client(), server.URL+path, maxVersionSize, 50*time.Millisecond)
+		test.That(t, errors.Is(err, errReleaseServerSilent), test.ShouldBeTrue)
+	}
 }
