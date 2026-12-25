@@ -425,6 +425,11 @@ destinations:
 
 Then `graft connect` with no arguments from that directory reads the config automatically.
 
+Sync sends a `graft.yaml` to the remote but takes no change from there, since the file decides where `graft connect` goes and
+what it sets up on your machine. If the remote has a new or changed one, or has deleted it, `graft sync` and `graft status`
+name it until both sides are the same again, so make the change on your machine too. To delete a directory in which the remote
+has another `graft.yaml`, delete it on both sides.
+
 ### Workspace config
 
 A workspace groups multiple projects under a shared root. Create one with:
