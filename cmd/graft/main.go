@@ -53,12 +53,32 @@ func main() {
 	}
 }
 
+// refuseUnknownArgs makes the commands below cmd that say nothing about their arguments refuse any. Cobra
+// ignores them by default.
+func refuseUnknownArgs(cmd *cobra.Command) {
+	for _, sub := range cmd.Commands() {
+		if sub.Args == nil {
+			sub.Args = cobra.NoArgs
+		}
+
+		// cobra checks the arguments only of a command that runs
+		if !sub.Runnable() {
+			sub.DisableFlagsInUseLine = true
+			sub.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+		}
+
+		refuseUnknownArgs(sub)
+	}
+}
+
 func runCLI() int {
 	sigCtx, sigCancel := signal.NotifyContext(context.Background(),
 		syscall.SIGINT,
 		syscall.SIGTERM,
 	)
 	defer sigCancel()
+
+	refuseUnknownArgs(rootCmd)
 
 	err := rootCmd.ExecuteContext(sigCtx)
 	if err == nil {

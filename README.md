@@ -444,7 +444,7 @@ destinations:
     sync: true
 ```
 
-Then `graft connect` with no arguments from that directory reads the config automatically.
+Then `graft connect` with no arguments from that directory reads the config automatically. It takes no flags then but `--background`, since all other settings come from the file.
 
 Sync sends a `graft.yaml` to the remote but takes no change from there, since the file decides where `graft connect` goes and
 what it sets up on your machine. If the remote has a new or changed one, or has deleted it, `graft sync` and `graft status`

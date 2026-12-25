@@ -16,6 +16,7 @@ var (
 var runCmd = &cobra.Command{
 	Use:                "run [-t <connection>] [-m <pattern>] [-d [--name <name>]] <command> [args...]",
 	Short:              "Run a command on a remote connection",
+	Args:               cobra.ArbitraryArgs,
 	DisableFlagParsing: true,
 	ValidArgsFunction:  completeRunArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {

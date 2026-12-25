@@ -214,10 +214,18 @@ func TestValidateEnvForwardNames(t *testing.T) {
 		test.That(t, validateEnvForwardNames([]string{"FOO_API_KEY", "FOO_*"}), test.ShouldBeNil)
 	})
 
-	t.Run("bare wildcard is rejected as too broad", func(t *testing.T) {
-		err := validateEnvForwardNames([]string{"*"})
+	t.Run("bare wildcards are rejected as too broad", func(t *testing.T) {
+		for _, name := range []string{"*", "**", "?*"} {
+			err := validateEnvForwardNames([]string{name})
+			test.That(t, errors.Is(err, errEnvForwardTooBroad), test.ShouldBeTrue)
+		}
+	})
+
+	t.Run("a value is rejected and not repeated", func(t *testing.T) {
+		err := validateEnvForwardNames([]string{"FOO_API_KEY=hunter2"})
 		test.That(t, err, test.ShouldNotBeNil)
-		test.That(t, errors.Is(err, errEnvForwardTooBroad), test.ShouldBeTrue)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "FOO_API_KEY")
+		test.That(t, err.Error(), test.ShouldNotContainSubstring, "hunter2")
 	})
 
 	t.Run("malformed glob pattern is rejected", func(t *testing.T) {
@@ -272,4 +280,23 @@ func TestServerUpdateEnvForwardDedup(t *testing.T) {
 	// rootConfig as a whole must still validate: a duplicate here would
 	// break persistConfig for every feature, not just env forwarding.
 	test.That(t, srv.rootConfig.Validate(), test.ShouldBeNil)
+}
+
+func TestRemoveOfWhatIsNotForwarded(t *testing.T) {
+	conn := newTestConnection("dev", t.TempDir())
+	conn.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make"}})
+	conn.UpdateEnvForward([]string{"TOKEN"})
+
+	srv := newTestServer(t, nil, conn)
+
+	// What is there is removed, whatever else is named.
+	err := srv.RemoveForwardCommands([]string{"nope", "make"}, "dev")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldEqual, "dev does not forward nope")
+	test.That(t, conn.ForwardIntents(), test.ShouldBeEmpty)
+
+	err = srv.RemoveEnvForward([]string{"TOKEN", "NOPE"}, "dev")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldEqual, "dev does not forward NOPE")
+	test.That(t, conn.EnvForwardNames(), test.ShouldBeEmpty)
 }

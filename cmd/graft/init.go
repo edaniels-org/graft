@@ -36,6 +36,7 @@ Project mode (2 args):
 
 Example:
   graft init . ubuntu@myhost:~/mydir --sync --name myconn --forward make`,
+	Args: cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if initWorkspace {
 			if len(args) != 0 {
