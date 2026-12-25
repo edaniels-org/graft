@@ -2469,8 +2469,10 @@ type SyncFilesToConnectionRequest struct {
 	// Forget what both sides had in common, so that each gets the files that
 	// only the other has. Where a file differs, the local one wins.
 	DiscardHistory bool `protobuf:"varint,8,opt,name=discard_history,json=discardHistory,proto3" json:"discard_history,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Ignore only what .gitignore ignores now, also if that is less than before.
+	ResetIgnores  bool `protobuf:"varint,9,opt,name=reset_ignores,json=resetIgnores,proto3" json:"reset_ignores,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SyncFilesToConnectionRequest) Reset() {
@@ -2555,6 +2557,13 @@ func (x *SyncFilesToConnectionRequest) GetSyncInclude() []string {
 func (x *SyncFilesToConnectionRequest) GetDiscardHistory() bool {
 	if x != nil {
 		return x.DiscardHistory
+	}
+	return false
+}
+
+func (x *SyncFilesToConnectionRequest) GetResetIgnores() bool {
+	if x != nil {
+		return x.ResetIgnores
 	}
 	return false
 }
@@ -6200,7 +6209,7 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	" SetConnectionForwardAgentRequest\x12'\n" +
 	"\x0fconnection_name\x18\x01 \x01(\tR\x0econnectionName\x12\x18\n" +
 	"\aenabled\x18\x02 \x01(\bR\aenabled\"#\n" +
-	"!SetConnectionForwardAgentResponse\"\xcf\x02\n" +
+	"!SetConnectionForwardAgentResponse\"\xf4\x02\n" +
 	"\x1cSyncFilesToConnectionRequest\x12\x1d\n" +
 	"\n" +
 	"source_dir\x18\x01 \x01(\tR\tsourceDir\x12\x19\n" +
@@ -6210,7 +6219,8 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x11default_file_mode\x18\x05 \x01(\tR\x0fdefaultFileMode\x124\n" +
 	"\x16default_directory_mode\x18\x06 \x01(\tR\x14defaultDirectoryMode\x12!\n" +
 	"\fsync_include\x18\a \x03(\tR\vsyncInclude\x12'\n" +
-	"\x0fdiscard_history\x18\b \x01(\bR\x0ediscardHistory\"h\n" +
+	"\x0fdiscard_history\x18\b \x01(\bR\x0ediscardHistory\x12#\n" +
+	"\rreset_ignores\x18\t \x01(\bR\fresetIgnores\"h\n" +
 	"\x1dSyncFilesToConnectionResponse\x12\x1a\n" +
 	"\bwarnings\x18\x01 \x03(\tR\bwarnings\x12+\n" +
 	"\x11history_discarded\x18\x02 \x01(\bR\x10historyDiscarded\":\n" +

@@ -176,6 +176,7 @@ directory it is, and shows what you can do:
   The halt ends when the local daemon restarts, for example with your computer, or after `graft disconnect`. Files that are
   still missing then count as deleted if others are back, and their local copies are moved away. So to restore files by hand,
   fill another directory and move it into place when it is complete.
+- If `.gitignore` ignored all files, correct it and run `graft sync --reset-ignores`.
 - Run `graft sync --discard-history`, with the other flags that the message shows, to fill the directory from the other
   side. Graft then syncs as if for the first time: each side gets the files that only the other has, and where a file
   differs, the local one wins. Never do this for a disk that will come back: once it is back, its files replace newer
@@ -257,6 +258,14 @@ git ignores is also skipped by sync. That is usually what you want, but not
 for generated files you deliberately keep out of git yet still need on both
 ends, like generated protobufs for example, that a build on the remote produces
 and you want mirrored back locally.
+
+Graft reads `.gitignore` when it connects. New rules apply from then on, on
+whichever side you wrote them. If the file ignores less than before, the old
+rules stay in use too, and `graft sync` and `graft status` say so. This is also
+so after you switch to a branch with fewer rules, or if the file is missing or can
+not be read. `graft sync --reset-ignores` takes the file as it is now, and then
+syncs what only the old rules left out. A directory that you rename, or make anew
+and connect as a new one, starts with the file.
 
 Use `--include-ignored` (repeatable) to sync a gitignore-style pattern even
 though `.gitignore` excludes it:

@@ -464,6 +464,8 @@ message SyncFilesToConnectionRequest {
   // Forget what both sides had in common, so that each gets the files that
   // only the other has. Where a file differs, the local one wins.
   bool discard_history = 8;
+  // Ignore only what .gitignore ignores now, also if that is less than before.
+  bool reset_ignores = 9;
 }
 
 message SyncFilesToConnectionResponse {

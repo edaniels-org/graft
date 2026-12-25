@@ -12,6 +12,7 @@ var (
 	syncGit     bool
 	syncInclude []string
 	syncDiscard bool
+	syncReset   bool
 )
 
 var syncCmd = &cobra.Command{
@@ -57,6 +58,7 @@ var syncCmd = &cobra.Command{
 			SyncGit:          syncGit,
 			SyncInclude:      syncInclude,
 			DiscardHistory:   syncDiscard,
+			ResetIgnores:     syncReset,
 		})
 	},
 }
@@ -80,6 +82,9 @@ func init() {
 		"Gitignore-style pattern synced bidirectionally even though .gitignore excludes it (repeatable, e.g. '**/*_pb2.py')")
 	syncCmd.Flags().BoolVar(&syncDiscard, "discard-history", false,
 		"Sync as if for the first time: each side gets the files that only the other has, and the local version wins where both differ")
+
+	syncCmd.Flags().BoolVar(&syncReset, "reset-ignores", false,
+		"Use .gitignore as it is now, also if it ignores less than before, so that files that were left out are synced")
 
 	rootCmd.AddCommand(syncCmd)
 }

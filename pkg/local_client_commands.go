@@ -620,6 +620,7 @@ type SyncParams struct {
 	// DiscardHistory makes the sync forget what both sides had in common, so
 	// that each gets the files that only the other has.
 	DiscardHistory bool
+	ResetIgnores   bool // drops the old rules that .gitignore does not have any more
 }
 
 // Sync sets up bidi file sync between the source directory and a connection.
@@ -635,6 +636,7 @@ func (client *LocalClient) Sync(ctx context.Context, params SyncParams) error {
 		DefaultFileMode:      params.DefaultFileMode,
 		DefaultDirectoryMode: params.DefaultDirectoryMode,
 		DiscardHistory:       params.DiscardHistory,
+		ResetIgnores:         params.ResetIgnores,
 	})
 	if err != nil {
 		return client.handleError(err)

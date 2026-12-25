@@ -1,0 +1,204 @@
+package graft
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore"
+	mutagenignore "github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore/mutagen"
+	"go.viam.com/test"
+
+	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
+)
+
+// syncWarnings does what graft sync does, with or without --reset-ignores, and returns its warnings.
+func (st *syncTest) syncWarnings(t *testing.T, resetIgnores bool) []string {
+	t.Helper()
+
+	resp, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+		ToConnectionName: "box", SourceDir: st.localDir, DestDir: st.remoteDir, ResetIgnores: resetIgnores,
+	})
+	test.That(t, err, test.ShouldBeNil)
+
+	return resp.GetWarnings()
+}
+
+// reconnect connects again, which applies a changed .gitignore.
+func (st *syncTest) reconnect(t *testing.T) {
+	t.Helper()
+	st.disconnect(t)
+	st.connect(t)
+}
+
+// waitForRemote waits until a new local file is on the remote, and returns the files there.
+func (st *syncTest) waitForRemote(t *testing.T, name string) map[string]string {
+	t.Helper()
+	writeFiles(t, st.localDir, map[string]string{name: "1"})
+	test.That(t, waitFor(t, func() bool { return readFiles(t, st.remoteDir)[name] == "1" }), test.ShouldBeNil)
+
+	return readFiles(t, st.remoteDir)
+}
+
+func TestIgnoresOnlyGetStricterByThemselves(t *testing.T) {
+	for name, gitignore := range map[string]string{"rule removed": "log\n", "exception added": ".env\n!.env\nlog\n"} {
+		t.Run(name, func(t *testing.T) {
+			st := newSyncTest(t, map[string]string{".gitignore": ".env\n"})
+			writeFiles(t, st.localDir, map[string]string{".env": "mine", "log": "mine"})
+			test.That(t, st.waitForRemote(t, "a"), test.ShouldContainKey, "log")
+			test.That(t, st.syncWarnings(t, false), test.ShouldBeEmpty)
+
+			writeFiles(t, st.remoteDir, map[string]string{".gitignore": gitignore})
+			test.That(t, waitFor(t, func() bool { return readFiles(t, st.localDir)[".gitignore"] == gitignore }), test.ShouldBeNil)
+			test.That(t, st.syncWarnings(t, false), test.ShouldResemble, ignoresNotes(st.localDir))
+
+			// The new rule applies next to the old one.
+			st.reconnect(t)
+			writeFiles(t, st.localDir, map[string]string{"log": "changed"})
+
+			remote := st.waitForRemote(t, "b")
+			test.That(t, remote, test.ShouldNotContainKey, ".env")
+			test.That(t, remote["log"], test.ShouldEqual, "mine")
+
+			// The session goes away some time after graft disconnect.
+			st.disconnect(t)
+			st.srv.reapOrphanSyncs(t.Context(), nil)
+			test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldBeEmpty)
+			st.connect(t)
+			test.That(t, st.waitForRemote(t, "c"), test.ShouldNotContainKey, ".env")
+			test.That(t, st.syncWarnings(t, false), test.ShouldHaveLength, 1)
+
+			test.That(t, st.syncWarnings(t, true), test.ShouldBeEmpty)
+			test.That(t, waitFor(t, func() bool { return readFiles(t, st.remoteDir)[".env"] == "mine" }), test.ShouldBeNil)
+			test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldHaveLength, 1)
+		})
+	}
+}
+
+func TestIgnoresOfAnEarlierVersionStay(t *testing.T) {
+	st := newSyncTest(t, map[string]string{".gitignore": ".env\n"})
+	writeFiles(t, st.localDir, map[string]string{".env": "mine", ".gitignore": ""})
+
+	// Earlier versions have them only in the session.
+	test.That(t, os.Remove(syncIgnoresPath(st.localDir)), test.ShouldBeNil)
+	st.reconnect(t)
+	test.That(t, st.waitForRemote(t, "a"), test.ShouldNotContainKey, ".env")
+	test.That(t, st.syncWarnings(t, false), test.ShouldHaveLength, 1)
+}
+
+func TestGitignoreThatIsAwayOrUnusable(t *testing.T) {
+	const gitignore = "dist/*\n!dist/keep\n"
+
+	st := newSyncTest(t, map[string]string{".gitignore": gitignore, "dist/keep": "1"})
+	writeFiles(t, st.localDir, map[string]string{"dist/other": "mine"})
+
+	path := filepath.Join(st.localDir, ".gitignore")
+	for name, change := range map[string]func(){
+		"missing":   func() {},
+		"directory": func() { writeFiles(t, path, map[string]string{"file": ""}) },
+	} {
+		test.That(t, os.RemoveAll(path), test.ShouldBeNil)
+		change()
+		st.reconnect(t)
+		test.That(t, st.waitForRemote(t, name), test.ShouldNotContainKey, "dist/other")
+		test.That(t, st.syncWarnings(t, false), test.ShouldHaveLength, 1)
+		test.That(t, resetSyncIgnores(st.localDir) == nil, test.ShouldEqual, name == "missing")
+		test.That(t, saveSyncIgnores(st.localDir, []string{"dist/*", "!dist/keep"}), test.ShouldBeNil)
+	}
+
+	// Once it is back, all is as before.
+	test.That(t, os.RemoveAll(path), test.ShouldBeNil)
+	writeFiles(t, st.localDir, map[string]string{".gitignore": gitignore, "dist/keep": "2"})
+	st.reconnect(t)
+	test.That(t, st.syncWarnings(t, false), test.ShouldBeEmpty)
+	test.That(t, waitFor(t, func() bool { return readFiles(t, st.remoteDir)["dist/keep"] == "2" }), test.ShouldBeNil)
+	test.That(t, st.waitForRemote(t, "a"), test.ShouldNotContainKey, "dist/other")
+
+	// Without saved rules or a session, one that can not be read stops the sync.
+	test.That(t, os.RemoveAll(path), test.ShouldBeNil)
+	writeFiles(t, path, map[string]string{"file": ""})
+	st.disconnect(t)
+	st.srv.reapOrphanSyncs(t.Context(), nil)
+
+	test.That(t, os.Remove(syncIgnoresPath(st.localDir)), test.ShouldBeNil)
+	st.connect(t)
+
+	err := st.sync(t, false)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, path)
+}
+
+func TestSyncGoesOnAfterAllWasIgnored(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+
+	writeFiles(t, st.remoteDir, map[string]string{".gitignore": "*\n"})
+	st.waitForFiles(t, map[string]string{"a": "1", ".gitignore": "*\n"})
+	st.reconnect(t)
+	test.That(t, waitFor(t, func() bool { return st.sync(t, false) != nil }), test.ShouldBeNil)
+
+	writeFiles(t, st.localDir, map[string]string{".gitignore": ""})
+	writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+	st.syncWarnings(t, true)
+	st.waitForFiles(t, map[string]string{"a": "2", ".gitignore": ""})
+}
+
+func TestIgnoresBelongToTheDirectory(t *testing.T) {
+	t.Setenv("MUTAGEN_DATA_DIRECTORY", t.TempDir())
+
+	top := t.TempDir()
+	dir, link := filepath.Join(top, "home", "p"), filepath.Join(top, "link")
+	test.That(t, os.MkdirAll(dir, 0o700), test.ShouldBeNil)
+	test.That(t, os.Symlink("home", link), test.ShouldBeNil)
+	test.That(t, syncIgnoresPath(filepath.Join(link, "p")), test.ShouldEqual, syncIgnoresPath(dir))
+	test.That(t, syncIgnoresPath(top), test.ShouldNotEqual, syncIgnoresPath(dir))
+
+	otherSpelling := filepath.Join(top, "home", "P")
+	if _, err := os.Stat(otherSpelling); err == nil {
+		test.That(t, syncIgnoresPath(otherSpelling), test.ShouldEqual, syncIgnoresPath(dir))
+	}
+
+	test.That(t, syncIgnoresPath(filepath.Join(top, "gone")), test.ShouldBeEmpty)
+}
+
+// TestIgnoresLess goes through all pairs of short lists of patterns.
+func TestIgnoresLess(t *testing.T) {
+	lists := [][]string{nil}
+
+	for start, length := 0, 0; length < 3; length++ {
+		end := len(lists)
+		for _, list := range lists[start:end] {
+			for _, pattern := range []string{"a", "b", "a*", "!a", "!*b"} {
+				lists = append(lists, append(list[:len(list):len(list)], pattern))
+			}
+		}
+
+		start = end
+	}
+
+	ignored := make([][3]bool, len(lists))
+
+	for i, list := range lists {
+		ignorer, err := mutagenignore.NewIgnorer(list)
+		test.That(t, err, test.ShouldBeNil)
+
+		for j, path := range []string{"a", "b", "ab"} {
+			status, _ := ignorer.Ignore(path, false)
+			ignored[i][j] = status == ignore.IgnoreStatusIgnored
+		}
+	}
+
+	for i, before := range lists {
+		for j, patterns := range lists {
+			for path := range 3 {
+				if ignored[i][path] && !ignored[j][path] && !ignoresLess(patterns, before) {
+					t.Fatalf("%q ignores less than %q", patterns, before)
+				}
+			}
+		}
+
+		test.That(t, ignoresLess(before, before), test.ShouldBeFalse)
+		test.That(t, ignoresLess(append(before[:len(before):len(before)], "c"), before), test.ShouldBeFalse)
+	}
+
+	test.That(t, ignoresLess([]string{"b", "a"}, []string{"a", "b", "!c"}), test.ShouldBeFalse)
+}
