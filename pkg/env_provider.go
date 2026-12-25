@@ -243,6 +243,11 @@ func (eps *EnvProviderSet) discoverAndCacheSearchPaths(ctx context.Context, dir 
 	return entry.pathDirs
 }
 
+// bashMiseHook evaluates mise before each command. The argument of the function sets $_ again to what it was, and the
+// redirections hide the hook from set -x and the message of a shell that has no DEBUG trap.
+const bashMiseHook = `_graft_mise_hook() { eval "$(mise hook-env -s bash 2>/dev/null)"; }; ` +
+	`trap '{ _graft_mise_hook "$_"; } 2>/dev/null' DEBUG 2>/dev/null; `
+
 // zshMiseHook evaluates mise now, after each change of directory and after each mise command. It keeps
 // the user's own chpwd and mise functions.
 //
@@ -255,6 +260,8 @@ const zshMiseHook = `_graft_mise_hook() { eval "$(command mise hook-env -s bash 
 
 // ShellHookPrefix returns shell code that re-evaluates mise while a non-interactive -c command runs,
 // without any command string parsing.
+//
+// Fish gets none, since its language is another one.
 //
 // Shells other than zsh get a bash DEBUG trap, which runs before every simple command. In zsh that trap
 // runs only once for a whole "cd / && which go" list, and any trap keeps zsh running as the parent of
@@ -269,6 +276,10 @@ func (eps *EnvProviderSet) ShellHookPrefix(shellPath string) string {
 			continue
 		}
 
+		if filepath.Base(shellPath) == "fish" {
+			return ""
+		}
+
 		var prefix string
 		if trustEnv := mp.trustedConfigPathsEnv(); trustEnv != "" {
 			prefix = "export " + quoteForShell(trustEnv) + "; "
@@ -278,7 +289,7 @@ func (eps *EnvProviderSet) ShellHookPrefix(shellPath string) string {
 			return prefix + zshMiseHook
 		}
 
-		return prefix + `trap 'eval "$(mise hook-env -s bash 2>/dev/null)"' DEBUG; `
+		return prefix + bashMiseHook
 	}
 
 	return ""

@@ -228,6 +228,9 @@ func TestShellHookPrefix(t *testing.T) {
 	test.That(t, prefix, test.ShouldContainSubstring, "DEBUG")
 	test.That(t, prefix, test.ShouldContainSubstring, `mise hook-env -s bash`)
 
+	// Fish does not run a command that has the hook of another shell in front.
+	test.That(t, eps.ShellHookPrefix("/usr/bin/fish"), test.ShouldBeEmpty)
+
 	// With trusted roots.
 	eps.DiscoverExtraSearchPaths(t.Context(), []string{"/project/root"})
 	prefix = eps.ShellHookPrefix("/bin/bash")
@@ -397,6 +400,26 @@ func TestShellHookPrefixRunsAfterCD(t *testing.T) {
 		output, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).Output() //nolint:gosec // test command
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, string(output), test.ShouldEqual, "/\n")
+	}
+}
+
+// The hook must not show in what a script prints.
+func TestShellHookPrefixIsHidden(t *testing.T) {
+	binDir := t.TempDir()
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"),
+		[]byte("#!/bin/sh\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms), test.ShouldBeNil)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash", "dash"), "/bin/bash")) {
+		for _, script := range []string{"set -x; A=1; echo $A; ls /", "echo a b; echo $_", "false; echo $?"} {
+			want, err := exec.CommandContext(t.Context(), shellPath, "-c", script).CombinedOutput()
+			test.That(t, err, test.ShouldBeNil)
+
+			argv := makeCommandWrappedInShell(shellPath, "", script, nil, false, NewEnvProviderSet().ShellHookPrefix(shellPath))
+			got, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).CombinedOutput() //nolint:gosec // test command
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, string(got), test.ShouldEqual, string(want))
+		}
 	}
 }
 
