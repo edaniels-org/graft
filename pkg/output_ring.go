@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/edaniels/graft/errors"
 )
@@ -31,6 +32,8 @@ type outputRing struct {
 	lossless bool
 	released uint64        // absolute offset below which data is confirmed consumed
 	space    chan struct{} // closed and replaced on release/close to wake writers
+	full     bool          // whether the last write found no room
+	lastFull time.Time     // when a write last found room after one that did not
 }
 
 func newOutputRing(capacity int) *outputRing {
@@ -197,8 +200,16 @@ func (r *outputRing) writeSome(p []byte) (int, <-chan struct{}, error) {
 	}
 
 	n := min(r.capacity-len(r.buf)+evictable, len(p))
+
 	if n <= 0 {
+		r.full = true
+
 		return 0, r.space, nil
+	}
+
+	if r.full {
+		r.full = false
+		r.lastFull = time.Now()
 	}
 
 	if over := len(r.buf) + n - r.capacity; over > 0 {
@@ -212,6 +223,14 @@ func (r *outputRing) writeSome(p []byte) (int, <-chan struct{}, error) {
 	r.notify = make(chan struct{})
 
 	return n, nil, nil
+}
+
+// wasFull returns whether a lossless write waits for the consumer, or did less than the given time ago.
+func (r *outputRing) wasFull(within time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.full || time.Since(r.lastFull) < within
 }
 
 // waitReleased waits until data past the absolute offset is confirmed, and returns the offset up to which it is. It

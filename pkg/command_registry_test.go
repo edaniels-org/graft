@@ -527,6 +527,84 @@ func TestCommandRegistryLosslessKillPolicyBlocksProducer(t *testing.T) {
 	test.That(t, strings.HasSuffix(string(got), "done"), test.ShouldBeTrue)
 }
 
+func TestCommandRegistryKeepsOutputForSlowClient(t *testing.T) {
+	reg := NewCommandRegistry("")
+	reg.drainGrace = 100 * time.Millisecond
+
+	// All of it fits into the pipe, so the command ends while most of it is still there.
+	managed := startManagedCommand(t, reg, []string{"head", "-c", "60000", "/dev/zero"},
+		ManagedCommandSpec{Display: "data", Persistence: persistenceKill, StdoutCapacity: 1024})
+
+	select {
+	case <-managed.Done():
+		t.Fatal("the command counts as exited before its output was taken")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	var offset uint64
+
+	for {
+		data, _, err := managed.outRing().ReadAt(offset, nil)
+		if err != nil {
+			break
+		}
+
+		offset += uint64(len(data))
+		managed.AckOutput(offset, 0)
+	}
+
+	test.That(t, offset, test.ShouldEqual, 60000)
+	waitDone(t, managed)
+
+	// A client that is gone for good is not waited for.
+	abandoned := startManagedCommand(t, reg, []string{"head", "-c", "60000", "/dev/zero"},
+		ManagedCommandSpec{Display: "data", Persistence: persistenceKill, StdoutCapacity: 1024})
+	test.That(t, waitFor(t, func() bool { return abandoned.outRing().wasFull(0) }), test.ShouldBeNil)
+	abandoned.KillWithEscalation()
+	waitDone(t, abandoned)
+}
+
+func TestCommandRegistryKeepsExitForClientThatComesBack(t *testing.T) {
+	for _, comesBack := range []bool{true, false} {
+		reg := NewCommandRegistry("")
+		if !comesBack {
+			reg.detachKillDelay = time.Second
+		}
+
+		managed := startManagedCommand(t, reg, []string{"sh", "-c", "read line; echo $line; exit 3"},
+			ManagedCommandSpec{Display: "read", Persistence: persistenceKill})
+		handle := managed.attach()
+		managed.writeStdin(handle, []byte("hi\n"))
+		managed.ClientGone(handle)
+		waitDone(t, managed)
+
+		if !comesBack {
+			test.That(t, waitFor(t, func() bool { return len(reg.List()) == 0 }), test.ShouldBeNil)
+
+			continue
+		}
+
+		found, ok := reg.Get(managed.ID())
+		test.That(t, ok, test.ShouldBeTrue)
+
+		output, _ := found.outRing().retained()
+		test.That(t, string(output), test.ShouldEqual, "hi\n")
+
+		exitStatus, exited, err := found.ExitStatus()
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, exited, test.ShouldBeTrue)
+		test.That(t, exitStatus, test.ShouldEqual, 3)
+	}
+
+	// A command that graft ended for a client that left is forgotten at once.
+	reg := NewCommandRegistry("")
+	managed := startManagedCommand(t, reg, []string{"sleep", "300"}, ManagedCommandSpec{Display: "sleep", Persistence: persistenceKill})
+	managed.ClientGone(managed.attach())
+	managed.KillWithEscalation()
+	waitDone(t, managed)
+	test.That(t, reg.List(), test.ShouldBeEmpty)
+}
+
 func TestCommandRegistryLosslessForcedClosedOnKill(t *testing.T) {
 	// A blocked lossless producer must still be killable and reaped: the
 	// drain-grace force path closes the rings so nothing wedges.

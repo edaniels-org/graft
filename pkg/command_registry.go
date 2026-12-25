@@ -188,6 +188,7 @@ type ManagedCommand struct {
 	rest       []groupMember // what was left of the process group when the command exited, nil if that is not known
 	reaped     bool          // whether the first process of a command without a holder was reaped, or is about to be
 	signaled   bool          // whether graft has signaled the process group
+	ending     bool          // whether killGroupWithGrace was called, since the client is gone for good or the daemon stops
 
 	kills sync.WaitGroup // the killGroupWithGrace calls that still need the process group
 }
@@ -418,6 +419,7 @@ func (mc *ManagedCommand) killGroupWithGrace(grace time.Duration) {
 		return
 	}
 
+	mc.ending = true
 	mc.kills.Add(1)
 	mc.mu.Unlock()
 
@@ -771,17 +773,23 @@ func drainIntoRing(reader io.Reader, ring *outputRing, wg *sync.WaitGroup) {
 
 // outputEnds waits for drained to close, which means that no process holds the output of the ended command any more. It
 // returns false if that takes longer than the drain grace, or than the kill grace if graft signaled the command. A program
-// that handles the signal can still print while it cleans up, and closing its output would end it.
+// that handles the signal can still print while it cleans up, and closing its output would end it. While the client has
+// yet to take output that is complete, no time counts, unless graft is ending the command.
 func (mc *ManagedCommand) outputEnds(drained <-chan struct{}) bool {
-	select {
-	case <-drained:
-		return true
-	case <-time.After(mc.reg.drainGrace):
-	}
+	var signaled bool
 
-	mc.mu.Lock()
-	signaled := mc.signaled
-	mc.mu.Unlock()
+	for waitsForClient := true; waitsForClient; {
+		select {
+		case <-drained:
+			return true
+		case <-time.After(mc.reg.drainGrace):
+		}
+
+		mc.mu.Lock()
+		signaled = mc.signaled
+		waitsForClient = !mc.ending && (mc.stdoutRing.wasFull(mc.reg.drainGrace) || mc.stderrRing.wasFull(mc.reg.drainGrace))
+		mc.mu.Unlock()
+	}
 
 	if !signaled {
 		return false
@@ -840,6 +848,9 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 
 	mc.mu.Lock()
 
+	// Its client may only have lost the connection, and come back for the output and the exit status.
+	awaited := mc.pendingKill != nil && !mc.ending
+
 	if mc.pendingKill != nil {
 		mc.pendingKill.Stop()
 		mc.pendingKill = nil
@@ -857,9 +868,9 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 		mc.rest = cmd.rest
 	}
 
-	// A kill-policy command that exits with nobody attached has no one left
+	// Any other kill-policy command that exits with nobody attached has no one left
 	// to deliver its status to by design; forget it immediately.
-	forget := mc.persistence == persistenceKill && mc.current == nil
+	forget := mc.persistence == persistenceKill && mc.current == nil && !awaited
 	retained := mc.retained
 	mc.mu.Unlock()
 
@@ -867,6 +878,10 @@ func (reg *CommandRegistry) waitAndReap(mc *ManagedCommand) {
 
 	if forget {
 		delete(reg.commands, mc.id)
+	}
+
+	if awaited {
+		time.AfterFunc(reg.detachKillDelay, func() { reg.Remove(mc.id) })
 	}
 
 	if retained {
