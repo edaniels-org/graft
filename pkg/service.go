@@ -1,5 +1,13 @@
 package graft
 
+import (
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/edaniels/graft/errors"
+)
+
 // ServiceManager manages a system-level service for the graft daemon.
 type ServiceManager interface {
 	Install(binaryPath string) error
@@ -17,4 +25,52 @@ type ServiceStatus struct {
 	PID        int
 	BinaryPath string
 	Label      string
+}
+
+// serviceVariables are the variables that the daemon and the programs it runs need from the shell of the user, besides PATH.
+// The login service has none of them otherwise.
+var serviceVariables = []string{
+	"GRAFT_CONFIG_HOME", "GRAFT_STATE_HOME", "GRAFT_CACHE_HOME", "GRAFT_UPDATE_URL",
+	"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+	"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+}
+
+// A serviceVariable is an environment variable of the login service.
+type serviceVariable struct {
+	Name, Value string
+}
+
+// serviceEnvironment returns the environment of the login service, which is that of the shell that installs it. PATH also has
+// the directories in defaultPath.
+func serviceEnvironment(homeDir, defaultPath string) []serviceVariable {
+	sessions := filepath.Join(graftStateHome(homeDir), "local", "sessions")
+
+	var dirs []string
+
+	for _, dir := range filepath.SplitList(os.Getenv("PATH") + ":" + defaultPath + ":" + filepath.Join(homeDir, ".local", "bin")) {
+		// The shims are those of the shell and go away with it.
+		if _, isShims := hasPathPrefix(dir, sessions); filepath.IsAbs(dir) && !isShims {
+			dirs = append(dirs, dir)
+		}
+	}
+
+	variables := []serviceVariable{{"PATH", dedupePATH(strings.Join(dirs, ":"))}}
+
+	for _, name := range serviceVariables {
+		if value := os.Getenv(name); value != "" {
+			variables = append(variables, serviceVariable{name, value})
+		}
+	}
+
+	return variables
+}
+
+// makeServiceLogDir makes the directory for the logs of the login service, where the other commands look for them.
+func makeServiceLogDir(homeDir string) (string, error) {
+	logDir, err := daemonLogsPath(graftStateHome(homeDir), ServerRoleLocal)
+	if err != nil {
+		return "", err
+	}
+
+	return logDir, errors.Wrap(os.MkdirAll(logDir, DirPerms))
 }

@@ -3,7 +3,9 @@
 package graft
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -58,6 +60,36 @@ func TestGeneratePlist(t *testing.T) {
 	test.That(t, strings.Contains(plistStr, "~"), test.ShouldBeFalse)
 }
 
+func TestPlistOfUnusualPaths(t *testing.T) {
+	home := "/Users/R&D <it's> 100% \"x\""
+	t.Setenv("PATH", home+"/bin:/opt/homebrew/bin:relative:"+home+"/state/local/sessions/12/shims:/usr/bin")
+	t.Setenv("GRAFT_STATE_HOME", home+"/state")
+
+	mgr := &LaunchdServiceManager{homeDir: t.TempDir()}
+	plist, err := mgr.generatePlist(home+"/graft", home+"/logs")
+	test.That(t, err, test.ShouldBeNil)
+
+	// plutil reads it like launchd.
+	path := filepath.Join(t.TempDir(), "graft.plist")
+	test.That(t, os.WriteFile(path, plist, FilePerms), test.ShouldBeNil)
+
+	converted, err := exec.CommandContext(t.Context(), "/usr/bin/plutil", "-convert", "json", "-o", "-", path).Output()
+	test.That(t, err, test.ShouldBeNil)
+
+	var service struct {
+		ProgramArguments     []string          `json:"programArguments"`
+		StandardErrorPath    string            `json:"standardErrorPath"`
+		EnvironmentVariables map[string]string `json:"environmentVariables"`
+	}
+
+	test.That(t, json.Unmarshal(converted, &service), test.ShouldBeNil)
+	test.That(t, service.ProgramArguments, test.ShouldResemble, []string{home + "/graft", "daemon", "--replace"})
+	test.That(t, service.StandardErrorPath, test.ShouldEqual, home+"/logs/error.log")
+	test.That(t, service.EnvironmentVariables["GRAFT_STATE_HOME"], test.ShouldEqual, home+"/state")
+	test.That(t, service.EnvironmentVariables["PATH"], test.ShouldEqual,
+		home+"/bin:/opt/homebrew/bin:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin:"+mgr.homeDir+"/.local/bin")
+}
+
 func TestParseLaunchctlListRunning(t *testing.T) {
 	// launchctl list output when the service is loaded and running
 	output := `{
@@ -94,6 +126,7 @@ func TestParseLaunchctlListNotRunning(t *testing.T) {
 
 func TestInstallWritesPlistAndLoads(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Setenv("GRAFT_STATE_HOME", filepath.Join(tmpDir, ".local", "state", "graft"))
 	launchAgentsDir := filepath.Join(tmpDir, "Library", "LaunchAgents")
 	test.That(t, os.MkdirAll(launchAgentsDir, 0o755), test.ShouldBeNil)
 
