@@ -440,6 +440,26 @@ func TestRunCommandDetachedSaysThatNameIsMissing(t *testing.T) {
 	test.That(t, stderr.String(), test.ShouldContainSubstring, "runs without the name build")
 }
 
+// The daemon can wait for a connection before it starts a command.
+func TestInterruptBeforeTheCommandStarted(t *testing.T) {
+	for _, detach := range []bool{false, true} {
+		server := &slowStartServer{requested: make(chan struct{}), answer: make(chan struct{})}
+		client, stdout := newTestLocalClient(t, server)
+		ctx, interrupt := context.WithCancel(t.Context())
+
+		go func() {
+			<-server.requested
+			interrupt()
+		}()
+
+		code, err := client.runCommand(ctx, RunCommandOptions{Command: "make", Detach: detach, ConnectionName: "dev"})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, code, test.ShouldEqual, 130)
+		test.That(t, stdout.String(), test.ShouldBeEmpty)
+		close(server.answer)
+	}
+}
+
 // A signal that comes while the command starts only ends the context of the CLI.
 func TestSignalBeforeTheCommandStarted(t *testing.T) {
 	for sig, want := range map[syscall.Signal]string{syscall.SIGINT: SignalInterrupt, syscall.SIGTERM: SignalTerminate} {

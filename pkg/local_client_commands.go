@@ -1259,12 +1259,17 @@ func (client *LocalClient) runCommand(
 	ctx context.Context,
 	opts RunCommandOptions,
 ) (int, error) {
-	// The stream must not die on Ctrl-C: SIGINT is forwarded to the remote
-	// command (see Handle), so the CLI's signal-canceled context cannot be
-	// the stream's lifetime.
-	runClient, err := client.GraftServiceClient.RunCommand(context.WithoutCancel(ctx))
+	// The stream must not die on Ctrl-C once the command runs: SIGINT is
+	// forwarded to it then (see Handle). Until it has started, which can take
+	// as long as the daemon waits for the connection, Ctrl-C ends the stream.
+	streamCtx, endStream := context.WithCancel(context.WithoutCancel(ctx))
+	defer endStream()
+
+	unfollow := context.AfterFunc(ctx, endStream)
+
+	runClient, err := client.GraftServiceClient.RunCommand(streamCtx)
 	if err != nil {
-		return 0, client.handleError(err)
+		return interruptedOr(ctx, client.handleError(err))
 	}
 
 	var envToPass []string
@@ -1351,14 +1356,14 @@ func (client *LocalClient) runCommand(
 
 	sendErr := runClient.Send(runCmdReq)
 	if sendErr != nil {
-		return 0, errors.Wrap(sendErr)
+		return interruptedOr(ctx, errors.Wrap(sendErr))
 	}
 
 	// Wait for the server to confirm the command is running before entering raw mode.
 	// While waiting, the terminal stays in cooked mode so Ctrl-C generates SIGINT normally.
 	resp, err := runClient.Recv()
-	if err != nil {
-		return 0, errors.Wrap(err)
+	if isInterrupted := !unfollow(); err != nil || isInterrupted {
+		return interruptedOr(ctx, errors.Wrap(err))
 	}
 
 	started, ok := resp.GetData().(*graftv1.RunCommandResponse_Started)
@@ -1407,6 +1412,15 @@ func (client *LocalClient) runCommand(
 	}
 
 	return code, handleErr
+}
+
+// interruptedOr returns the exit code of a command that the user gave up on before it started, or err if ctx has not ended.
+func interruptedOr(ctx context.Context, err error) (int, error) {
+	if ctx.Err() != nil {
+		return 130, nil //nolint:mnd,nilerr // conventional 128+SIGINT
+	}
+
+	return 0, err
 }
 
 // reportDetached prints the id of a command that was started detached, and says so if it did not get its name.

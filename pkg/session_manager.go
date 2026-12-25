@@ -481,6 +481,26 @@ func stateWithReason(state ConnectionState, reason string) string {
 	return state.String() + ": " + reason
 }
 
+// firstConnectWait is how long a command waits for a connection that the daemon makes when it starts.
+const firstConnectWait = 10 * time.Second
+
+// waitForFirstConnect waits until the first attempt to connect has ended, at most for firstConnectWait.
+func waitForFirstConnect(ctx context.Context, conn *Connection) {
+	ctx, cancel := context.WithTimeout(ctx, firstConnectWait)
+	defer cancel()
+
+	for ctx.Err() == nil {
+		if state, _ := conn.State(); state != ConnectionStateNew && state != ConnectionStateInitializing {
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // RunCommand runs what a session asks for on a connection. The session is the one of the process start names,
 // or none if its PID is zero.
 //
@@ -507,6 +527,10 @@ func (mgr *SessionManager) RunCommand(runCtx context.Context, start *graftv1.Sta
 		err            error
 	)
 
+	if conn, lookupErr := mgr.connMgr.LookupConnection(start.GetConnectionName()); lookupErr == nil {
+		waitForFirstConnect(runCtx, conn)
+	}
+
 	if start.GetExactCommand() || start.GetShell() {
 		resolvedFwdCmd, err = mgr.selectConnectionForCommand(runCtx, sess, start.GetConnectionName(), command, start.GetCwd())
 	} else {
@@ -516,6 +540,8 @@ func (mgr *SessionManager) RunCommand(runCtx context.Context, start *graftv1.Sta
 	if err != nil {
 		return nil, err
 	}
+
+	waitForFirstConnect(runCtx, resolvedFwdCmd.conn)
 
 	if state, reason := resolvedFwdCmd.conn.State(); state != ConnectionStateConnected {
 		return nil, notConnectedError(resolvedFwdCmd.conn.Name(), command, state, reason)
