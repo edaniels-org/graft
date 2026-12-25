@@ -522,7 +522,8 @@ func (mgr *ConnectionManager) scheme(destURL *url.URL) (ConnectorFactory, error)
 }
 
 // updateDaemonRemoteRoots refreshes the remote root directories stored on a daemon
-// by scanning all connections that use it. Must be called with connMgrMu held.
+// by scanning all connections that use it, and makes the daemon discover the commands
+// of a new one. Must be called with connMgrMu held.
 func (mgr *ConnectionManager) updateDaemonRemoteRoots(d *remoteDaemon) {
 	var roots []string
 
@@ -534,7 +535,10 @@ func (mgr *ConnectionManager) updateDaemonRemoteRoots(d *remoteDaemon) {
 		}
 	}
 
-	d.remoteRoots.Store(&roots)
+	known := d.remoteRoots.Swap(&roots)
+	if known != nil && slices.ContainsFunc(roots, func(root string) bool { return !slices.Contains(*known, root) }) {
+		d.restartMonitor()
+	}
 }
 
 // refreshDaemonRemoteRoots calls updateDaemonRemoteRoots with connMgrMu held.
@@ -1112,9 +1116,6 @@ func (mgr *ConnectionManager) startRemoving(ctx context.Context, name string) (<
 	mgr.updateDaemonRemoteRoots(conn.lockedDaemon())
 	mgr.writeConnectionRootsFile()
 
-	// Other connections can go on using the daemon.
-	conn.lockedDaemon().stopAgentForward(name)
-
 	// Decrement daemon ref count and destroy if last connection.
 	return mgr.releaseDaemon(conn), nil
 }
@@ -1128,6 +1129,13 @@ func (mgr *ConnectionManager) waitForEarlierRemoval(ctx context.Context, name st
 
 	if !ok {
 		return nil
+	}
+
+	select {
+	case <-remoteDone:
+		return nil
+	default:
+		fmt.Fprintf(OOBWriterFromContext(ctx), "waiting until the last container of %s is removed\n", name)
 	}
 
 	select {

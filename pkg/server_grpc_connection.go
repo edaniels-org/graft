@@ -366,9 +366,13 @@ func (srv *Server) InitializeSSHConnection(
 	})
 	srv.serverMu.Unlock()
 
-	return &graftv1.InitializeSSHConnectionResponse{
-		Name: conn.Name(), Note: srv.connMgr.unusedSettingsNote(ctx, conn, requestedDestination, srv.identity),
-	}, nil
+	note := srv.connMgr.unusedSettingsNote(ctx, conn, requestedDestination, srv.identity)
+	if root := conn.LocalRoot(); localRoot != "" && root != localRoot {
+		note = strings.TrimSpace(fmt.Sprintf("'%s' exists already and stays the connection of '%s', not of '%s'. "+
+			"To have one for each, connect with another --name. %s", conn.Name(), root, localRoot, note))
+	}
+
+	return &graftv1.InitializeSSHConnectionResponse{Name: conn.Name(), Note: note}, nil
 }
 
 // InitializeContainerConnection initializations a docker based connection.
@@ -488,7 +492,7 @@ func (srv *Server) RemoveConnection(
 	errors.Unchecked(conn.Close())
 	conn.syncMu.Unlock()
 
-	remoteDone, err := srv.startRemovingConnection(ctx, req.GetName())
+	remoteDone, err := srv.startRemovingConnection(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
@@ -500,19 +504,25 @@ func (srv *Server) RemoveConnection(
 }
 
 // startRemovingConnection is startRemoving of the connection manager, and also removes the connection from the config.
-func (srv *Server) startRemovingConnection(ctx context.Context, name string) (<-chan struct{}, error) {
+func (srv *Server) startRemovingConnection(ctx context.Context, conn *Connection) (<-chan struct{}, error) {
 	srv.serverMu.Lock()
 	defer srv.serverMu.Unlock()
 
-	remoteDone, err := srv.connMgr.startRemoving(ctx, name)
+	var conf ConnectionConfig
+	if saved := srv.configOf(conn); saved != nil {
+		conf = cloneConnectionConfig(*saved)
+	}
+
+	remoteDone, err := srv.connMgr.startRemoving(ctx, conn.Name())
 	if err != nil {
 		return nil, err
 	}
 
 	srv.rootConfig.Connections = slices.DeleteFunc(srv.rootConfig.Connections, func(cc ConnectionConfig) bool {
-		return cc.Name == name
+		return cc.Name == conn.Name()
 	})
 	srv.persistConfig()
+	srv.endForwards(conn, conf)
 
 	return remoteDone, nil
 }
@@ -622,6 +632,7 @@ func (srv *Server) UpdateConnectionRoots(
 	}
 
 	srv.connMgr.RefreshConnectionRootsFile()
+	srv.connMgr.refreshDaemonRemoteRoots(conn.lockedDaemon())
 
 	conf.LocalRoot = cmp.Or(req.GetLocalRoot(), conf.LocalRoot)
 	conf.RemoteRoot = cmp.Or(req.GetRemoteRoot(), conf.RemoteRoot)

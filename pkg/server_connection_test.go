@@ -763,10 +763,12 @@ func TestConnectWaitsForSlowRemovalOfEarlierContainer(t *testing.T) {
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, time.Since(start), test.ShouldEqual, remoteRemovalWait)
 
-		_, err = srv.InitializeContainerConnection(t.Context(),
+		messages := make(messageWriter, 10)
+		_, err = srv.InitializeContainerConnection(ContextWithOOBWriter(t.Context(), messages),
 			&graftv1.InitializeContainerConnectionRequest{Name: "box", ImageTag: "some-image"})
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, time.Since(start), test.ShouldBeGreaterThanOrEqualTo, 3*remoteRemovalWait)
+		test.That(t, <-messages, test.ShouldEqual, "waiting until the last container of box is removed\n")
 	})
 }
 
@@ -943,6 +945,36 @@ func TestAvailableCommandsPrefersRemoteRootEnvironment(t *testing.T) {
 	})
 
 	test.That(t, conn.AvailableCommands(), test.ShouldResemble, []string{"/mise/go", "/mise/python", "/usr/bin/make"})
+}
+
+func TestCommandsOfNewRemoteRootAreDiscovered(t *testing.T) {
+	// nothing is discovered without mise
+	tools := t.TempDir()
+	writeTestBinary(workingBinary, 0o700)(t, filepath.Join(tools, "mise"))
+	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+
+	st := newSyncTest(t, map[string]string{"a": "1"})
+
+	// roots can not change while there is a sync
+	st.disconnect(t)
+
+	st.srv.rootConfig.Connections[0].Synchronizations = nil
+
+	st.connect(t)
+
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	for _, root := range []string{t.TempDir(), t.TempDir()} {
+		_, err := st.srv.UpdateConnectionRoots(t.Context(), &graftv1.UpdateConnectionRootsRequest{ConnectionName: "box", RemoteRoot: root})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, waitFor(t, func() bool {
+			_, byDirectory := conn.lockedDaemon().AvailableCommands()
+			_, ok := byDirectory[root]
+
+			return ok
+		}), test.ShouldBeNil)
+	}
 }
 
 func TestUpdateSynchronizationKeepsOthers(t *testing.T) {

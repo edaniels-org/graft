@@ -3,6 +3,7 @@ package graft
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/url"
@@ -407,6 +408,13 @@ func (srv *Server) lockName(ctx context.Context, name string) (func(), error) {
 	select {
 	case lock <- struct{}{}:
 		return func() { <-lock }, nil
+	default:
+		fmt.Fprintf(OOBWriterFromContext(ctx), "waiting for an earlier connect or disconnect of %s\n", name)
+	}
+
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
 	case <-ctx.Done():
 		return nil, errors.Wrap(context.Cause(ctx))
 	}
@@ -599,6 +607,38 @@ func (srv *Server) applyConnectionSpec(ctx context.Context, conn *Connection, co
 	srv.reconcileSyncs(ctx, conn, conf)
 	srv.reconcilePortForwards(ctx, conn, conf)
 	srv.reconcileAgentForward(conn, conf)
+
+	// A disconnect meanwhile can have ended the forwards before they were started here.
+	if conn.closing.Err() != nil {
+		srv.serverMu.Lock()
+		srv.endForwards(conn, conf)
+		srv.serverMu.Unlock()
+	}
+}
+
+// endForwards ends the SSH agent and port forwards of a connection that is removed, since other connections can go on using
+// its remote daemon. It keeps the ports that those have in their config. Must be called with serverMu held.
+func (srv *Server) endForwards(conn *Connection, conf ConnectionConfig) {
+	daemon := conn.lockedDaemon()
+	daemon.stopAgentForward(conn.Name())
+
+	var kept []PortForwardSpec
+
+	for _, other := range srv.rootConfig.Connections {
+		if otherConn, err := srv.connMgr.LookupConnection(other.Name); err == nil && otherConn.lockedDaemon() == daemon {
+			for _, port := range other.Ports {
+				if spec, err := ParsePortSpec(port); err == nil {
+					kept = append(kept, spec)
+				}
+			}
+		}
+	}
+
+	for _, port := range conf.Ports {
+		if spec, err := ParsePortSpec(port); err == nil && !slices.Contains(kept, spec) {
+			daemon.RemoveExplicitPortForward(spec)
+		}
+	}
 }
 
 // saveCreationIDs saves a creation ID for each docker connection that has none, for the containers it makes from now on.
