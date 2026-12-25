@@ -134,6 +134,17 @@ func IsCanceledError(err error) bool {
 	return errors.Is(err, context.Canceled) || status.Convert(err).Code() == codes.Canceled
 }
 
+// contextUntil returns ctx, which also ends when other does, with the cause of that.
+func contextUntil(ctx, other context.Context) (context.Context, func()) {
+	joined, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(other, func() { cancel(context.Cause(other)) })
+
+	return joined, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
 // SSHPath returns the ssh configuration path for the current user. OpenSSH compiles in the .ssh name,
 // so there is no setting to look up.
 func SSHPath() (string, error) {

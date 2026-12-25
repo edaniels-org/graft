@@ -133,6 +133,10 @@ stateDiagram-v2
 
 Multiple connections to the same host share a single remote daemon via reference counting. When the last connection to a host is removed, the local daemon closes the channel to it. On an SSH host the remote daemon keeps running, because it owns the commands that were left running for a later attach. A Docker container is removed, and its daemon with it.
 
+A connection that joins a remote daemon which is down connects it again first, and fails if that fails.
+
+Requests that connect or disconnect under one name run one after another, and those for other names do not wait for them. A new container also waits until the last one of its name is removed. Work that goes on for a connection, such as setting up its syncs, must hold on to the connection and not look it up by name again, since another one can have the name by then.
+
 SSH connections share only while the ssh config gives their destinations the same host, user and settings, since the settings decide which host keys are trusted. The config is read again before each attempt to connect. If it then differs between the connections, the attempt is refused, and `graft daemon restart` connects each with its own settings.
 
 ### Containers

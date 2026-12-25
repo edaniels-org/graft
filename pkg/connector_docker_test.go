@@ -385,6 +385,10 @@ func TestUnfinishedContainerConnection(t *testing.T) {
 	)
 
 	byInterrupt := func(_ *testing.T, _ *Server, interrupt, _ func()) { interrupt() }
+	byDisconnect := func(t *testing.T, srv *Server, _, _ func()) {
+		t.Helper()
+		test.That(t, disconnect(t.Context(), srv, "box"), test.ShouldBeNil)
+	}
 	byStop := func(_ *testing.T, _ *Server, _, stop func()) { stop() }
 
 	for name, tc := range map[string]struct {
@@ -396,6 +400,7 @@ func TestUnfinishedContainerConnection(t *testing.T) {
 	}{
 		"interrupt":                   {during: exec, response: hangingResponse, end: byInterrupt, wantRemoved: true},
 		"interrupt before it is made": {during: create, response: createdLate, end: byInterrupt, wantRemoved: true},
+		"disconnect":                  {during: exec, response: hangingResponse, end: byDisconnect, wantRemoved: true},
 		// The next daemon goes on with the container.
 		"stop":                   {during: exec, response: hangingResponse, end: byStop, wantRemoved: true, wantSaved: 1},
 		"stop before it is made": {during: create, response: hangingResponse, end: byStop, wantSaved: 1},

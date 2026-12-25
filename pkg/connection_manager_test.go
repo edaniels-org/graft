@@ -129,6 +129,43 @@ func TestConnectionManagerFailedInitDestroyIfFailRemovesConnection(t *testing.T)
 	test.That(t, conns, test.ShouldBeEmpty)
 }
 
+func TestInitializeSharesOnlyDaemonThatIsUp(t *testing.T) {
+	connector := &mockReconnectConnector{destination: "ssh://host", connectOK: true, oneShotOut: "/home/test"}
+	destURL := &url.URL{Scheme: sshSchemeName, Host: "host"}
+
+	mgr := newTestConnectionManager(t)
+	mgr.RegisterConnectorFactory(sshSchemeName, &fakeConnectorFactory{connector: connector})
+
+	first, err := mgr.Initialize(t.Context(), "first", destURL, "", "", "", false, nil)
+	test.That(t, err, test.ShouldBeNil)
+
+	setInitErr := func(err error) {
+		connector.mu.Lock()
+		defer connector.mu.Unlock()
+
+		connector.initErr = err
+	}
+
+	first.lockedDaemon().setState(ConnectionStateReconnecting)
+	setInitErr(errors.New("no route to host"))
+
+	_, err = mgr.Initialize(t.Context(), "second", destURL, "", "", "", false, nil)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "no route to host")
+	test.That(t, mgr.Connections(), test.ShouldHaveLength, 1)
+
+	// Connecting brings the daemon back for both, with a new connection to it.
+	setInitErr(nil)
+
+	second, err := mgr.Initialize(t.Context(), "second", destURL, "", "", "", false, nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, second.lockedDaemon(), test.ShouldEqual, first.lockedDaemon())
+
+	state, _ := first.State()
+	test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+	test.That(t, connector.closeCount.Load(), test.ShouldEqual, 1)
+}
+
 func TestConnectionManagerRemoveForwardCommands(t *testing.T) {
 	t.Run("removes commands from an existing connection", func(t *testing.T) {
 		mgr := newTestConnectionManager(t)

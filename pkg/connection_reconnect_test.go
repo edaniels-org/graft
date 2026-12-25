@@ -177,6 +177,54 @@ func TestReconnectSkipsClosedConnection(t *testing.T) {
 	test.That(t, state, test.ShouldEqual, ConnectionStateClosed)
 }
 
+// hangingConnector does not reach its remote until it is told to stop, and records in what order that happens.
+type hangingConnector struct {
+	*mockReconnectConnector
+
+	connecting chan struct{}
+	mu         sync.Mutex
+	events     []string
+}
+
+func (c *hangingConnector) InitializeRemote(ctx context.Context) (bool, error) {
+	close(c.connecting)
+	<-ctx.Done()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.events = append(c.events, "attempt ended")
+
+	return true, errors.Wrap(context.Cause(ctx))
+}
+
+func (c *hangingConnector) DeinitializeRemote(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.events = append(c.events, "remote removed")
+
+	return nil
+}
+
+func TestDestroyEndsHangingAttempt(t *testing.T) {
+	for name, attempt := range map[string]func(ctx context.Context, d *remoteDaemon){
+		"first": func(ctx context.Context, d *remoteDaemon) { errors.Unchecked(d.Initialize(ctx, nil)) },
+		"later": func(ctx context.Context, d *remoteDaemon) { errors.Unchecked(d.retry(ctx)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			connector := &hangingConnector{mockReconnectConnector: &mockReconnectConnector{}, connecting: make(chan struct{})}
+			daemon := newRemoteDaemon(connector, slog.LevelDebug)
+
+			go attempt(t.Context(), daemon)
+
+			<-connector.connecting
+			test.That(t, daemon.Destroy(t.Context()), test.ShouldBeNil)
+			test.That(t, connector.events, test.ShouldResemble, []string{"attempt ended", "remote removed"})
+		})
+	}
+}
+
 func TestReconnectConcurrentAttemptsPrevented(t *testing.T) {
 	connector := &mockReconnectConnector{destination: "test://host"}
 	daemon := newTestDaemon(t, connector)

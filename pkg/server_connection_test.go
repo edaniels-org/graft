@@ -579,9 +579,18 @@ func checkSharedSSHConnection(t *testing.T, tc sharedSSHCase) {
 			edit()
 		}
 
+		joined := make(chan error, 1)
+
 		resolver.onLookup = func(count int) {
 			if tc.joins && count == 1 {
-				test.That(t, connectSecond(), test.ShouldBeNil)
+				// It waits for the reconnect once it shares the daemon.
+				go func() { joined <- connectSecond() }()
+
+				test.That(t, waitFor(t, func() bool {
+					conn, ok := srv.connMgr.Connections()[second.Name]
+
+					return ok && conn.lockedDaemon() == daemon
+				}), test.ShouldBeNil)
 			}
 
 			if tc.late && count == 3 {
@@ -593,6 +602,13 @@ func checkSharedSSHConnection(t *testing.T, tc sharedSSHCase) {
 		daemon.setState(ConnectionStateReconnecting)
 
 		err = daemon.retry(t.Context())
+
+		if tc.joins {
+			joinErr := <-joined
+			test.That(t, joinErr, test.ShouldNotBeNil)
+			test.That(t, joinErr.Error(), test.ShouldContainSubstring, tc.refused)
+		}
+
 		resolver.onLookup = nil
 
 		for _, conn := range srv.connMgr.Connections() {
@@ -947,7 +963,7 @@ func TestUpdateSynchronizationKeepsOthers(t *testing.T) {
 	test.That(t, conn.RemoteRoot(), test.ShouldEqual, "/home/u/work/infra/app")
 	test.That(t, conn.adoptSyncRoot("/work"), test.ShouldBeFalse)
 
-	test.That(t, srv.UpdateSynchronization("c", "/work"), test.ShouldBeNil)
+	test.That(t, srv.UpdateSynchronization(conn, "/work"), test.ShouldBeNil)
 
 	var saved RootConfig
 	test.That(t, saved.Reload(configPath), test.ShouldBeNil)
@@ -956,4 +972,68 @@ func TestUpdateSynchronizationKeepsOthers(t *testing.T) {
 		{FromLocal: "/not/active/yet", ToRemote: "/pending"},
 		{FromLocal: "/work", ToRemote: "/home/u/work"},
 	})
+}
+
+// Hosts that do not answer keep only those waiting who connect to them, until they give up or disconnect.
+func TestHangingHostHoldsUpNothingElse(t *testing.T) {
+	srv, configPath := newTestLocalServer(t, &RootConfig{})
+	connecting := make(chan struct{}, 10)
+	hanging := &mockReconnectConnector{
+		destination: "ssh://hanging", connectOK: true, oneShotOut: "/home/test",
+		initGate: make(chan struct{}), onInit: func(int32) { connecting <- struct{}{} },
+	}
+
+	srv.connMgr.RegisterConnectorFactory(sshSchemeName, connectorFactoryFunc(
+		func(_ context.Context, destURL *url.URL, _ string) (RemoteConnector, error) {
+			if destURL.Host == "hanging" {
+				return hanging, nil
+			}
+
+			return &mockReconnectConnector{destination: destURL.String(), connectOK: true, oneShotOut: "/home/test"}, nil
+		}))
+
+	connectLater := func(ctx context.Context, name string) <-chan error {
+		result := make(chan error, 1)
+
+		go func() { result <- connectSSH(ctx, srv, name, "hanging") }()
+
+		test.That(t, waitFor(t, func() bool {
+			_, err := srv.connMgr.LookupConnection(name)
+
+			return err == nil
+		}), test.ShouldBeNil)
+
+		return result
+	}
+
+	firstCtx, interrupt := context.WithCancel(t.Context())
+	first := connectLater(firstCtx, "first")
+
+	<-connecting
+
+	// Someone who runs the same command again can give up too.
+	givenUp, giveUp := context.WithCancel(t.Context())
+	giveUp()
+	test.That(t, connectSSH(givenUp, srv, "first", "hanging"), test.ShouldNotBeNil)
+
+	second := connectLater(t.Context(), "second")
+	third := connectLater(t.Context(), "third")
+
+	test.That(t, connectSSH(t.Context(), srv, "other", "answering"), test.ShouldBeNil)
+	test.That(t, disconnect(t.Context(), srv, "other"), test.ShouldBeNil)
+
+	test.That(t, disconnect(t.Context(), srv, "second"), test.ShouldBeNil)
+	test.That(t, errors.Is(<-second, errConnectionClosed), test.ShouldBeTrue)
+
+	// The third goes on when the first, whose attempt it waits for, is interrupted.
+	interrupt()
+	test.That(t, <-first, test.ShouldNotBeNil)
+	<-connecting
+	close(hanging.initGate)
+	test.That(t, <-third, test.ShouldBeNil)
+
+	var saved RootConfig
+	test.That(t, saved.Reload(configPath), test.ShouldBeNil)
+	test.That(t, saved.Connections, test.ShouldHaveLength, 1)
+	test.That(t, saved.Connections[0].Name, test.ShouldEqual, "third")
 }

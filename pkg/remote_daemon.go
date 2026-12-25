@@ -68,6 +68,8 @@ type remoteDaemon struct {
 	state             ConnectionState
 	stateReason       string
 	closed            bool
+	closing           context.Context //nolint:containedctx // self-owned, ends once Close is called
+	cancelAttempts    context.CancelCauseFunc
 	reconnecting      bool
 	attempting        chan struct{} // holds an element while retry runs
 	checkPending      atomic.Bool   // set while a health check or the reconnect it caused is running
@@ -125,6 +127,7 @@ func newRemoteDaemon(connector RemoteConnector, logLevel slog.Level) *remoteDaem
 
 		knownDestination: connector.Destination(),
 	}
+	d.closing, d.cancelAttempts = context.WithCancelCause(context.Background())
 	d.availableCommands.Store(&[]string{})
 	d.availableCommandsByDirectory.Store(&map[string][]string{})
 
@@ -460,6 +463,9 @@ func (d *remoteDaemon) initializeRemote(ctx context.Context) (bool, error) {
 // doInitialize performs the actual initialization: transport setup, optional
 // callback, and daemon installation.
 func (d *remoteDaemon) doInitialize(ctx context.Context, afterTransport func() error) error {
+	ctx, done := contextUntil(ctx, d.closing)
+	defer done()
+
 	initCtx, cancel := context.WithTimeout(ctx, initializeTimeout)
 	defer cancel()
 
@@ -963,6 +969,9 @@ var errDaemonConnectionClosed = errors.NewBare("connection closed")
 // retry makes one attempt to connect a daemon that is down. Attempts run one at a time, and it makes none if an
 // earlier one connected the daemon meanwhile. It returns errDaemonConnectionClosed if the daemon is closed.
 func (d *remoteDaemon) retry(ctx context.Context) error {
+	ctx, done := contextUntil(ctx, d.closing)
+	defer done()
+
 	select {
 	case d.attempting <- struct{}{}:
 		defer func() { <-d.attempting }()
@@ -971,7 +980,7 @@ func (d *remoteDaemon) retry(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
-	state, closed := d.state, d.closed
+	state, closed, stale := d.state, d.closed, d.remoteConn != nil
 	d.mu.Unlock()
 
 	if closed {
@@ -980,6 +989,11 @@ func (d *remoteDaemon) retry(ctx context.Context) error {
 
 	if state == ConnectionStateConnected {
 		return nil
+	}
+
+	// Reconnect does this too, but another caller can get here before it does.
+	if stale {
+		d.teardownForReconnect(ctx)
 	}
 
 	if err := d.reconnectOnce(ctx); err != nil {
@@ -1008,15 +1022,16 @@ func (d *remoteDaemon) retry(ctx context.Context) error {
 	return nil
 }
 
-// failedToInitialize returns whether Initialize ran and failed, after which it returns the same error forever.
-func (d *remoteDaemon) failedToInitialize() bool {
+// initialized returns whether Initialize has ended, after which it returns the same result forever. A superseded daemon
+// does not count.
+func (d *remoteDaemon) initialized() bool {
 	d.mu.Lock()
 	done := d.initDone
 	d.mu.Unlock()
 
 	select {
 	case <-done:
-		return d.initErr != nil && !errors.Is(d.initErr, errDaemonSuperseded)
+		return !errors.Is(d.initErr, errDaemonSuperseded)
 	default:
 		return false
 	}
@@ -2080,6 +2095,7 @@ func (d *remoteDaemon) Close() error {
 	}
 
 	d.closed = true
+	d.cancelAttempts(errors.Wrap(errDaemonConnectionClosed))
 	d.state = ConnectionStateClosed
 
 	remoteConn := d.remoteConn
@@ -2116,6 +2132,19 @@ func (d *remoteDaemon) Close() error {
 // Destroy closes the daemon and deinitializes the remote (e.g. removes Docker container).
 func (d *remoteDaemon) Destroy(ctx context.Context) error {
 	closeErr := d.Close()
+
+	d.mu.Lock()
+	initDone := d.initDone
+	d.mu.Unlock()
+
+	// An attempt that is still running could make a container after this has looked for one.
+	if initDone != nil {
+		<-initDone
+	}
+
+	d.attempting <- struct{}{}
+
+	defer func() { <-d.attempting }()
 
 	return errors.Join(d.connector.DeinitializeRemote(ctx), closeErr)
 }
