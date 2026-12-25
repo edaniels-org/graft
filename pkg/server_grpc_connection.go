@@ -23,8 +23,6 @@ import (
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/core"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/endpoint/remote"
-	// register protocol.
-	_ "github.com/mutagen-io/mutagen/pkg/synchronization/protocols/local"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/rsync"
 	"golang.org/x/crypto/ssh/agent"
 
@@ -118,7 +116,7 @@ func (srv *Server) ListConnections(
 		localPath := syncState.GetSession().GetAlpha().GetPath()
 		if byLocal, ok := syncStatusLookup[connName]; ok {
 			if ss, ok := byLocal[localPath]; ok {
-				populateSyncStatus(ss, syncState)
+				populateSyncStatus(ss, syncState, srv.replacedFilesDir)
 			}
 		}
 	}
@@ -130,7 +128,7 @@ func (srv *Server) ListConnections(
 
 // populateSyncStatus fills in the detailed fields of a SyncStatus proto from a mutagen sync state.
 // borrowed from mutagen (MIT code).
-func populateSyncStatus(ss *graftv1.SyncStatus, state *synchronization.State) {
+func populateSyncStatus(ss *graftv1.SyncStatus, state *synchronization.State, replacedFilesDir string) {
 	ss.Paused = state.GetSession().GetPaused()
 	ss.Status = state.GetStatus().Description()
 	ss.LastError = state.GetLastError()
@@ -138,6 +136,11 @@ func populateSyncStatus(ss *graftv1.SyncStatus, state *synchronization.State) {
 	if remoteLostFiles(state) {
 		ss.Status = "Halted because the remote directory has none of the files that were synced"
 		ss.LastError = ""
+	}
+
+	connName := state.GetSession().GetBeta().GetHost()
+	if replaced := describeReplacedFiles(replacedFilesDir, connName, ss.GetFromLocal(), ss.GetToRemote()); replaced != "" {
+		ss.Status += "\n" + replaced
 	}
 
 	// Populate structured conflicts.
@@ -832,8 +835,10 @@ func (srv *Server) SyncFilesToConnection(
 		return nil, err
 	}
 
+	replaced := conn.replacedFilesWarnings(ctx, srv.synchronizationManager, sourceDir, srv.replacedFilesDir)
+
 	return &graftv1.SyncFilesToConnectionResponse{
-		Warnings: shadowedIncludeWarnings(shadowed), HistoryDiscarded: req.GetDiscardHistory(),
+		Warnings: append(shadowedIncludeWarnings(shadowed), replaced...), HistoryDiscarded: req.GetDiscardHistory(),
 	}, nil
 }
 

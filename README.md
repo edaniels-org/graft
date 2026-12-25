@@ -165,7 +165,8 @@ Characters in a connection name that are not safe in a command name become `_` i
 ## When a synced directory loses its files
 
 Sync works in both directions and cannot tell files that you deleted from files that went missing, so if a remote
-directory comes back with only some of its files, the local copies of the others are deleted.
+directory comes back with only some of its files, the local copies of the others are deleted. Graft
+[keeps them for 7 days](#files-that-a-sync-replaced-or-deleted).
 
 If the remote directory has none of the synced files when graft connects, for example because its disk is not mounted, the
 sync halts and changes nothing on either side, even if there are other files. `graft sync` then fails, says which
@@ -173,17 +174,16 @@ directory it is, and shows what you can do:
 
 - Bring the files back and run `graft sync` again. It goes on where it was, so newer edits on either side survive.
   The halt ends when the local daemon restarts, for example with your computer, or after `graft disconnect`. Files that are
-  still missing then count as deleted if others are back, and their local copies are deleted. So to restore files by hand,
+  still missing then count as deleted if others are back, and their local copies are moved away. So to restore files by hand,
   fill another directory and move it into place when it is complete.
 - Run `graft sync --discard-history`, with the other flags that the message shows, to fill the directory from the other
   side. Graft then syncs as if for the first time: each side gets the files that only the other has, and where a file
-  differs, the local one wins. This loses the remote content of every file that differs, and all files in a remote
-  directory where you have a file of that name. Never do this for a disk that will come back: once it is back, its files
-  replace newer local ones, and local files that it does not have are deleted.
+  differs, the local one wins. Never do this for a disk that will come back: once it is back, its files replace newer
+  local ones, and local files that it does not have are deleted.
 
 Graft also syncs as if for the first time, without halting, if your `.gitignore` changed since it last connected, if the
-include patterns or file modes of the sync changed, and often after `graft disconnect`, so remote edits that were not
-synced before that are lost where the local file differs.
+include patterns or file modes of the sync changed, and often after `graft disconnect`. The local file then wins over
+remote edits that were not synced before that.
 
 Files that disappear while graft is connected, or on the local side, halt the sync only if there were two or more files or
 directories at the top and all are gone. Otherwise they are deleted on the other side too.
@@ -195,6 +195,31 @@ are copied to you.
 The container has the name of the connection. If another container has that name, `graft connect` fails and leaves it
 alone. That can also be one that graft made for an earlier connection, for example if Docker was not running when you
 disconnected.
+
+## Files that a sync replaced or deleted
+
+Graft copies these files to a folder on your machine before the sync replaces or deletes them, and keeps them for 7 days:
+
+- Remote files whose content was never on your side, when the local version wins. This is so when both sides changed a
+  file, and when graft syncs two directories for the first time.
+- Local files that the remote replaces or deletes right after graft connected, since the remote may have an old copy or
+  have lost files.
+- All files of a side, if those on the other side are gone all at once.
+
+`graft sync` and `graft status` say how many there are and where, and you can copy them back from there. A symbolic link
+is kept as a file with its target in it.
+
+If a file can not be kept, for example because a program writes to it all the time, it stays as it is on both sides and
+the other files are synced. `graft sync` and `graft status` name it, and graft tries again after some seconds. If there is no
+space left for graft's own state, the sync can stop until there is.
+
+Not kept are:
+
+- Local files that change because of an edit or a deletion on the remote while graft is connected, also if the whole
+  remote directory is swapped for another one.
+- Remote files that you replaced or deleted locally after they were synced. This includes a local directory that lost
+  files or came from an old backup while graft was not connected.
+- What the remote changes in `.git` while graft is connected.
 
 ## Syncing .git (read-only remote git)
 

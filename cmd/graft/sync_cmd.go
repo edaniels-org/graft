@@ -27,11 +27,14 @@ var syncCmd = &cobra.Command{
 		"restore files by hand, fill another directory and move it into place when it is\n" +
 		"complete.\n\n" +
 		"Without --dest-dir, a directory that is synced already keeps its destination.\n\n" +
-		"--discard-history loses the remote version of everything that differs: the remote\n" +
-		"content of a file that both sides have, and all files in a remote directory where\n" +
-		"there is a local file of that name. Files that were deleted on one side only come\n" +
-		"back. Do not use it while a disk is away that will come back: once it is back, its\n" +
-		"files replace newer local ones, and local files that it does not have are deleted.",
+		"With --discard-history the local version of everything that differs wins, also over\n" +
+		"all files in a remote directory where there is a local file of that name. Files that\n" +
+		"were deleted on one side only come back. Do not use it while a disk is away that\n" +
+		"will come back: once it is back, its files replace newer local ones, and local files\n" +
+		"that it does not have are deleted.\n\n" +
+		"Remote files that lose against a local version, and local files that are replaced or\n" +
+		"deleted right after graft connected, are kept on this machine for 7 days. `graft sync`\n" +
+		"says how many there are and where.",
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx := newClient(cmd.Context(), cmd, args, true)
@@ -76,7 +79,7 @@ func init() {
 	syncCmd.Flags().StringArrayVar(&syncInclude, "include-ignored", nil,
 		"Gitignore-style pattern synced bidirectionally even though .gitignore excludes it (repeatable, e.g. '**/*_pb2.py')")
 	syncCmd.Flags().BoolVar(&syncDiscard, "discard-history", false,
-		"Sync as if for the first time: each side gets the files that only the other has, and the remote version is lost where both differ")
+		"Sync as if for the first time: each side gets the files that only the other has, and the local version wins where both differ")
 
 	rootCmd.AddCommand(syncCmd)
 }
