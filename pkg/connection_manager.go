@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mutagen-io/mutagen/pkg/selection"
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
 
 	"github.com/edaniels/graft/errors"
@@ -213,9 +212,9 @@ func (mgr *ConnectionManager) agreeOnSettings(ctx context.Context, d *remoteDaem
 	}
 }
 
-// discardSyncHistories terminates the sync sessions of the connections that use d, whose container is new. Their history
-// is about the files of a container that is gone, and mutagen would delete the local copies of all that the new one
-// lacks. The syncs then start anew, and local files win over those that came with the image.
+// discardSyncHistories terminates the sync sessions of the connections that use d, whose host is new. Their history is
+// about the files of another machine or of a container that is gone, and mutagen would delete the local copies of all
+// that the new one lacks. The syncs then start anew, and local files win.
 func (mgr *ConnectionManager) discardSyncHistories(ctx context.Context, d *remoteDaemon) error {
 	if mgr.syncManager == nil {
 		return nil
@@ -223,30 +222,19 @@ func (mgr *ConnectionManager) discardSyncHistories(ctx context.Context, d *remot
 
 	mgr.connMgrMu.Lock()
 
-	uses := map[string]bool{}
-	for name, conn := range mgr.connections {
-		uses[name] = conn.lockedDaemon() == d
+	var uses []*Connection
+
+	for _, conn := range mgr.connections {
+		if conn.lockedDaemon() == d {
+			uses = append(uses, conn)
+		}
 	}
 
 	mgr.connMgrMu.Unlock()
 
-	_, states, err := mgr.syncManager.List(ctx, &selection.Selection{All: true}, 0)
-	if err != nil {
-		return errors.Wrap(err)
-	}
-
-	for _, state := range states {
-		session := state.GetSession()
-		if !isGraftSyncName(session.GetName()) || !uses[session.GetBeta().GetHost()] {
-			continue
-		}
-
-		slog.InfoContext(ctx, "container is new; discarding sync history", "session_id", session.GetIdentifier())
-
-		if err := mgr.syncManager.Terminate(
-			ctx, &selection.Selection{Specifications: []string{session.GetIdentifier()}}, "",
-		); err != nil {
-			return errors.WrapPrefix(err, "error discarding the sync history of a removed container")
+	for _, conn := range uses {
+		if err := conn.discardSyncHistory(ctx, mgr.syncManager); err != nil {
+			return err
 		}
 	}
 
@@ -463,7 +451,7 @@ func (mgr *ConnectionManager) getOrCreateDaemon(
 	d.connectAs = destURL.String()
 	d.refCount = 1
 	d.beforeConnect = func(ctx context.Context) error { return mgr.agreeOnSettings(ctx, d, scheme) }
-	d.afterNewContainer = func(ctx context.Context) error { return mgr.discardSyncHistories(ctx, d) }
+	d.afterNewHost = func(ctx context.Context) error { return mgr.discardSyncHistories(ctx, d) }
 
 	mgr.connMgrMu.Lock()
 
@@ -605,7 +593,7 @@ func (mgr *ConnectionManager) lookupConnectionLockFree(name string) (*Connection
 // Register adds a connection to destURL without connecting it, which is up to Connect. It does no I/O on the
 // destination or its config, so that at daemon start all saved connections exist before any is up. Unlike
 // Initialize it takes a remote root that is not usable. Commands that need the root return the error, so that
-// the connection can still be given another one.
+// the connection can still be given another one. Sync sessions of the name are paused until the connection resumes them.
 func (mgr *ConnectionManager) Register(
 	ctx context.Context,
 	name string,
@@ -616,6 +604,20 @@ func (mgr *ConnectionManager) Register(
 	scheme, err := mgr.scheme(destURL)
 	if err != nil {
 		return nil, err
+	}
+
+	// Mutagen runs the sessions of a killed daemon by itself, and they would sync with whatever host has the name.
+	if mgr.syncManager != nil {
+		sessions, listErr := syncSessionsOf(ctx, mgr.syncManager, name)
+		if listErr != nil {
+			return nil, errors.WrapPrefix(listErr, "error looking up earlier syncs")
+		}
+
+		for _, session := range sessions {
+			if !session.GetPaused() {
+				pauseSessionFunc(mgr.syncManager, session.GetIdentifier())()
+			}
+		}
 	}
 
 	daemon, err := mgr.getOrCreateDaemon(ctx, requestedKey(scheme, destURL, identity), destURL, identity, scheme, mgr.logLevel)

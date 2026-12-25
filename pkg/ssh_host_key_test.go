@@ -376,6 +376,10 @@ func TestSSHUnknownHostKeyApproval(t *testing.T) {
 	test.That(t, unknown.approve(answer("SHA256:other", fingerprint)), test.ShouldBeNil)
 	test.That(t, server.connect(t, config), test.ShouldBeNil)
 
+	kind, id := server.conn.HostID()
+	test.That(t, kind, test.ShouldEqual, "ssh-ed25519")
+	test.That(t, id, test.ShouldEqual, fingerprint)
+
 	saved, err := os.ReadFile(path)
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, strings.Split(string(saved), "\n")[0], test.ShouldEqual, "other ssh-ed25519 AAAA")

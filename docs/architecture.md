@@ -306,7 +306,11 @@ The first cycle lasts until one ends in which all changes were made. The files c
 The history is discarded in these cases, and the session then syncs as if for the first time, without a halt:
 
 - `graft sync --discard-history`.
-- Graft has just made the container of a connection, or found the one that it made before it was killed. `ConnectionManager.discardSyncHistories` terminates its sessions before the remote daemon is installed, so no session with a history ever sees the new container, and nothing about it has to be remembered for later. An empty directory is no such proof, since a disk that is not mounted looks the same.
+- The connection has another host, which is another container, or a machine with another SSH host key of the same type. A server has a key of each type and can show any of them, so keys of different types say nothing. A container and an SSH host are never the same. Graft checks this in two places:
+  - `remoteDaemon.initializeRemote` compares the host with the last one on each reconnect. `ConnectionManager.discardSyncHistories` then terminates the sessions before the remote daemon is installed, so no session with a history ever sees the new host, and `reconcileSyncs` makes new ones. It waits for a sync that is being set up. A container that graft made before it was killed, and finds again, counts as new.
+  - `establishSession` compares it with the labels of the session, which have a hash of each key or container ID that it has seen. This covers `graft connect` and a restart of the local daemon. A session of an earlier version has no label and gets one.
+
+  So a new address of the same machine keeps the history. Machines from one image can have the same host key, and are not told apart. An empty directory is no proof of a new host, since a disk that is not mounted looks the same.
 - The sync is no longer in the config, for example after `graft disconnect`. `reapOrphanSyncs` terminates its session within about 30 seconds while any connection is up. If the connection is made again before that, the history is kept.
 
 Mutagen can not change the configuration of a session. If the ignore rules, which come from `.gitignore` and `syncInclude`, or the file modes differ from those of the session when graft establishes the sync, `establishSession` makes a new one and moves the history to it.

@@ -181,8 +181,9 @@ directory it is, and shows what you can do:
   differs, the local one wins. Never do this for a disk that will come back: once it is back, its files replace newer
   local ones, and local files that it does not have are deleted.
 
-Graft also syncs as if for the first time, without halting, often after `graft disconnect`. The local file then wins over
-remote edits that were not synced before that.
+Graft also syncs as if for the first time, without halting, often after `graft disconnect`, and if a connection has
+another host than before (another SSH host key of the same type, or another container). The local file then wins over
+remote edits that were not synced before that. This happens at each start of a machine that makes new host keys then.
 
 Files that disappear while graft is connected, or on the local side, halt the sync only if there were two or more files or
 directories at the top and all are gone. Otherwise they are deleted on the other side too.

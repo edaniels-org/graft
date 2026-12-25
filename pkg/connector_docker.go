@@ -310,6 +310,11 @@ func (conn *dockerConnector) Destination() string {
 	return conn.destURL.String()
 }
 
+// HostID implements [hostIdentifier] with the ID of the container.
+func (conn *dockerConnector) HostID() (string, string) {
+	return dockerSchemeName, conn.currentContainerID()
+}
+
 func (conn *dockerConnector) SafeDestination() string {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()

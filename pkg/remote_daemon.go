@@ -58,11 +58,11 @@ type remoteDaemon struct {
 	runCtx context.Context
 	// beforeConnect, if set, runs before each attempt to reach the remote, which is not made if it fails.
 	beforeConnect func(ctx context.Context) error
-	// afterNewContainer, if set, runs once the connector has made a container, or found one that it made and whose ID was
-	// not saved, and before anything uses it. The container counts as new until it succeeds.
-	afterNewContainer func(ctx context.Context) error
-	// knownDestination is the connector's destination, which for docker has the ID of the last container that is not new.
-	knownDestination string
+	// afterNewHost, if set, runs once the connector is connected to another host than before, such as a container that
+	// it made or found again, and before anything uses it. The host counts as new until it succeeds.
+	afterNewHost func(ctx context.Context) error
+	// knownHosts are the last IDs of the host, by kind.
+	knownHosts map[string]string
 
 	mu                sync.Mutex
 	state             ConnectionState
@@ -125,9 +125,14 @@ func newRemoteDaemon(connector RemoteConnector, logLevel slog.Level) *remoteDaem
 		explicitPorts: map[string]PortForwardSpec{},
 		attempting:    make(chan struct{}, 1),
 
-		knownDestination: connector.Destination(),
+		knownHosts: map[string]string{},
 	}
 	d.closing, d.cancelAttempts = context.WithCancelCause(context.Background())
+
+	if kind, id := hostID(connector); kind != "" {
+		d.knownHosts[kind] = id // of a saved container, or empty if there is none yet
+	}
+
 	d.availableCommands.Store(&[]string{})
 	d.availableCommandsByDirectory.Store(&map[string][]string{})
 
@@ -447,15 +452,14 @@ func (d *remoteDaemon) initializeRemote(ctx context.Context) (bool, error) {
 		return existed, err //nolint:wrapcheck // the callers do
 	}
 
-	// The ID in the destination of a docker connector changes only when it makes or finds a container.
-	destination := d.connector.Destination()
-	if d.afterNewContainer != nil && destination != d.knownDestination && strings.HasPrefix(destination, dockerSchemeName+"://") {
-		if err := d.afterNewContainer(ctx); err != nil {
+	kind, id := hostID(d.connector)
+	if known, ok := d.knownHosts[kind]; ok && known != id && d.afterNewHost != nil {
+		if err := d.afterNewHost(ctx); err != nil {
 			return existed, err
 		}
-
-		d.knownDestination = destination
 	}
+
+	d.knownHosts[kind] = id
 
 	return existed, nil
 }

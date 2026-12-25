@@ -1006,7 +1006,24 @@ func (conn *Connection) establishSession(
 		return "", errors.Errorf("sync alpha path %q is not absolute; refusing to create session", alphaPath)
 	}
 
-	if existing != nil && !syncSessionConfigStale(existing.GetConfiguration(), existing.GetConfigurationBeta(), config, betaConfig) {
+	hostKind, host := syncHostLabel(conn.lockedDaemon().Connector())
+
+	// The history of another host would make mutagen delete the local files
+	// that this one lacks, and replace those of which it has an older version.
+	if isOtherSyncHost(existing.GetLabels(), hostKind, host) {
+		slog.WarnContext(ctx, "connection has another host; discarding sync history", "name", sessionName)
+
+		if termErr := syncManager.Terminate(
+			ctx, &selection.Selection{Specifications: []string{existing.GetIdentifier()}}, "",
+		); termErr != nil {
+			return "", errors.WrapPrefix(termErr, "error terminating sync session of another host")
+		}
+
+		existing = nil
+	}
+
+	if existing != nil && existing.GetLabels()[hostKind] == host &&
+		!syncSessionConfigStale(existing.GetConfiguration(), existing.GetConfigurationBeta(), config, betaConfig) {
 		if existing.GetPaused() {
 			if resumeErr := resumeSession(ctx, syncManager, existing.GetIdentifier()); resumeErr != nil {
 				return "", errors.WrapPrefix(resumeErr, "error resuming existing sync")
@@ -1014,6 +1031,13 @@ func (conn *Connection) establishSession(
 		}
 
 		return existing.GetIdentifier(), nil
+	}
+
+	labels := map[string]string{}
+	maps.Copy(labels, existing.GetLabels())
+
+	if host != "" {
+		labels[hostKind] = host
 	}
 
 	sessionID, err := syncManager.Create(
@@ -1031,7 +1055,7 @@ func (conn *Connection) establishSession(
 		&synchronization.Configuration{},
 		betaConfig,
 		sessionName,
-		nil,
+		labels,
 		existing != nil,
 		"huh????",
 	)
@@ -1202,6 +1226,46 @@ func remoteConnToGRPCClientConn(remoteConn net.Conn) (*grpc.ClientConn, error) {
 	}
 
 	return client, nil
+}
+
+// discardSyncHistory terminates the sync sessions, and makes graft establish
+// the synchronizations anew. Until then they still tell where a directory is.
+// It waits for a sync that is being set up, which would else be recorded with a
+// session that is gone.
+func (conn *Connection) discardSyncHistory(ctx context.Context, syncManager *synchronization.Manager) error {
+	conn.syncMu.Lock()
+	defer conn.syncMu.Unlock()
+
+	conn.mu.Lock()
+	closed := conn.closed
+	conn.mu.Unlock()
+
+	// Another connection can have the name and its sessions by now.
+	if closed {
+		return nil
+	}
+
+	_, synchronizations := conn.syncSnapshot()
+	for fromLocal := range synchronizations {
+		conn.forgetSync(fromLocal)
+	}
+
+	sessions, err := syncSessionsOf(ctx, syncManager, conn.Name())
+	if err != nil {
+		return err
+	}
+
+	for _, session := range sessions {
+		slog.InfoContext(ctx, "host is new; discarding sync history", "session_id", session.GetIdentifier())
+
+		if err := syncManager.Terminate(
+			ctx, &selection.Selection{Specifications: []string{session.GetIdentifier()}}, "",
+		); err != nil {
+			return errors.WrapPrefix(err, "error discarding the sync history of another host")
+		}
+	}
+
+	return nil
 }
 
 // Close terminates any active synchronizations and marks this connection
