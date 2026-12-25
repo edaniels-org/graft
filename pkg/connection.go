@@ -239,11 +239,16 @@ func (conn *Connection) RunCommand(
 		return nil, errors.New("expected CommandStarted response from remote daemon")
 	}
 
-	commandID := started.Started.GetCommandId()
+	commandID, persistence := started.Started.GetCommandId(), started.Started.GetPersistence()
+
+	// A client that left by now does not know that the command runs, so a kept one ends too.
+	if ctx.Err() != nil {
+		persistence = graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL
+	}
 
 	runningCmd := newResumableRemoteRunningCommand(
 		ctx, runClient, started.Started.GetAcceptsStdinEof(), commandID, conn.Name(), conn.reattachFunc(commandID), 0, 0,
-		conn.deliberateDetachFunc(commandID, started.Started.GetPersistence()),
+		conn.deliberateDetachFunc(commandID, persistence),
 	)
 	runningCmd.name = started.Started.GetName()
 

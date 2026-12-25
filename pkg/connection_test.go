@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/url"
 	"testing"
+	"time"
 
 	"go.viam.com/test"
 
@@ -284,10 +285,11 @@ func TestDaemonKey(t *testing.T) {
 
 // slowStartServer is a daemon that takes its time to say the id of a command.
 type slowStartServer struct {
-	graftv1.UnimplementedGraftServiceServer
+	oldRunServer
 
 	requested, answer chan struct{}
 	killed            chan string
+	persistence       graftv1.CommandPersistence
 }
 
 func (s *slowStartServer) RunCommand(stream graftv1.GraftService_RunCommandServer) error {
@@ -299,7 +301,7 @@ func (s *slowStartServer) RunCommand(stream graftv1.GraftService_RunCommandServe
 	<-s.answer
 
 	if err := stream.Send(&graftv1.RunCommandResponse{Data: &graftv1.RunCommandResponse_Started{Started: &graftv1.CommandStarted{
-		CommandId: "abcd1234", Persistence: graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL,
+		CommandId: "abcd1234", Persistence: s.persistence,
 	}}}); err != nil {
 		return err //nolint:wrapcheck // a gRPC stream error
 	}
@@ -316,23 +318,35 @@ func (s *slowStartServer) KillCommand(_ context.Context, req *graftv1.KillComman
 }
 
 func TestCommandEndsIfItsClientLeavesWhileItStarts(t *testing.T) {
-	remote := &slowStartServer{requested: make(chan struct{}), answer: make(chan struct{}), killed: make(chan string, 1)}
-	conn := newTestConnection("conn1", t.TempDir())
-	conn.lockedDaemon().remoteConn = connectToTestDaemon(t, serveTestDaemon(t, remote))
+	for _, persistence := range []graftv1.CommandPersistence{
+		graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL,
+		graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP,
+	} {
+		remote := &slowStartServer{
+			requested: make(chan struct{}), answer: make(chan struct{}), killed: make(chan string, 1), persistence: persistence,
+		}
+		conn := newTestConnection("conn1", t.TempDir())
+		conn.lockedDaemon().remoteConn = connectToTestDaemon(t, serveTestDaemon(t, remote))
 
-	ctx, leave := context.WithCancel(t.Context())
-	started := make(chan error, 1)
+		ctx, leave := context.WithCancel(t.Context())
+		started := make(chan error, 1)
 
-	go func() {
-		_, err := conn.RunCommand(ctx, "", false, "sleep", []string{"300"}, nil, false, false, true, true,
-			graftv1.CommandPersistence_COMMAND_PERSISTENCE_UNKNOWN, "")
-		started <- err
-	}()
+		go func() {
+			_, err := conn.RunCommand(ctx, "", false, "sleep", []string{"300"}, nil, false, false, true, true, persistence, "")
+			started <- err
+		}()
 
-	<-remote.requested
-	leave()
-	close(remote.answer)
+		<-remote.requested
+		leave()
+		close(remote.answer)
 
-	test.That(t, <-started, test.ShouldBeNil)
-	test.That(t, <-remote.killed, test.ShouldEqual, "abcd1234")
+		test.That(t, <-started, test.ShouldBeNil)
+
+		select {
+		case id := <-remote.killed:
+			test.That(t, id, test.ShouldEqual, "abcd1234")
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the command goes on with %s", persistence)
+		}
+	}
 }

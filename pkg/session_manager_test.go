@@ -581,3 +581,41 @@ func TestClientShowsForwardsOfSeveralConnections(t *testing.T) {
 	test.That(t, notes.String(), test.ShouldEqual,
 		"dev is reconnecting, so make fails until it is connected\nalso forwarded by build (as build-make)\n")
 }
+
+func TestCommandWaitsForFirstConnect(t *testing.T) {
+	for _, connName := range []string{"dev", ""} {
+		t.Run("to connection "+strconv.Quote(connName), func(t *testing.T) {
+			project, answers := t.TempDir(), make(chan struct{})
+			srv, _ := newTestLocalServer(t, &RootConfig{Connections: []ConnectionConfig{{
+				Name: "dev", Destination: "ssh://host", LocalRoot: project,
+			}}})
+			srv.connMgr.RegisterConnectorFactory(sshSchemeName, &fakeConnectorFactory{connector: &mockReconnectConnector{
+				destination: "ssh://host", initGate: answers, connectOK: true, oneShotOut: "/home/test",
+			}})
+
+			// As after graft daemon restart.
+			go srv.connectSavedConnections(t.Context(), srv.registerSavedConnections(t.Context()))
+
+			states := make(chan ConnectionState, 1)
+
+			go func() {
+				_, err := srv.sessMgr.RunCommand(t.Context(), &graftv1.StartCommand{
+					Command: "true", ExactCommand: true, ConnectionName: connName, Cwd: project,
+				})
+				errors.Unchecked(err) // there is no remote daemon to run it
+
+				state, _ := srv.connMgr.Connections()["dev"].State()
+				states <- state
+			}()
+
+			select {
+			case state := <-states:
+				t.Fatalf("the command did not wait, the connection is %s", state)
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			close(answers)
+			test.That(t, <-states, test.ShouldEqual, ConnectionStateConnected)
+		})
+	}
+}
