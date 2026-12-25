@@ -965,6 +965,11 @@ func (srv *Server) RemoveForwardCommands(commands []string, fromDestination stri
 		return err
 	}
 
+	forwarded := make([]string, 0, len(commands))
+	for _, intent := range conn.ForwardIntents() {
+		forwarded = append(forwarded, intent.Name)
+	}
+
 	if err := srv.connMgr.RemoveForwardCommands(conn.Name(), commands); err != nil {
 		return err
 	}
@@ -983,6 +988,16 @@ func (srv *Server) RemoveForwardCommands(commands []string, fromDestination stri
 	}
 
 	srv.persistConfig()
+
+	return checkForwarded(conn.Name(), commands, forwarded)
+}
+
+// checkForwarded returns an error that names those of names that a connection did not forward.
+func checkForwarded(connName string, names, forwarded []string) error {
+	missing := slices.DeleteFunc(slices.Clone(names), func(name string) bool { return slices.Contains(forwarded, name) })
+	if len(missing) != 0 {
+		return errors.Errorf("%s does not forward %s", connName, strings.Join(missing, ", "))
+	}
 
 	return nil
 }
@@ -1022,13 +1037,17 @@ func (srv *Server) UpdateEnvForward(names []string, toDestination string) error 
 
 var errEnvForwardTooBroad = errors.NewBare("env forward pattern is too broad")
 
-// validateEnvForwardNames rejects malformed glob patterns and a bare "*",
+// validateEnvForwardNames rejects values, malformed glob patterns, and patterns such as "*",
 // which would forward the entire environment (PATH, HOME, etc. included) and
 // defeat the explicit-allowlist design this feature relies on (see the
 // "Security:" comment near __INLINE_VARS in local_client_commands.go).
 func validateEnvForwardNames(names []string) error {
 	for _, name := range names {
-		if name == "*" {
+		if key, _, hasValue := strings.Cut(name, "="); hasValue {
+			return errors.Errorf("only the name of a variable is saved, so leave out the value of %q", key)
+		}
+
+		if strings.Trim(name, "*?") == "" {
 			return errors.WrapSuffix(errEnvForwardTooBroad, name)
 		}
 
@@ -1050,6 +1069,8 @@ func (srv *Server) RemoveEnvForward(names []string, fromDestination string) erro
 	if err != nil {
 		return err
 	}
+
+	forwarded := conn.EnvForwardNames()
 
 	if err := srv.connMgr.RemoveEnvForward(conn.Name(), names); err != nil {
 		return err
@@ -1075,7 +1096,7 @@ func (srv *Server) RemoveEnvForward(names []string, fromDestination string) erro
 
 	srv.persistConfig()
 
-	return nil
+	return checkForwarded(conn.Name(), names, forwarded)
 }
 
 // SetForwardAgent enables or disables automatic SSH agent forwarding for the connection associated

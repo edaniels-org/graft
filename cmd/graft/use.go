@@ -22,11 +22,15 @@ Use --clear to remove the pin and resume CWD-based selection.`,
 			return cliExit(cmd, args, "connection name required (or use --clear to unpin)", 1)
 		}
 
+		if len(args) != 0 && useClear {
+			return cliExit(cmd, args, "--clear does not take a connection name", 1)
+		}
+
 		client, ctx := newClient(cmd.Context(), cmd, args, true)
 		defer client.Close()
 
 		var connName string
-		if len(args) == 1 && !useClear {
+		if len(args) == 1 {
 			connName = args[0]
 		}
 

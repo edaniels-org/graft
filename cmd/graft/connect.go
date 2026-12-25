@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v2"
 
 	"github.com/edaniels/graft/errors"
@@ -38,7 +39,11 @@ Destination formats:
   ssh://user@host        SSH connection (explicit)
   docker://image[:tag]   Docker container
 
-Use --sync with local_dir and remote_dir to enable file synchronization.`,
+Use --sync with local_dir and remote_dir to enable file synchronization.
+
+Without arguments, the connection and all of its settings but --background come
+from the graft.yaml in this directory.`,
+	Args: cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		localDir, destination, err := parseConnectArgs(cmd, args)
 		if err != nil {
@@ -220,6 +225,19 @@ func connectFromProject(cmd *cobra.Command, args []string) error {
 	}
 	defer graftYamlFile.Close()
 
+	var flags []string
+
+	cmd.Flags().Visit(func(flag *pflag.Flag) {
+		if flag.Name != "background" { // the file has no such setting
+			flags = append(flags, "--"+flag.Name)
+		}
+	})
+
+	if len(flags) != 0 {
+		return cliExit(cmd, args, strings.Join(flags, ", ")+
+			": the settings come from graft.yaml if there is no destination, so change them there or name a destination", 1)
+	}
+
 	dec := yaml.NewDecoder(graftYamlFile)
 
 	var graftProject ProjectConfig
@@ -289,6 +307,7 @@ func connectFromProject(cmd *cobra.Command, args []string) error {
 
 	params.Destination = firstDestConfig.Host
 	params.Username = firstDestConfig.User
+	params.Background = connectBackground
 
 	if err = client.InitializeRemoteConnection(ctx, params); err != nil {
 		return errors.Wrap(err)

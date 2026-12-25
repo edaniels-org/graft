@@ -6,6 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/edaniels/graft/errors"
 	graft "github.com/edaniels/graft/pkg"
 )
 
@@ -152,16 +153,15 @@ var forwardRemoveCmd = &cobra.Command{
 
 		commands, ports := partitionForwardArgs(args)
 
+		var commandsErr error
 		if len(commands) > 0 {
-			if err := client.RemoveForwardCommands(ctx, commands, toConn); err != nil {
-				return err //nolint:wrapcheck
-			}
+			commandsErr = client.RemoveForwardCommands(ctx, commands, toConn)
 		}
 
 		if len(ports) > 0 {
 			autoDetected, err := client.RemovePortForwards(ctx, ports, toConn)
 			if err != nil {
-				return err //nolint:wrapcheck
+				return errors.Join(commandsErr, err)
 			}
 
 			for _, p := range autoDetected {
@@ -170,7 +170,7 @@ var forwardRemoveCmd = &cobra.Command{
 			}
 		}
 
-		return nil
+		return commandsErr //nolint:wrapcheck
 	},
 }
 
