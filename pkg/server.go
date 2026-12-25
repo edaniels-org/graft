@@ -490,6 +490,9 @@ func (srv *Server) connectSavedConnections(runCtx context.Context, saved []saved
 // (from config) against the live state on each connection.
 const reconcileInterval = time.Second
 
+// reconcileWait is how long a host that does not answer holds up the others.
+const reconcileWait = 5 * time.Second
+
 // orphanReapInterval is how often we scan for sync sessions to terminate.
 // Slow because orphans only appear when a user removes an intent from config,
 // and each reap walks the full session list under a lock.
@@ -517,11 +520,14 @@ func (srv *Server) reconcileLoop(runCtx context.Context) {
 
 // reconcileConnections walks the configured connections and ensures each one's
 // desired state is applied to its connection (when Connected). Errors are
-// logged and the next tick will retry.
+// logged and the next tick will retry. It waits for up to reconcileWait, and
+// skips connections that an earlier call still works on.
 func (srv *Server) reconcileConnections(ctx context.Context) {
 	pending := srv.connectionConfigsSnapshot()
 
 	anyConnected := false
+
+	var working sync.WaitGroup
 
 	for _, saved := range pending {
 		if ctx.Err() != nil {
@@ -540,10 +546,33 @@ func (srv *Server) reconcileConnections(ctx context.Context) {
 
 		anyConnected = true
 
-		// Another connection can have got the name since the snapshot.
-		if conf, ok := srv.savedConfig(conn); ok {
-			srv.applyConnectionSpec(ctx, conn, conf)
+		if !conn.reconciling.CompareAndSwap(false, true) {
+			continue
 		}
+
+		working.Add(1)
+
+		srv.activeWorkers.Go(func() {
+			defer working.Done()
+			defer conn.reconciling.Store(false)
+
+			// Another connection can have got the name since the snapshot.
+			if conf, ok := srv.savedConfig(conn); ok {
+				srv.applyConnectionSpec(ctx, conn, conf)
+			}
+		})
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		working.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(reconcileWait):
 	}
 
 	// Reap orphan sync sessions. Gated on at least one Connected connection

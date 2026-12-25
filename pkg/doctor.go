@@ -258,7 +258,7 @@ type RemoteEnvironmentInfo struct {
 
 // CheckRemoteEnvironment runs remote discovery to determine OS, arch, and home directory.
 func CheckRemoteEnvironment(ctx context.Context, connector DoctorRemoteConnector) (CheckResult, RemoteEnvironmentInfo) {
-	info, err := discoverRemote(ctx, doctorConnectorAdapter{connector})
+	info, err := discoverRemote(ctx, connector)
 	if err != nil {
 		return CheckResult{
 			Name:    "Remote environment",
@@ -390,30 +390,4 @@ func NewReadOnlySSHConnectorFactory() ConnectorFactory {
 		agentTimeout:       defaultAgentTimeout,
 		readOnlyKnownHosts: true,
 	}
-}
-
-// doctorConnectorAdapter wraps DoctorRemoteConnector to satisfy the full RemoteConnector
-// interface needed by discoverRemote. Only Identity and RunOneShotCommand are used.
-type doctorConnectorAdapter struct {
-	DoctorRemoteConnector
-}
-
-func (a doctorConnectorAdapter) Destination() string                        { return "" }
-func (a doctorConnectorAdapter) SafeDestination() string                    { return "" }
-func (a doctorConnectorAdapter) DeinitializeRemote(_ context.Context) error { return nil }
-func (a doctorConnectorAdapter) CopyFile(_ context.Context, _, _, _ string) error {
-	return nil
-}
-
-func (a doctorConnectorAdapter) ConnectToRemoteDaemon(
-	_ context.Context, _, _ string,
-) (RemoteDaemonConnection, bool, error) {
-	return nil, false, nil
-}
-
-func (a doctorConnectorAdapter) StateFields() []any { return nil }
-func (a doctorConnectorAdapter) Close() error       { return nil }
-
-func (a doctorConnectorAdapter) InitializeRemote(_ context.Context) (bool, error) {
-	return false, nil
 }

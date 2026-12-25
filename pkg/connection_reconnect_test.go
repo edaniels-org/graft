@@ -300,6 +300,98 @@ func TestReconnectReportsWhyItFails(t *testing.T) {
 	})
 }
 
+// silentConnector runs no commands until answers is closed.
+type silentConnector struct {
+	*mockReconnectConnector
+
+	asked   chan struct{}
+	answers chan struct{}
+}
+
+func (c *silentConnector) RunOneShotCommand(ctx context.Context, command string) (string, error) {
+	select {
+	case <-c.answers:
+		return c.mockReconnectConnector.RunOneShotCommand(ctx, command)
+	default:
+	}
+
+	c.asked <- struct{}{}
+
+	<-ctx.Done()
+
+	return "", errors.Wrap(context.Cause(ctx))
+}
+
+// messageWriter sends what is written.
+type messageWriter chan string
+
+func (w messageWriter) Write(b []byte) (int, error) {
+	w <- string(b)
+
+	return len(b), nil
+}
+
+func TestRemoteThatRunsNoCommands(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connector := &silentConnector{
+			&mockReconnectConnector{connectOK: true, oneShotOut: "/home/test"}, make(chan struct{}, 10), make(chan struct{}),
+		}
+		daemon := newRemoteDaemon(connector, slog.LevelDebug)
+		daemon.runCtx = t.Context()
+		t.Cleanup(func() { errors.Unchecked(daemon.Close()) })
+
+		messages := make(messageWriter, 1)
+		initialized := make(chan error, 1)
+
+		go func() { initialized <- daemon.Initialize(ContextWithOOBWriter(t.Context(), messages), nil) }()
+
+		<-connector.asked
+
+		message := <-messages
+
+		state, reason := daemon.State()
+		test.That(t, state, test.ShouldEqual, ConnectionStateInitializing)
+		test.That(t, reason, test.ShouldEqual, errRemoteRunsNoCommands.Error())
+		test.That(t, message, test.ShouldEqual, "still waiting: "+reason+"\n")
+		test.That(t, errors.Is(<-initialized, errRemoteRunsNoCommands), test.ShouldBeTrue)
+
+		// It recovers while graft tries again. The command from before is never answered.
+		go daemon.Reconnect(t.Context())
+
+		<-connector.asked
+
+		// A connect that joins has to wait for that attempt.
+		start := time.Now()
+
+		go func() { errors.Unchecked(daemon.retry(ContextWithOOBWriter(t.Context(), messages))) }()
+
+		test.That(t, <-messages, test.ShouldEqual, message)
+		test.That(t, time.Since(start), test.ShouldBeLessThan, quickCommandTimeout/2)
+		close(connector.answers)
+		<-time.After(quickCommandTimeout + 2*reconnectInitialBackoff)
+
+		state, reason = daemon.State()
+		test.That(t, state, test.ShouldEqual, ConnectionStateConnected)
+		test.That(t, reason, test.ShouldBeEmpty)
+	})
+}
+
+// Each graft command asks for the reasons, and gRPC passes on only 4 MiB at once.
+func TestLongReasonIsShortened(t *testing.T) {
+	daemon := newTestDaemon(t, &mockReconnectConnector{destination: "ssh://h"})
+
+	for _, set := range []func(string){
+		func(reason string) { daemon.setStateWithReason(ConnectionStateReconnecting, reason) }, daemon.setReconnectReason,
+	} {
+		set(strings.Repeat("\u00e4", 5<<20) + " why")
+
+		_, reason := daemon.State()
+		test.That(t, reason, test.ShouldStartWith, "... \u00e4")
+		test.That(t, reason, test.ShouldEndWith, "\u00e4 why")
+		test.That(t, len(reason), test.ShouldBeLessThan, 2*maxReasonLength)
+	}
+}
+
 func TestTextFromRemoteCannotControlTerminal(t *testing.T) {
 	const text = "\x1b]0;title\a\u009b2J\u202eevil\r\nbox (Connected)"
 

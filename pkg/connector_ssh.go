@@ -437,13 +437,10 @@ func (conn *sshConnector) CopyFile(
 
 	sess.Stdin = pathFile
 
-	output, err := untilDone(ctx, func() ([]byte, error) {
-		return sess.CombinedOutput(receiveFileCommand(remotePath, permissions, info.Size()))
-	})
-	if err != nil {
-		slog.ErrorContext(ctx, "error copying file", "error", err, "output", string(output))
+	if _, err := runInSession(ctx, sess, receiveFileCommand(remotePath, permissions, info.Size())); err != nil {
+		slog.ErrorContext(ctx, "error copying file", "error", err)
 
-		return errors.WrapSuffix(err, string(output))
+		return err
 	}
 
 	return nil
@@ -720,16 +717,31 @@ func (conn *sshConnector) RunOneShotCommand(
 	}
 	defer sess.Close()
 
-	ret, err := untilDone(ctx, func() ([]byte, error) { return sess.CombinedOutput(command) })
+	return runInSession(ctx, sess, command)
+}
+
+// runInSession runs a command and returns its output. An error has the end of the output.
+func runInSession(ctx context.Context, sess *ssh.Session, command string) (string, error) {
+	// A command that has more output waits for someone to read it, so that alone would not end it.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	ret, err := untilDone(ctx, func() (string, error) {
+		output := commandOutput{tooMuch: func() { cancel(errors.Wrap(errTooMuchOutput)) }}
+		sess.Stdout, sess.Stderr = &output, &output
+		runErr := sess.Run(command)
+
+		return output.String(), errors.Wrap(runErr)
+	})
 	if err != nil {
-		if len(ret) == 0 {
+		if ret == "" {
 			return "", errors.Wrap(err)
 		}
 
-		return "", errors.WrapSuffix(err, string(ret))
+		return "", errors.WrapSuffix(err, reasonText(ret))
 	}
 
-	return string(ret), nil
+	return ret, nil
 }
 
 // getAgentSSHSigners returns signers that an ssh-agent can provide, or none if the agent does not

@@ -98,7 +98,7 @@ In both cases the resulting `net.Conn` is wrapped into a `grpc.ClientConn` using
 
 ### Reconnection
 
-A health check runs every second. A slow answer alone does not end the connection, because a reconnect also ends its file syncs. If an SSH connection receives nothing at all for 30 seconds, if the connection closes, if a health check gets no answer for 60 seconds, or if initial connection failed (e.g. network not yet available at startup), the connection enters `Reconnecting` state and retries with exponential backoff (1s to 30s). Reconnection re-initializes the transport, checks the daemon, and reinstalls if the version has drifted.
+A health check runs every second. A slow answer alone does not end the connection, because a reconnect also ends its file syncs. If an SSH connection receives nothing at all for 30 seconds, if the connection closes, if a health check gets no answer for 60 seconds, or if initial connection failed (e.g. network not yet available at startup), the connection enters `Reconnecting` state and retries with exponential backoff (1s to 30s). Reconnection re-initializes the transport, checks the daemon, and reinstalls if the version has drifted. A remote can accept the connection and then run no commands. After 10 seconds that is the reason in `graft status`, and after 2 minutes the attempt fails, since a command that hangs can stay so when the remote works again.
 
 ## Connections
 
