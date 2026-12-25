@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -56,6 +57,78 @@ func listenUnixSocket(path string) (net.Listener, error) {
 	}
 
 	return listener, nil
+}
+
+// replaceFile gives the file at path new content in one step. A reader never sees part of it, and the old content stays if
+// that fails or the process ends, and with sync also if the machine does. The file keeps its mode and owner, and a
+// symbolic link stays one. If there is no file, one is made with FilePerms.
+func replaceFile(path string, content []byte, sync bool) error {
+	// It must be writable, even though replacing it would not need that.
+	old, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.Wrap(os.WriteFile(path, content, FilePerms))
+	}
+
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	defer old.Close()
+
+	info, err := old.Stat()
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	err = writeAndRename(path, content, info, sync)
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EROFS) {
+		// The directory or the owner do not allow another file, or this one is mounted by itself.
+		return errors.Wrap(os.WriteFile(path, content, FilePerms))
+	}
+
+	return err
+}
+
+// writeAndRename writes content to a new file next to the one at path, with the mode and owner that info has, and renames
+// it to that.
+func writeAndRename(path string, content []byte, info os.FileInfo, sync bool) error {
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return errors.Wrap(err)
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		if err := file.Chown(int(stat.Uid), int(stat.Gid)); err != nil {
+			return errors.Wrap(err)
+		}
+	}
+
+	if err := file.Chmod(info.Mode().Perm()); err != nil {
+		return errors.Wrap(err)
+	}
+
+	if _, err := file.Write(content); err != nil {
+		return errors.Wrap(err)
+	}
+
+	if sync {
+		if err := file.Sync(); err != nil {
+			return errors.Wrap(err)
+		}
+	}
+
+	if err := file.Close(); err != nil {
+		return errors.Wrap(err)
+	}
+
+	return errors.Wrap(os.Rename(file.Name(), path))
 }
 
 // hasPathPrefix checks whether path has the given prefix on a directory boundary.

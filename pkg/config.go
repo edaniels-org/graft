@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"slices"
@@ -107,15 +108,12 @@ func (conf *RootConfig) Persist(toPath string) error {
 		return errors.Wrap(err)
 	}
 
-	if err := os.WriteFile(toPath, md, FilePerms); err != nil {
-		return errors.Wrap(err)
+	// The file can be read-only on purpose and have everything already.
+	if saved, err := os.ReadFile(toPath); err == nil && bytes.Equal(saved, md) {
+		return nil
 	}
 
-	if err := os.Chmod(toPath, FilePerms); err != nil {
-		return errors.Wrap(err)
-	}
-
-	return nil
+	return replaceFile(toPath, md, true)
 }
 
 // SyncConfigFor returns the config of the named connection's synchronization

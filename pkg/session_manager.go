@@ -228,7 +228,7 @@ func writeSessionFile(sessPath, name, content string) {
 		return
 	}
 
-	if err := os.WriteFile(filePath, []byte(content), FilePerms); err != nil {
+	if err := replaceFile(filePath, []byte(content), false); err != nil {
 		slog.Error("error writing session file", "file", name, "error", err)
 	}
 }

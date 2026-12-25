@@ -1,12 +1,79 @@
 package graft
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"go.viam.com/test"
 
 	"github.com/edaniels/graft/errors"
 )
+
+func TestPersistReplacesConfigInOneStep(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles.yml")
+	link := filepath.Join(dir, "config.yml")
+	before := []byte("connections: []\n")
+
+	test.That(t, os.WriteFile(target, before, 0o600), test.ShouldBeNil)
+	test.That(t, os.Chmod(target, 0o640), test.ShouldBeNil)
+	test.That(t, os.Symlink("dotfiles.yml", link), test.ShouldBeNil)
+
+	reader, err := os.Open(link)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer reader.Close()
+
+	conf := RootConfig{Connections: []ConnectionConfig{{Name: "c", Destination: "ssh://h"}}}
+	test.That(t, conf.Persist(link), test.ShouldBeNil)
+
+	// A program that has the file open still reads all of the old one.
+	read, err := io.ReadAll(reader)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(read), test.ShouldEqual, string(before))
+
+	var saved RootConfig
+	test.That(t, saved.Reload(target), test.ShouldBeNil)
+	test.That(t, len(saved.Connections), test.ShouldEqual, 1)
+
+	linkedTo, err := os.Readlink(link)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, linkedTo, test.ShouldEqual, "dotfiles.yml")
+
+	info, err := os.Stat(target)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, info.Mode().Perm(), test.ShouldEqual, os.FileMode(0o640))
+
+	entries, err := os.ReadDir(dir)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, len(entries), test.ShouldEqual, 2)
+}
+
+func TestPersistWithoutAccess(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may write anything")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	conf := RootConfig{Connections: []ConnectionConfig{{Name: "c", Destination: "ssh://h"}}}
+
+	// A config that is read-only on purpose stays as it is.
+	test.That(t, os.WriteFile(path, []byte("connections: []\n"), 0o400), test.ShouldBeNil)
+	test.That(t, errors.Is(conf.Persist(path), os.ErrPermission), test.ShouldBeTrue)
+
+	// One in a directory that takes no other file is still saved.
+	test.That(t, os.Chmod(path, 0o600), test.ShouldBeNil)
+	test.That(t, os.Chmod(dir, 0o500), test.ShouldBeNil)
+	test.That(t, conf.Persist(path), test.ShouldBeNil)
+	test.That(t, os.Chmod(dir, 0o700), test.ShouldBeNil)
+
+	var saved RootConfig
+	test.That(t, saved.Reload(path), test.ShouldBeNil)
+	test.That(t, len(saved.Connections), test.ShouldEqual, 1)
+}
 
 func TestRootConfigSyncConfigFor(t *testing.T) {
 	conf := &RootConfig{
