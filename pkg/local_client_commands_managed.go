@@ -159,6 +159,11 @@ func (client *LocalClient) AttachManagedCommand(
 		return 0, errors.New("expected CommandAttached response from server")
 	}
 
+	// A Ctrl-C before this is for graft attach and not for the command.
+	if ctx.Err() != nil {
+		return 130, nil
+	}
+
 	client.reportDroppedOutput(attached.Attached.GetStdoutReplayOffset(), attached.Attached.GetStderrReplayOffset())
 
 	// Signals go to the connection that was attached to. The remote chose the id, which could be of a command elsewhere.

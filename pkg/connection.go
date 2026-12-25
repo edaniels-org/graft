@@ -173,8 +173,13 @@ func (conn *Connection) RunCommand(
 		return nil, err
 	}
 
-	runClient, err := remClient.RunCommand(ctx)
+	// The daemon can only end the command by its id, so a client that leaves earlier must not end the stream.
+	streamCtx, cancelStream := context.WithCancel(context.WithoutCancel(ctx))
+
+	runClient, err := remClient.RunCommand(streamCtx)
 	if err != nil {
+		cancelStream()
+
 		return nil, errors.Wrap(err)
 	}
 
@@ -198,6 +203,8 @@ func (conn *Connection) RunCommand(
 		},
 	})
 	if sendErr != nil {
+		cancelStream()
+
 		return nil, errors.Wrap(sendErr)
 	}
 
@@ -205,6 +212,9 @@ func (conn *Connection) RunCommand(
 	// This ensures the local daemon's own Started message truthfully means
 	// the command is running end-to-end.
 	resp, err := runClient.Recv()
+
+	context.AfterFunc(ctx, cancelStream)
+
 	if err != nil {
 		return nil, errors.Wrap(err)
 	}

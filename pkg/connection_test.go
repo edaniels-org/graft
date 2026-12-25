@@ -1,11 +1,14 @@
 package graft
 
 import (
+	"context"
 	"log/slog"
 	"net/url"
 	"testing"
 
 	"go.viam.com/test"
+
+	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
 )
 
 func newTestConnectionWithRoots(localRoot, remoteRoot string) *Connection {
@@ -277,4 +280,59 @@ func TestDaemonKey(t *testing.T) {
 			test.That(t, daemonKey(u, tt.identity), test.ShouldEqual, tt.wantKey)
 		})
 	}
+}
+
+// slowStartServer is a daemon that takes its time to say the id of a command.
+type slowStartServer struct {
+	graftv1.UnimplementedGraftServiceServer
+
+	requested, answer chan struct{}
+	killed            chan string
+}
+
+func (s *slowStartServer) RunCommand(stream graftv1.GraftService_RunCommandServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err //nolint:wrapcheck // a gRPC stream error
+	}
+
+	close(s.requested)
+	<-s.answer
+
+	if err := stream.Send(&graftv1.RunCommandResponse{Data: &graftv1.RunCommandResponse_Started{Started: &graftv1.CommandStarted{
+		CommandId: "abcd1234", Persistence: graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL,
+	}}}); err != nil {
+		return err //nolint:wrapcheck // a gRPC stream error
+	}
+
+	<-stream.Context().Done()
+
+	return nil
+}
+
+func (s *slowStartServer) KillCommand(_ context.Context, req *graftv1.KillCommandRequest) (*graftv1.KillCommandResponse, error) {
+	s.killed <- req.GetCommandId()
+
+	return &graftv1.KillCommandResponse{}, nil
+}
+
+func TestCommandEndsIfItsClientLeavesWhileItStarts(t *testing.T) {
+	remote := &slowStartServer{requested: make(chan struct{}), answer: make(chan struct{}), killed: make(chan string, 1)}
+	conn := newTestConnection("conn1", t.TempDir())
+	conn.lockedDaemon().remoteConn = connectToTestDaemon(t, serveTestDaemon(t, remote))
+
+	ctx, leave := context.WithCancel(t.Context())
+	started := make(chan error, 1)
+
+	go func() {
+		_, err := conn.RunCommand(ctx, "", false, "sleep", []string{"300"}, nil, false, false, true, true,
+			graftv1.CommandPersistence_COMMAND_PERSISTENCE_UNKNOWN, "")
+		started <- err
+	}()
+
+	<-remote.requested
+	leave()
+	close(remote.answer)
+
+	test.That(t, <-started, test.ShouldBeNil)
+	test.That(t, <-remote.killed, test.ShouldEqual, "abcd1234")
 }

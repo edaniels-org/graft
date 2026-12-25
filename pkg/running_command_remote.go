@@ -98,6 +98,7 @@ type RemoteRunningCommand struct {
 
 	cmdDone    chan commandDoneStatus
 	finished   chan struct{} // closed when processing ends
+	ended      bool          // whether the command ended, or is not this consumer's any more; read it after finished
 	processing sync.WaitGroup
 }
 
@@ -198,15 +199,28 @@ func newRemoteRunningCommand(
 		go func() {
 			select {
 			case <-ctx.Done():
-				cause := context.Cause(ctx)
-				cmd.stdoutPipeW.CloseWithError(cause)
-				cmd.stderrPipeW.CloseWithError(cause)
-				cmd.stdinPipeW.Close()
-
-				if cmd.onDeliberateDetach != nil {
-					cmd.onDeliberateDetach()
-				}
 			case <-cmd.finished:
+				if ctx.Err() == nil {
+					return
+				}
+			}
+
+			// The end of the one soon ends the other, so both can be ready whichever was first.
+			select {
+			case <-cmd.finished:
+				if cmd.ended {
+					return
+				}
+			default:
+			}
+
+			cause := context.Cause(ctx)
+			cmd.stdoutPipeW.CloseWithError(cause)
+			cmd.stderrPipeW.CloseWithError(cause)
+			cmd.stdinPipeW.Close()
+
+			if cmd.onDeliberateDetach != nil {
+				cmd.onDeliberateDetach()
 			}
 		}()
 	}
@@ -491,6 +505,9 @@ func (rc *RemoteRunningCommand) process() {
 				continue
 			}
 
+			code := status.Code(err)
+			rc.ended = rc.streamCtx.Err() == nil || code == codes.NotFound || code == codes.Aborted
+
 			rc.cmdDone <- commandDoneStatus{Err: err}
 
 			return
@@ -516,6 +533,7 @@ func (rc *RemoteRunningCommand) process() {
 			rc.stderrOffset += uint64(len(data.Stderr))
 			rc.maybeAck()
 		case *graftv1.RunCommandResponse_ExitStatus:
+			rc.ended = true
 			rc.cmdDone <- commandDoneStatus{ExitStatus: int(data.ExitStatus)}
 
 			return

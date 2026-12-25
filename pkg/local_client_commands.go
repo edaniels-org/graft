@@ -1063,6 +1063,15 @@ func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
 		syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP,
 		syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2)
 
+	// The CLI ends ctx on the first SIGINT or SIGTERM, which can come before the command has started.
+	if early := context.Cause(ctx); early != nil && len(sigForwardChan) == 0 {
+		if strings.HasPrefix(early.Error(), syscall.SIGTERM.String()) {
+			sigForwardChan <- syscall.SIGTERM
+		} else {
+			sigForwardChan <- syscall.SIGINT
+		}
+	}
+
 	go forwardSignalsToCommand(ctx, h.signalCommand, sigForwardChan, terminated)
 
 	stdin := h.stdin
