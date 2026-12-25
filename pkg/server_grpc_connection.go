@@ -143,6 +143,10 @@ func populateSyncStatus(ss *graftv1.SyncStatus, state *synchronization.State, re
 		ss.Status += "\n" + replaced
 	}
 
+	for _, note := range ignoresNotes(ss.GetFromLocal()) {
+		ss.Status += "\n" + note
+	}
+
 	// Populate structured conflicts.
 	for _, c := range state.GetConflicts() {
 		sc := &graftv1.SyncConflict{Path: formatPath(c.GetRoot())}
@@ -816,6 +820,14 @@ func (srv *Server) SyncFilesToConnection(
 		DefaultDirectoryMode: dirMode,
 	}
 
+	if req.GetResetIgnores() {
+		if resetErr := resetSyncIgnores(sourceDir); resetErr != nil {
+			return nil, resetErr
+		}
+
+		conn.forgetSync(sourceDir) // the next line makes it anew
+	}
+
 	began := time.Now()
 
 	shadowed, syncErr := conn.EstablishSynchronization(ctx, syncIntent, srv.synchronizationManager)
@@ -838,7 +850,7 @@ func (srv *Server) SyncFilesToConnection(
 	replaced := conn.replacedFilesWarnings(ctx, srv.synchronizationManager, sourceDir, srv.replacedFilesDir)
 
 	return &graftv1.SyncFilesToConnectionResponse{
-		Warnings: append(shadowedIncludeWarnings(shadowed), replaced...), HistoryDiscarded: req.GetDiscardHistory(),
+		Warnings: slices.Concat(shadowedIncludeWarnings(shadowed), ignoresNotes(sourceDir), replaced), HistoryDiscarded: req.GetDiscardHistory(),
 	}, nil
 }
 

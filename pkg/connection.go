@@ -63,7 +63,7 @@ type activeSync struct {
 }
 
 // inheritModesInto fills an intent's empty modes from the active sync's
-// recorded modes. Empty means "no opinion": a bare graft sync (or a .git
+// recorded modes, and empty includes too. Empty means "no opinion": a bare graft sync (or a .git
 // replica flip) must not reset modes configured elsewhere.
 func (s activeSync) inheritModesInto(intent *SynchronizationIntent) {
 	if intent.DefaultFileMode == "" {
@@ -72,6 +72,10 @@ func (s activeSync) inheritModesInto(intent *SynchronizationIntent) {
 
 	if intent.DefaultDirectoryMode == "" {
 		intent.DefaultDirectoryMode = s.defaultDirectoryMode
+	}
+
+	if len(intent.SyncInclude) == 0 {
+		intent.SyncInclude = s.syncInclude
 	}
 }
 
@@ -676,12 +680,6 @@ func (conn *Connection) EstablishSynchronization(
 
 	if existing, ok := synchronizations[syncIntent.FromLocal]; ok {
 		existing.inheritModesInto(&syncIntent)
-
-		// Empty means "no opinion": a bare graft sync must not drop includes
-		// configured elsewhere (mirrors mode inheritance above).
-		if len(syncIntent.SyncInclude) == 0 {
-			syncIntent.SyncInclude = existing.syncInclude
-		}
 	}
 
 	// Fast path: when reconciling from config (which stores already-resolved paths),
@@ -731,7 +729,11 @@ func (conn *Connection) EstablishSynchronization(
 	// Assembled here, past the no-op returns above, so the shadowed-include
 	// check runs only when a session is genuinely (re)created rather than on
 	// every reconcile tick.
-	ignores := parseGitignoreToMutagenIgnores(syncIntent.FromLocal)
+	ignores, err := settleSyncIgnores(ctx, syncManager, syncSessionName(conn.Name(), syncIntent), syncIntent.FromLocal)
+	if err != nil {
+		return nil, err
+	}
+
 	ignores = applySyncIncludes(ignores, syncIntent.SyncInclude)
 	shadowed := shadowedSyncIncludes(ignores, syncIntent.SyncInclude)
 

@@ -117,7 +117,7 @@ Remove finished commands and their output. Fails for a running one.
 
 Open an interactive remote shell with a TTY.
 
-### `graft sync [--to <connection>] [--dest-dir <path>] [--discard-history] [source]`
+### `graft sync [--to <connection>] [--dest-dir <path>] [--discard-history] [--reset-ignores] [source]`
 
 Trigger an immediate sync. Usually unnecessary - if a connection was created
 with `--sync`, the daemon syncs continuously in the background. Use this when
@@ -127,6 +127,9 @@ A sync halts, without changing any file, when one side has lost all its files. T
 command then fails and says which side. Do not run `--discard-history` on your own:
 it fills that side from the other one, which is wrong if the files are to come back,
 and the local version of everything that differs wins.
+
+If the command warns that `.gitignore` ignores less than before, tell the user. Do not
+run `--reset-ignores` on your own: it sends files that were left out so far.
 
 If the command warns that the sync replaced or deleted files, tell the user. They are
 kept for 7 days in the folder that the warning names. Do not copy them back on your own.
