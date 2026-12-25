@@ -377,6 +377,26 @@ func TestContainerWithNameOfConnection(t *testing.T) {
 	}
 }
 
+// The image of a container that graft was killed after making can be rebuilt and removed before the next connect.
+func TestContainerWithNameOfConnectionWithoutImage(t *testing.T) {
+	const wantErr = "the image of the container 'box' is gone, so graft can't tell whether it made that container"
+
+	requests := serveDockerEngine(t, map[string]string{
+		"POST /containers/create":  "409 name in use",
+		"GET /containers/box/json": `{"Id": "abc123", "Image": "gone", "Config": {"Labels": {"graft.creation": "ours"}}}`,
+	})
+	srv, _ := newTestContainerServer(t, "docker:///?containerName=box&creation=ours&imageTag=some-image")
+	conn := srv.registerSavedConnections(t.Context())[0]
+
+	err := srv.connMgr.Connect(t.Context(), conn.conn, conn.destURL, "")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, wantErr)
+
+	test.That(t, srv.connMgr.Remove(t.Context(), "box"), test.ShouldBeNil)
+	test.That(t, slices.Contains(requests(), "POST /containers/abc123/start"), test.ShouldBeFalse)
+	test.That(t, slices.Contains(requests(), "DELETE /containers/abc123"), test.ShouldBeFalse)
+}
+
 // Whatever graft knows about a container when it is killed has to be saved before the container exists.
 func TestUnfinishedContainerConnection(t *testing.T) {
 	const (

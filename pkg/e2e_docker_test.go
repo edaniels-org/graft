@@ -30,7 +30,6 @@ import (
 )
 
 const (
-	e2eImageName     = "graft-e2e-test"
 	e2eContainerUser = "testuser"
 )
 
@@ -460,18 +459,21 @@ var (
 	sharedE2EEnvOnce sync.Once
 	errSharedE2EEnv  error
 
-	// e2eRunID is in the name of every container of this test process.
+	// e2eRunID is in the name of every container and image of this test process.
 	e2eRunID = strings.ToLower(rand.Text())
-	// e2eCleanerStdin stays open until this process ends, see removeContainersAfterExit.
+	// e2eImageName is not shared, since Docker drops an image once another build gets its name, also if a container uses it.
+	e2eImageName = "graft-e2e-test:" + e2eRunID
+	// e2eCleanerStdin stays open until this process ends, see cleanUpDockerAfterExit.
 	e2eCleanerStdin io.Closer
 )
 
-// removeContainersAfterExit starts a program that removes the containers of this process once it ends, also if that is
-// by an interrupt, a kill or a test timeout, when no test cleans up. Its stdin ends with this process. It looks more than
-// once because a container that was asked for before that can appear after it.
-func removeContainersAfterExit() error {
+// cleanUpDockerAfterExit starts a program that removes the containers and the image of this process once it ends, also if
+// that is by an interrupt, a kill or a test timeout, when no test cleans up. Its stdin ends with this process. It looks more
+// than once because one that was asked for before that can appear after it.
+func cleanUpDockerAfterExit() error {
 	cleaner := exec.CommandContext(context.Background(), "sh", "-c",
-		`cat; for i in 1 2 3; do docker ps -aq --filter "name=$0" | xargs -r docker rm -f -v; sleep 2; done`, e2eRunID)
+		`cat; for i in 1 2 3; do docker ps -aq --filter "name=$0" | xargs -r docker rm -f -v; docker rmi -f "$1"; sleep 2; done`,
+		e2eRunID, e2eImageName)
 	// An interrupt from the terminal does not reach another session.
 	cleaner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
@@ -514,7 +516,7 @@ func buildE2EEnv(ctx context.Context) (*e2eDockerEnv, error) {
 		return nil, errors.New("could not determine source file path")
 	}
 
-	if err := removeContainersAfterExit(); err != nil {
+	if err := cleanUpDockerAfterExit(); err != nil {
 		return nil, err
 	}
 
