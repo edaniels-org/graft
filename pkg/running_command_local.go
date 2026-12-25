@@ -575,6 +575,10 @@ func makeShellCommand(shellPath string, cwd string) []string {
 }
 
 // makeCommandWrappedInShell sets up a command to for running a command in a chosen shell starting in a CWD.
+//
+// The command starts on a line of its own. Bash 3.2 replaces itself with the last program only if nothing else is on its
+// line, and newer versions do not always do it after a cd on the same line if there is a DEBUG trap. Otherwise bash stays
+// the parent, dies from a signal that the program handles, and hides its exit status.
 func makeCommandWrappedInShell(
 	shellPath string,
 	cwd string,
@@ -590,7 +594,7 @@ func makeCommandWrappedInShell(
 	}
 
 	if len(cwd) != 0 {
-		wrappedCmd = append(wrappedCmd, fmt.Sprintf("cd %s && ", QuotePathForShell(cwd)))
+		wrappedCmd = append(wrappedCmd, fmt.Sprintf("cd %s || exit\n", QuotePathForShell(cwd)))
 	}
 
 	if withSudo {

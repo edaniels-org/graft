@@ -264,6 +264,7 @@ sleep 1 while 1;
 			}{
 				{"killed half-way", "server 0; echo second", []string{SignalTerminate}, "", 143},
 				{"program with a status of its own", "server 42; echo second", []string{SignalTerminate}, "", 143},
+				{"last program", "server 42", []string{SignalTerminate}, "", 42},
 				{"program that ends from SIGINT", "sh -c 'echo up >&2; exec sleep 300'; echo second", []string{SignalInterrupt}, "", 130},
 				{"waiting builtin", "echo up >&2; read line", []string{SignalTerminate}, "", 143},
 				{"background program", "server 0 & wait", []string{SignalTerminate}, "", 143},
@@ -285,7 +286,7 @@ sleep 1 while 1;
 
 				t.Run(fmt.Sprintf("%s hook=%t %s", shellPath, hook != "", tc.name), func(t *testing.T) {
 					cmd, err := ExecuteLocalCommand(t.Context(),
-						makeCommandWrappedInShell(shellPath, "", tc.script, nil, false, hook), false, true, true)
+						makeCommandWrappedInShell(shellPath, "/", tc.script, nil, false, hook), false, true, true)
 					test.That(t, err, test.ShouldBeNil)
 					t.Cleanup(cmd.Release)
 
@@ -370,11 +371,7 @@ func TestSignalWhileMiseHookRuns(t *testing.T) {
 
 // The kernel tells only the daemon's own child that the daemon died, so that has to be the command.
 func TestBashReplacesItselfWithCommand(t *testing.T) {
-	for _, shellPath := range findShellPaths(t, "bash") {
-		if exec.CommandContext(t.Context(), shellPath, "-c", "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))").Run() != nil {
-			t.Skip("bash before 4.4 stays the parent of the command")
-		}
-
+	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash"), "/bin/bash")) {
 		cmd, err := ExecuteLocalCommand(t.Context(),
 			makeCommandWrappedInShell(shellPath, "/", "sh -c 'echo $$'", nil, false, ""), false, true, true)
 		test.That(t, err, test.ShouldBeNil)
