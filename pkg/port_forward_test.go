@@ -890,6 +890,26 @@ func TestAddExplicitPortForwardConflict(t *testing.T) {
 	test.That(t, daemon.IsExplicitPortForward("tcp", 9999), test.ShouldBeFalse)
 }
 
+func TestAddPortForwardWhileItIsForwardedAutomatically(t *testing.T) {
+	port := freePort(t)
+
+	for range 200 {
+		daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
+
+		var reconciling sync.WaitGroup
+
+		reconciling.Go(func() {
+			daemon.reconcilePortForwards(t.Context(), []*graftv1.PortInfo{{Port: port, Host: "127.0.0.1", Protocol: ProtocolTCP}})
+		})
+
+		err := daemon.AddExplicitPortForward(t.Context(), PortForwardSpec{RemotePort: port, LocalPort: port, Protocol: ProtocolTCP})
+
+		reconciling.Wait()
+		test.That(t, daemon.Close(), test.ShouldBeNil)
+		test.That(t, err, test.ShouldBeNil)
+	}
+}
+
 // listenFreePort binds a TCP listener on a random free port and returns it.
 func listenFreePort(t *testing.T) (net.Listener, uint32) {
 	t.Helper()

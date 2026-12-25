@@ -120,8 +120,12 @@ func TestDisconnectStopsForwardsToSharedHost(t *testing.T) {
 		ports = append(ports, fmt.Sprintf("%d:%d", freePort(t), remotePort))
 	}
 
-	srv.rootConfig.Connections[0].Ports = ports
-	srv.rootConfig.Connections[1].Ports = []string{ports[0] + "/tcp"}
+	// The other one has a third remote port already, so the first can not have it on another local port.
+	third := PortForwardSpec{RemotePort: 1003, LocalPort: freePort(t), Protocol: ProtocolTCP}
+	test.That(t, daemon.AddExplicitPortForward(t.Context(), third), test.ShouldBeNil)
+
+	srv.rootConfig.Connections[0].Ports = slices.Concat(ports, []string{fmt.Sprintf("%d:1003", freePort(t))})
+	srv.rootConfig.Connections[1].Ports = []string{ports[0] + "/tcp", third.String()}
 	srv.reconcileConnections(t.Context())
 	test.That(t, daemon.IsExplicitPortForward("tcp", 1002), test.ShouldBeTrue)
 
@@ -132,6 +136,7 @@ func TestDisconnectStopsForwardsToSharedHost(t *testing.T) {
 	test.That(t, disconnect(t.Context(), srv, "dev"), test.ShouldBeNil)
 	test.That(t, forward.Err(), test.ShouldNotBeNil)
 	test.That(t, daemon.IsExplicitPortForward("tcp", 1001), test.ShouldBeTrue)
+	test.That(t, daemon.IsExplicitPortForward("tcp", 1003), test.ShouldBeTrue)
 	test.That(t, daemon.IsExplicitPortForward("tcp", 1002), test.ShouldBeFalse)
 
 	// The reconcile loop had its config before the disconnect, and gets to the forwards only now.
