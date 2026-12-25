@@ -39,10 +39,12 @@ const (
 	minKeepRetryInterval = 5 * time.Second
 	// keepRetryFactor is how many times longer it waits than the copy took, since a large file can fail each time.
 	keepRetryFactor = 10
-	// maxNotKeptWarnings is how many of these files graft sync names.
-	maxNotKeptWarnings = 5
-	// notKeptProblem is the start of the problem of a change that is not made for such a file.
-	notKeptProblem = "not synced, because the version that it replaces can not be kept"
+	// maxNotSyncedWarnings is how many files that are left out graft sync names.
+	maxNotSyncedWarnings = 5
+	// notSyncedProblem is the start of the problem of a change that graft leaves out.
+	notSyncedProblem = "not synced"
+	// notKeptProblem is the start of the problem of a change that is not made for a file that can not be kept.
+	notKeptProblem = notSyncedProblem + ", because the version that it replaces can not be kept"
 )
 
 // replacedFilesFolderPattern matches the names of the folders that keepingSyncEndpoint makes. A copy that is not
@@ -132,13 +134,7 @@ func (e *keepingSyncEndpoint) Transition(
 	})
 
 	for i, change := range transitions {
-		results[i] = e.ancestor
-
-		if change.GetPath() != "" {
-			for name := range strings.SplitSeq(change.GetPath(), "/") {
-				results[i] = results[i].GetContents()[name]
-			}
-		}
+		results[i] = entryAt(e.ancestor, change.GetPath())
 
 		filesOf[i] = map[string]*core.Entry{}
 		e.collectReplaced(filesOf[i], change.GetPath(), change.GetOld(), change.GetNew(), results[i])
@@ -179,9 +175,24 @@ func (e *keepingSyncEndpoint) Transition(
 	}
 
 	problems = append(problems, madeProblems...)
-	e.unfinished = len(problems) > 0 || missingFiles
+	e.unfinished = missingFiles || slices.ContainsFunc(problems, func(problem *core.Problem) bool {
+		return !strings.HasPrefix(problem.GetError(), projectFileProblem) // stays until the user does something
+	})
 
 	return results, problems, missingFiles, nil
+}
+
+// entryAt returns what root has at a path, or nil.
+func entryAt(root *core.Entry, path string) *core.Entry {
+	if path == "" {
+		return root
+	}
+
+	for name := range strings.SplitSeq(path, "/") {
+		root = root.GetContents()[name]
+	}
+
+	return root
 }
 
 // collectReplaced adds the files and links of before, by path, that have to be kept when after takes its place.
@@ -190,7 +201,7 @@ func (e *keepingSyncEndpoint) collectReplaced(files map[string]*core.Entry, path
 		e.collectReplaced(files, filepath.Join(path, name), entry, after.GetContents()[name], ancestor.GetContents()[name])
 	}
 
-	if before.GetKind() == core.EntryKind_Directory || sameContent(before, after) {
+	if before.GetKind() == core.EntryKind_Directory || sameContent(before, after) || e.isLocal && isProjectFile(path) {
 		return
 	}
 
@@ -423,7 +434,7 @@ func describeReplacedFiles(folder, connName, fromLocal, toRemote string) string 
 }
 
 // replacedFilesWarnings waits until the sync of a local directory has run a whole cycle, and returns what the user should
-// know about replaced files and those that can not be kept. It waits up to firstCycleTimeout, since the first files can
+// know about replaced files and those that are left out. It waits up to firstCycleTimeout, since the first files can
 // take long to transfer.
 func (conn *Connection) replacedFilesWarnings(
 	ctx context.Context, syncManager *synchronization.Manager, fromLocal, folder string,
@@ -456,7 +467,7 @@ func (conn *Connection) replacedFilesWarnings(
 		}
 	}
 
-	var warnings, notKept []string
+	var warnings, notSynced []string
 
 	if replaced := describeReplacedFiles(folder, conn.Name(), fromLocal, intent.ToRemote); replaced != "" {
 		warnings = append(warnings, replaced)
@@ -464,17 +475,17 @@ func (conn *Connection) replacedFilesWarnings(
 
 	for _, state := range states {
 		for _, problem := range slices.Concat(state.GetAlphaState().GetTransitionProblems(), state.GetBetaState().GetTransitionProblems()) {
-			if strings.HasPrefix(problem.GetError(), notKeptProblem) {
-				notKept = append(notKept, PrintableLine(problem.GetPath()+" is "+problem.GetError()))
+			if strings.HasPrefix(problem.GetError(), notSyncedProblem) {
+				notSynced = append(notSynced, PrintableLine(problem.GetPath()+" is "+problem.GetError()))
 			}
 		}
 	}
 
-	if hidden := len(notKept) - maxNotKeptWarnings; hidden > 0 {
-		notKept = append(notKept[:maxNotKeptWarnings], fmt.Sprintf("%d more files are not synced, see graft status", hidden))
+	if hidden := len(notSynced) - maxNotSyncedWarnings; hidden > 0 {
+		notSynced = append(notSynced[:maxNotSyncedWarnings], fmt.Sprintf("%d more files are not synced, see graft status", hidden))
 	}
 
-	return append(warnings, notKept...)
+	return append(warnings, notSynced...)
 }
 
 // localSyncProtocolHandler connects the local side of sync sessions.
@@ -492,6 +503,7 @@ func (handler *localSyncProtocolHandler) Connect(
 		return nil, errors.Wrap(err)
 	}
 
+	endpoint = &projectFilesSyncEndpoint{Endpoint: endpoint}
 	keeping := newKeepingSyncEndpoint(endpoint, handler.replacedFilesDir, replacedLocalFiles(address.GetPath()), version, configuration)
 	keeping.isLocal = true
 
