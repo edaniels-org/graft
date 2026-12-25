@@ -126,9 +126,35 @@ func newCaptureCommand(ctx context.Context, name string, args ...string) *exec.C
 // Tests may replace this to stub the subshell.
 var refreshPATHShellRunner = defaultRefreshPATHShellRunner
 
+// endsWithDaemon is a script that runs its arguments, with the SHLVL in $0. It kills all that they started if the pipe at
+// descriptor 3, which the daemon holds open, closes before they end. Nobody else would end a startup file that hangs without
+// the daemon, such as an exit hook of an interactive zsh that runs because nobody reads what the zsh prints.
+const endsWithDaemon = `{ command read -r _; command kill -9 0; } <&3 >/dev/null 2>&1 &
+export SHLVL="$0"
+"$@" 3<&-
+status=$?
+command kill $!
+wait $!
+exit $status`
+
 func defaultRefreshPATHShellRunner(ctx context.Context, shell string, args ...string) ([]byte, error) {
-	cmd := newCaptureCommand(ctx, shell, args...)
+	level := cmp.Or(os.Getenv("SHLVL"), "0")
+	cmd := newCaptureCommand(ctx, defaultShellPath, append([]string{"-c", endsWithDaemon, level, shell}, args...)...)
 	cmd.Stderr = io.Discard
+
+	// Another sh can drop the functions that bash exports. As its name stays sh, bash runs no startup file for the script.
+	if path, err := exec.LookPath(shell); err == nil && strings.HasSuffix(path, "/bash") {
+		cmd.Path = path
+	}
+
+	ended, daemon, err := os.Pipe()
+	if err != nil {
+		return nil, errors.Wrap(err)
+	}
+	defer ended.Close()
+	defer daemon.Close()
+
+	cmd.ExtraFiles = []*os.File{ended}
 
 	out, err := cmd.Output()
 	if err != nil {
@@ -208,9 +234,7 @@ func refreshPATHFromShellInit() {
 		return
 	}
 
-	// If the daemon ends meanwhile, printing would send SIGPIPE. An interactive zsh then runs its exit hooks in the signal
-	// handler, and a command substitution in one of them hangs forever.
-	script := fmt.Sprintf("%strap '' PIPE; printf '%%s\\n' '%s'; printenv PATH; printf '%%s\\n' '%s'",
+	script := fmt.Sprintf("%sprintf '%%s\\n' '%s'; printenv PATH; printf '%%s\\n' '%s'",
 		sourceProfile, freshPATHStartMarker, freshPATHEndMarker)
 
 	ctx, cancel := context.WithTimeout(context.Background(), freshPATHCaptureTimeout)
