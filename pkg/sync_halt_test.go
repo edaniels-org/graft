@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mutagen-io/mutagen/pkg/selection"
 	"github.com/mutagen-io/mutagen/pkg/synchronization"
@@ -305,6 +306,114 @@ func TestSyncGoesOnAfterFailedResume(t *testing.T) {
 	down.Store(true)
 	test.That(t, st.sync(t, true), test.ShouldNotBeNil)
 	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
+}
+
+// The host changes right after graft sync has set a new sync up, and before that is saved.
+func TestSyncIsSavedIfHostChangesMeanwhile(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	intent := SynchronizationIntent{FromLocal: t.TempDir(), ToRemote: st.remoteDir + " 2", DefaultFileMode: "600"}
+	_, err = conn.EstablishSynchronization(t.Context(), intent, st.srv.synchronizationManager)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, conn.discardSyncHistory(t.Context(), st.srv.synchronizationManager), test.ShouldBeNil)
+
+	test.That(t, st.srv.UpdateSynchronization(conn, intent.FromLocal), test.ShouldBeNil)
+	test.That(t, st.srv.rootConfig.Connections[0].Synchronizations, test.ShouldContain, intent.AsConfig())
+	test.That(t, errors.Is(conn.checkSyncRuns(t.Context(), st.srv.synchronizationManager, intent.FromLocal, time.Now(), false),
+		errSyncStartsAgain), test.ShouldBeTrue)
+
+	writeFiles(t, intent.FromLocal, map[string]string{"b": "1"})
+	st.srv.reconcileConnections(t.Context())
+	test.That(t, waitFor(t, func() bool { return readFiles(t, intent.ToRemote)["b"] == "1" }), test.ShouldBeNil)
+}
+
+// A setup of the same sync failed while graft sync waited to restart it. A disconnect would not pause the session.
+func TestForgottenSyncIsNotRestarted(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	conn.forgetSync(st.localDir)
+	test.That(t, conn.savedSyncs, test.ShouldHaveLength, 1)
+	st.srv.reconcileConnections(t.Context())
+	conn.forgetSync(st.localDir)
+	test.That(t, conn.savedSyncs, test.ShouldHaveLength, 1)
+
+	err = conn.restartSync(t.Context(), st.srv.synchronizationManager, st.onlySession(t), st.localDir, false)
+	test.That(t, errors.Is(err, errSyncStartsAgain), test.ShouldBeTrue)
+	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeTrue)
+}
+
+// The request of graft sync ends as soon as the sync runs, and with it its context.
+func TestRestartedSyncOutlivesItsRequest(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	handler, ok := synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)].(*mutagenSyncProtocolHandler)
+	test.That(t, ok, test.ShouldBeTrue)
+
+	var connects atomic.Int32
+
+	resolveConn := handler.resolveConn
+	handler.resolveConn = func(name string) (*grpc.ClientConn, error) {
+		connects.Add(1)
+
+		return resolveConn(name)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	test.That(t, conn.restartSync(ctx, st.srv.synchronizationManager, st.onlySession(t), st.localDir, false), test.ShouldBeNil)
+	cancel()
+
+	writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+	st.waitForFiles(t, map[string]string{"a": "2"})
+	test.That(t, connects.Load(), test.ShouldEqual, 1)
+}
+
+// An attempt to connect has a limit, also while a sync that hangs is being set up.
+func TestNewHostDoesNotWaitForeverForSync(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	conn.syncMu.Lock()
+	defer conn.syncMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+
+	test.That(t, errors.Is(conn.discardSyncHistory(ctx, st.srv.synchronizationManager), context.DeadlineExceeded), test.ShouldBeTrue)
+}
+
+// The check for left-over sessions runs before graft sync has saved a new sync.
+func TestNewSyncIsNoOrphan(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	saved := st.srv.rootConfig.Connections[0].Synchronizations
+	st.srv.rootConfig.Connections[0].Synchronizations = nil
+
+	st.srv.reapOrphanSyncs(t.Context())
+	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldHaveLength, 1)
+
+	// The connection does not know the session until it is set up.
+	conn.forgetSync(st.localDir)
+	conn.syncMu.Lock()
+	st.srv.reapOrphanSyncs(t.Context())
+	conn.syncMu.Unlock()
+	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldHaveLength, 1)
+
+	st.srv.rootConfig.Connections[0].Synchronizations = saved
+	st.srv.reapOrphanSyncs(t.Context())
+	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldHaveLength, 1)
+
+	st.srv.rootConfig.Connections[0].Synchronizations = nil
+	st.srv.reapOrphanSyncs(t.Context())
+	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldBeEmpty)
 }
 
 func TestSyncOfKilledDaemonWaitsForItsHost(t *testing.T) {

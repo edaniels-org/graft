@@ -62,6 +62,17 @@ type activeSync struct {
 	syncInclude []string
 }
 
+func (s activeSync) intent(fromLocal string) SynchronizationIntent {
+	return SynchronizationIntent{
+		FromLocal:            fromLocal,
+		ToRemote:             s.destination,
+		SyncGit:              s.syncGit,
+		SyncInclude:          s.syncInclude,
+		DefaultFileMode:      s.defaultFileMode,
+		DefaultDirectoryMode: s.defaultDirectoryMode,
+	}
+}
+
 // inheritModesInto fills an intent's empty modes from the active sync's
 // recorded modes, and empty includes too. Empty means "no opinion": a bare graft sync (or a .git
 // replica flip) must not reset modes configured elsewhere.
@@ -102,7 +113,7 @@ type Connection struct {
 	// including slow local file reads and remote I/O. It is taken before mu,
 	// and mu itself is only held briefly, so readers (status, cwd matching)
 	// never wait behind sync I/O.
-	syncMu sync.Mutex
+	syncMu contextMutex
 
 	// closing ends when the connection starts to close, at the latest in Close.
 	closing context.Context //nolint:containedctx // self-owned
@@ -130,6 +141,7 @@ func newConnection(daemon *remoteDaemon, name, localRoot, remoteRoot string, bac
 		localRoot:        localRoot,
 		remoteRoot:       remoteRoot,
 		background:       background,
+		syncMu:           newContextMutex(),
 		synchronizations: map[string]activeSync{},
 	}
 	conn.daemon.Store(daemon)
@@ -626,18 +638,28 @@ func (conn *Connection) Synchronizations() []SynchronizationIntent {
 	defer conn.mu.Unlock()
 
 	syncs := make([]SynchronizationIntent, 0, len(conn.synchronizations))
-	for from, to := range conn.synchronizations {
-		syncs = append(syncs, SynchronizationIntent{
-			FromLocal:            from,
-			ToRemote:             to.destination,
-			SyncGit:              to.syncGit,
-			SyncInclude:          to.syncInclude,
-			DefaultFileMode:      to.defaultFileMode,
-			DefaultDirectoryMode: to.defaultDirectoryMode,
-		})
+	for from, active := range conn.synchronizations {
+		syncs = append(syncs, active.intent(from))
 	}
 
 	return syncs
+}
+
+// syncOf returns the synchronization of a local directory, also if forgetSync ended it and it is not set up again yet.
+func (conn *Connection) syncOf(fromLocal string) (SynchronizationIntentConfig, bool) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	if active, ok := conn.synchronizations[fromLocal]; ok {
+		return active.intent(fromLocal).AsConfig(), true
+	}
+
+	idx := slices.IndexFunc(conn.savedSyncs, func(saved SynchronizationIntentConfig) bool { return saved.FromLocal == fromLocal })
+	if idx < 0 {
+		return SynchronizationIntentConfig{}, false
+	}
+
+	return conn.savedSyncs[idx], true
 }
 
 // EstablishSynchronization sets up bidi file sync. Idempotent: if a sync with the
@@ -658,15 +680,16 @@ func (conn *Connection) EstablishSynchronization(
 		return nil, err
 	}
 
-	// syncMu, not mu, is held across the I/O below; syncMu makes this the only
-	// writer of synchronizations (Close aside), so the snapshot stays current.
-	conn.syncMu.Lock()
-	defer conn.syncMu.Unlock()
-
-	// A sync that is established goes on using this context, so it must not end here.
-	ctx, release := contextUntil(ctx, conn.closing)
+	ctx, release, keep := conn.syncContext(ctx)
 
 	defer func() { release() }()
+
+	// syncMu, not mu, is held across the I/O below; syncMu makes this the only
+	// writer of synchronizations (Close aside), so the snapshot stays current.
+	if err := conn.syncMu.LockContext(ctx); err != nil {
+		return nil, err
+	}
+	defer conn.syncMu.Unlock()
 
 	localRoot, synchronizations := conn.syncSnapshot()
 
@@ -726,9 +749,13 @@ func (conn *Connection) EstablishSynchronization(
 				return nil, nil
 			}
 
-			release = func() {}
+			if flipErr := conn.applyGitReplicaFlip(ctx, syncManager, syncIntent, existing); flipErr != nil {
+				return nil, flipErr
+			}
 
-			return nil, conn.applyGitReplicaFlip(ctx, syncManager, syncIntent, existing)
+			release = keep
+
+			return nil, nil
 		}
 
 		// Explicit mode or syncInclude changes fall through: establishSession
@@ -791,8 +818,19 @@ func (conn *Connection) EstablishSynchronization(
 		existing.gitCloseFunc()
 	}
 
-	release = func() {}
+	release = keep
 
+	return shadowed, conn.recordNewSync(ctx, syncManager, syncIntent, sessionID)
+}
+
+// recordNewSync records a sync whose primary session is established, and
+// establishes its .git replica if it has one.
+func (conn *Connection) recordNewSync(
+	ctx context.Context,
+	syncManager *synchronization.Manager,
+	syncIntent SynchronizationIntent,
+	sessionID string,
+) error {
 	// Record the primary session before attempting the replica so a replica
 	// failure cannot leave the entry pointing at a terminated prior session;
 	// the reconcile loop heals the missing replica via applyGitReplicaFlip.
@@ -803,25 +841,32 @@ func (conn *Connection) EstablishSynchronization(
 		defaultDirectoryMode: syncIntent.DefaultDirectoryMode,
 		syncInclude:          syncIntent.SyncInclude,
 	}
-	if recordErr := conn.recordSync(syncIntent.FromLocal, entry); recordErr != nil {
-		return nil, recordErr
+	if err := conn.recordSync(syncIntent.FromLocal, entry); err != nil || !syncIntent.SyncGit {
+		return err
 	}
 
-	if syncIntent.SyncGit {
-		gitCloseFunc, gitErr := conn.establishGitReplica(ctx, syncManager, syncIntent)
-		if gitErr != nil {
-			return nil, gitErr
-		}
-
-		entry.syncGit = true
-		entry.gitCloseFunc = gitCloseFunc
-
-		if recordErr := conn.recordSync(syncIntent.FromLocal, entry); recordErr != nil {
-			return nil, recordErr
-		}
+	gitCloseFunc, err := conn.establishGitReplica(ctx, syncManager, syncIntent)
+	if err != nil {
+		return err
 	}
 
-	return shadowed, nil
+	entry.syncGit = true
+	entry.gitCloseFunc = gitCloseFunc
+
+	return conn.recordSync(syncIntent.FromLocal, entry)
+}
+
+// syncContext returns a context for connecting a sync, which goes on using it, and two funcs of which one has to be called.
+// The first ends the context. The second makes it last until the connection closes, and no longer end with ctx, which can
+// be that of a request.
+func (conn *Connection) syncContext(ctx context.Context) (context.Context, func(), func()) {
+	syncCtx, end := contextUntil(context.WithoutCancel(ctx), conn.closing)
+	unfollow := context.AfterFunc(ctx, end)
+
+	return syncCtx, func() {
+		unfollow()
+		end()
+	}, func() { unfollow() }
 }
 
 // applyGitReplicaFlip handles an intent whose endpoints match an active sync
@@ -906,7 +951,9 @@ func (conn *Connection) forgetSync(fromLocal string) {
 
 	if ok {
 		// commands still have to know where the directory is
-		conn.savedSyncs = append(conn.savedSyncs, SynchronizationIntentConfig{FromLocal: fromLocal, ToRemote: active.destination})
+		conn.savedSyncs = append(slices.DeleteFunc(conn.savedSyncs, func(saved SynchronizationIntentConfig) bool {
+			return saved.FromLocal == fromLocal
+		}), active.intent(fromLocal).AsConfig())
 		delete(conn.synchronizations, fromLocal)
 	}
 
@@ -1245,7 +1292,9 @@ func remoteConnToGRPCClientConn(remoteConn net.Conn) (*grpc.ClientConn, error) {
 // It waits for a sync that is being set up, which would else be recorded with a
 // session that is gone.
 func (conn *Connection) discardSyncHistory(ctx context.Context, syncManager *synchronization.Manager) error {
-	conn.syncMu.Lock()
+	if err := conn.syncMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer conn.syncMu.Unlock()
 
 	conn.mu.Lock()

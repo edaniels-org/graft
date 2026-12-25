@@ -76,7 +76,12 @@ func (conn *Connection) checkSyncRuns(
 	ctx context.Context, syncManager *synchronization.Manager, fromLocal string, began time.Time, discardHistory bool,
 ) error {
 	_, synchronizations := conn.syncSnapshot()
-	active := synchronizations[fromLocal]
+
+	active, ok := synchronizations[fromLocal]
+	if !ok {
+		return errors.Wrap(errSyncStartsAgain)
+	}
+
 	intent := SynchronizationIntent{FromLocal: fromLocal, ToRemote: active.destination, SyncGit: active.syncGit}
 	names := []string{syncSessionName(conn.Name(), intent), syncSessionName(conn.Name(), gitReplicaIntent(intent))}
 
@@ -93,7 +98,7 @@ func (conn *Connection) checkSyncRuns(
 
 		restart := discardHistory || haltReason(state) != "" || scanFails(state)
 		if restart {
-			if err := conn.restartSync(ctx, syncManager, session, discardHistory); err != nil {
+			if err := conn.restartSync(ctx, syncManager, session, fromLocal, discardHistory); err != nil {
 				return err
 			}
 		} else if session.GetCreationTime().AsTime().After(began) {
@@ -108,17 +113,26 @@ func (conn *Connection) checkSyncRuns(
 	return nil
 }
 
-// restartSync makes a session scan both sides anew, and before that makes it forget its history if discardHistory is
-// set.
+var errSyncStartsAgain = errors.NewBare("the sync has ended, and graft sets it up again: run graft sync again")
+
+// restartSync makes a session of the sync of a local directory scan both sides anew, and before that makes it forget its
+// history if discardHistory is set.
 func (conn *Connection) restartSync(
-	ctx context.Context, syncManager *synchronization.Manager, session *synchronization.Session, discardHistory bool,
+	ctx context.Context, syncManager *synchronization.Manager, session *synchronization.Session, fromLocal string, discardHistory bool,
 ) error {
-	conn.syncMu.Lock()
+	if err := conn.syncMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer conn.syncMu.Unlock()
 
 	// Another connection can have the name by now, and the session would use that one.
 	if conn.closing.Err() != nil {
 		return errors.Wrap(context.Cause(conn.closing))
+	}
+
+	// Nothing would pause the session again if the sync is not active any more.
+	if _, synchronizations := conn.syncSnapshot(); synchronizations[fromLocal].closeFunc == nil {
+		return errors.Wrap(errSyncStartsAgain)
 	}
 
 	selected := &selection.Selection{Specifications: []string{session.GetIdentifier()}}
@@ -134,7 +148,7 @@ func (conn *Connection) restartSync(
 		}
 	}
 
-	ctx, release := contextUntil(ctx, conn.closing)
+	ctx, release, keep := conn.syncContext(ctx)
 	if err := syncManager.Resume(ctx, selected, ""); err != nil {
 		// mutagen retries, and closing the connection pauses the session
 		release()
@@ -142,7 +156,9 @@ func (conn *Connection) restartSync(
 		return errors.WrapPrefix(err, "error resuming sync")
 	}
 
-	return nil // the sync goes on using the context
+	keep()
+
+	return nil
 }
 
 // waitForSyncStart waits until a session has compared both sides, or can not do so now. It returns an error if the
