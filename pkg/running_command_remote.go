@@ -495,7 +495,7 @@ func (rc *RemoteRunningCommand) resumeStdin(attached *graftv1.CommandAttached) b
 				// It would wait for the rest of its input.
 				rc.onDeliberateDetach()
 
-				state = "was ended"
+				state = "is being ended"
 			}
 
 			rc.stdinErr = errors.Errorf("the connection to %s broke, and its graft daemon can not tell how much of the input "+
@@ -574,7 +574,7 @@ func (rc *RemoteRunningCommand) process() {
 		case *graftv1.RunCommandResponse_StdinAck:
 			// The first ones can be for the input of a client before this one.
 			if offset := data.StdinAck.GetOffset(); offset > rc.stdinBase {
-				rc.stdin.discard(offset - rc.stdinBase)
+				rc.stdin.discard(min(offset-rc.stdinBase, rc.stdin.EndOffset()))
 			}
 		case *graftv1.RunCommandResponse_ExitStatus:
 			rc.ended = true

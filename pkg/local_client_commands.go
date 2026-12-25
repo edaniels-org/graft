@@ -1172,12 +1172,8 @@ func (h *RunCommandGRPCClientHandler) Handle(ctx context.Context) (int, error) {
 		syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2)
 
 	// The CLI ends ctx on the first SIGINT or SIGTERM, which can come before the command has started.
-	if early := context.Cause(ctx); early != nil && len(sigForwardChan) == 0 {
-		if strings.HasPrefix(early.Error(), syscall.SIGTERM.String()) {
-			sigForwardChan <- syscall.SIGTERM
-		} else {
-			sigForwardChan <- syscall.SIGINT
-		}
+	if ctx.Err() != nil && len(sigForwardChan) == 0 {
+		sigForwardChan <- interruptSignal(ctx)
 	}
 
 	go forwardSignalsToCommand(ctx, h.signalCommand, sigForwardChan, terminated)
@@ -1524,10 +1520,24 @@ func (client *LocalClient) runCommand(
 // interruptedOr returns the exit code of a command that the user gave up on before it started, or err if ctx has not ended.
 func interruptedOr(ctx context.Context, err error) (int, error) {
 	if ctx.Err() != nil {
-		return 130, nil //nolint:mnd,nilerr // conventional 128+SIGINT
+		return InterruptedExitCode(ctx), nil //nolint:nilerr // the exit code says it
 	}
 
 	return 0, err
+}
+
+// interruptSignal returns the signal that ended the context of the CLI.
+func interruptSignal(ctx context.Context) syscall.Signal {
+	if strings.HasPrefix(context.Cause(ctx).Error(), syscall.SIGTERM.String()) {
+		return syscall.SIGTERM
+	}
+
+	return syscall.SIGINT
+}
+
+// InterruptedExitCode returns the exit code of a CLI whose context a signal ended, as a shell has it.
+func InterruptedExitCode(ctx context.Context) int {
+	return 128 + int(interruptSignal(ctx)) //nolint:mnd // conventional
 }
 
 // reportDetached prints the id of a command that was started detached, and says so if it did not get its name.
