@@ -290,7 +290,7 @@ shell rc file. The script:
 
 - Sets `GRAFT_SESSION` to the shell PID
 - Adds the shimmed-commands directory to `PATH`
-- Aliases `gr` to `graft` for interactive use
+- Aliases `gr` to `graft` for interactive use, unless `gr` is something else
 - Installs preexec/precmd hooks that report CWD changes to the daemon
 - Adds the connection name to `PS1` when one is active
 

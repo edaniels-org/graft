@@ -73,6 +73,7 @@ func TestActivateZsh(t *testing.T) {
 	script := fmt.Sprintf(`
 autoload -Uz compinit && compinit -u
 eval "$(%s activate zsh)"
+_graft_precmd
 
 # gr must be an alias for graft
 [[ "$(whence -w gr)" == "gr: alias" ]] || { echo "FAIL: gr is not an alias: $(whence -w gr)"; exit 1; }
@@ -108,8 +109,8 @@ eval "$(%s activate bash)"
 alias gr &>/dev/null || { echo "FAIL: gr alias not defined"; exit 1; }
 
 # completions must be registered for both graft and gr
-complete -p graft 2>/dev/null | grep -q __start_graft || { echo "FAIL: graft completion not registered"; exit 2; }
-complete -p gr 2>/dev/null | grep -q __start_graft || { echo "FAIL: gr completion not registered"; exit 3; }
+complete -p graft 2>/dev/null | grep -q _graft_complete || { echo "FAIL: graft completion not registered"; exit 2; }
+complete -p gr 2>/dev/null | grep -q _graft_complete || { echo "FAIL: gr completion not registered"; exit 3; }
 `, testGraftBinary)
 
 	cmd := exec.CommandContext(context.Background(), "bash", "--norc", "--noprofile", "-c", script)
@@ -317,6 +318,11 @@ func activateFakeGraft(t *testing.T, shell, home string) string {
 	test.That(t, os.MkdirAll(filepath.Join(home, "project"), 0o755), test.ShouldBeNil)
 	test.That(t, os.MkdirAll(binDir, 0o755), test.ShouldBeNil)
 
+	// The shell calls graft only if the socket of a daemon exists.
+	localDir := filepath.Join(home, "state", "graft", "local")
+	test.That(t, os.MkdirAll(localDir, 0o700), test.ShouldBeNil)
+	test.That(t, os.WriteFile(filepath.Join(localDir, "graftd.sock"), nil, 0o600), test.ShouldBeNil)
+
 	for name, content := range map[string]string{
 		"tool": "echo local",
 		"sudo": "echo real sudo",
@@ -379,6 +385,9 @@ func TestActivatedShellUsesShimsOfNewDirectoryAtOnce(t *testing.T) {
 
 			output := runActivatedShell(t, shell, home, activate+"\ntool; cd project && tool; cd .. && tool")
 			test.That(t, output, test.ShouldEqual, "local\nremote\nlocal\n")
+
+			output = runActivatedShell(t, shell, home, "cd project\n"+activate+"; tool")
+			test.That(t, output, test.ShouldEqual, "remote\n")
 		})
 	}
 }
@@ -395,7 +404,9 @@ cd project && tool
 $INNER_SHELL -c '`+activate+`
 cd .. && tool; printenv _GC_LOCAL_PATH'
 true`)
-			test.That(t, output, test.ShouldEqual, "remote\nlocal\n"+home+"/bin:"+home+"/bin:"+home+"/bin:/usr/bin:/bin\n")
+			// The startup files of a system can add more to the PATH.
+			test.That(t, output, test.ShouldStartWith, "remote\nlocal\n"+home+"/bin:/usr/bin:/bin")
+			test.That(t, strings.Count(output, home), test.ShouldEqual, 1)
 
 			// The daemon learns from each activation that the folder is in use.
 			markers, err := filepath.Glob(filepath.Join(home, "state/graft/local/sessions/*/activated"))

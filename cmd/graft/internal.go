@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"time"
+
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc/status"
 
 	"github.com/edaniels/graft/errors"
+	graft "github.com/edaniels/graft/pkg"
 )
 
 var reportCwdPID uint64
@@ -15,11 +21,53 @@ var reportCwdCmd = &cobra.Command{
 	Hidden: true,
 	Args:   cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		client, ctx := newClient(cmd.Context(), cmd, args, false)
-		defer client.Close()
+		if err := reportCwd(cmd.Context(), reportCwdPID, args[0]); err != nil {
+			return cliExit(cmd, args, err, 1)
+		}
 
-		return client.UpdateSessionCWD(ctx, reportCwdPID, args[0])
+		return nil
 	},
+}
+
+const (
+	// reportCwdTimeout is how long a prompt waits for a daemon that does not answer.
+	reportCwdTimeout = 500 * time.Millisecond
+	// reportCwdPause is how long the prompts after that one do not wait at all.
+	reportCwdPause = 10 * time.Second
+)
+
+// reportCwd tells the daemon the directory of a session. The file "unanswered" in the folder of the session records
+// when the daemon last did not answer in time.
+func reportCwd(ctx context.Context, pid uint64, cwd string) error {
+	sessionPath, err := graft.SessionPath(pid)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+
+	unanswered := filepath.Join(sessionPath, "unanswered")
+	if info, statErr := os.Stat(unanswered); statErr == nil && time.Since(info.ModTime()) < reportCwdPause {
+		return errors.New("the daemon did not answer a moment ago")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, reportCwdTimeout)
+	defer cancel()
+
+	err = sendCwd(ctx, pid, cwd)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		errors.Unchecked(os.WriteFile(unanswered, []byte("\n"), graft.FilePerms))
+	}
+
+	return err
+}
+
+func sendCwd(ctx context.Context, pid uint64, cwd string) error {
+	client, ctx, err := graft.NewLocalClient(ctx, os.Stdout, os.Stderr, nil, false, logger)
+	if err != nil {
+		return errors.Wrap(err)
+	}
+	defer client.Close()
+
+	return errors.Wrap(client.UpdateSessionCWD(ctx, pid, cwd))
 }
 
 var (
@@ -32,6 +80,7 @@ var (
 var runShimmedArgvCmd = &cobra.Command{
 	Use:    "run-shimmed-argv [flags] [args...]",
 	Short:  "Run a shimmed command with its raw arguments (shim script plumbing)",
+	Args:   cobra.ArbitraryArgs,
 	Hidden: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, ctx := newClient(cmd.Context(), cmd, args, false)

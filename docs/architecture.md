@@ -181,7 +181,9 @@ A session represents an active shell where graft is activated. It is identified 
 4. Saves the original PATH as `_GC_LOCAL_PATH`
 5. Installs shell hooks:
   - **precmd/prompt** - reports the current working directory to the daemon and reads the session's `current_connection` file to set `GRAFT_CONNECTION` for the prompt
-  - **preexec** - extracts inline environment variable assignments for security
+  - **preexec** - extracts the names of inline environment variable assignments, so that `graft run` passes on only those. In bash it is a `DEBUG` trap, which also runs the trap that the shell had before
+
+The hooks run between the user's commands, so they leave `$?`, `$_`, the statuses of a pipeline and the results of the last regular expression as they were. In bash, commands in `PROMPT_COMMAND` see only the last status of a pipeline, and in bash 3.2 so does the rest of a line.
 
 ### Connection selection
 

@@ -35,6 +35,8 @@ Options: `--install-dir <dir>`, `--version <tag>`
 eval "$(graft activate zsh)"
 ```
 
+Put it at the end of the file, so that a prompt or a `DEBUG` trap that the file sets does not replace what graft adds. If something sets your prompt anew each time, as some themes do, put `$GRAFT_CONNECTION` in it yourself.
+
 This lets graft track your working directory so commands like `run`, `shell`, `sync`, and `forward` can automatically detect which connection to use.
 
 **2. Start the daemon:**
@@ -354,7 +356,9 @@ graft env forward remove FOO_API_KEY --to myconn       # stop forwarding a name
 Only the names/patterns are persisted, never values - each `graft run` re-reads
 them from whatever is currently in your shell. The one-off inline form
 (`VAR=val graft run ...`) still works and takes precedence over the persisted
-list when both name the same variable.
+list when both name the same variable. It works for each command of a line that
+you type in a shell with graft activated, but not inside a function, inside a
+script that did not activate graft itself, or in bash inside a subshell.
 
 ## Remote language servers (LSP)
 
