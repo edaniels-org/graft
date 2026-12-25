@@ -1,9 +1,12 @@
 package graft
 
 import (
+	"cmp"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -19,8 +22,8 @@ const (
 
 // parseGitignoreToMutagenIgnores reads dir's .gitignore and converts its
 // patterns into Mutagen-syntax ignore patterns. Returns nil when no
-// .gitignore exists or it cannot be read. Lines that Mutagen refuses and
-// that match no file in git are skipped and logged. Braces hold alternatives
+// .gitignore exists or it cannot be read. Lines that match no file in git,
+// and that Mutagen refuses or reads as another path, are skipped and logged. Braces hold alternatives
 // as in Mutagen, unless they cost too much. Then they are plain characters
 // as in git.
 //
@@ -44,7 +47,8 @@ func parseGitignoreToMutagenIgnores(dir string) []string {
 	}
 
 	// Going through runes replaces invalid UTF-8, which a session can not store.
-	lines := strings.Split(string([]rune(string(rd))), "\n")
+	content := strings.TrimPrefix(string([]rune(string(rd))), "\uFEFF")
+	lines := strings.Split(content, "\n")
 	ignores := make([]string, 0, len(lines))
 
 	var skippedLines []int
@@ -68,7 +72,7 @@ func parseGitignoreToMutagenIgnores(dir string) []string {
 		}
 
 		// Mutagen refuses the whole list for one pattern that is not valid.
-		if mutagenignore.EnsurePatternValid(pattern) != nil {
+		if !gitignorePathIsClean(pattern) || mutagenignore.EnsurePatternValid(pattern) != nil {
 			skippedLines = append(skippedLines, i+1)
 
 			continue
@@ -149,11 +153,51 @@ func escapeGitignorePattern(pattern string) string {
 	return escaped.String()
 }
 
-// trimGitignoreLine returns line without the carriage return, spaces and tabs at its end, and without what follows a
-// NUL. A space or tab that is escaped with a backslash stays.
+// gitignorePathIsClean returns whether a pattern names a path without "." and ".." parts and doubled slashes. Git matches
+// no file with others, and Mutagen those of the path that is left without these parts.
+func gitignorePathIsClean(pattern string) bool {
+	name := "/" + strings.TrimPrefix(strings.TrimPrefix(pattern, "!"), "/")
+
+	return path.Clean(name) == strings.TrimSuffix(name, "/")
+}
+
+// characterClasses has the POSIX classes as ranges for a bracket expression. None has a slash, which git never matches with
+// brackets, or starts with a character that means something else there.
+var characterClasses = map[string]string{
+	"alnum":  "a-zA-Z0-9",
+	"alpha":  "a-zA-Z",
+	"blank":  " \t",
+	"cntrl":  "\x01-\x1f\x7f",
+	"digit":  "0-9",
+	"graph":  "0-~!-.",
+	"lower":  "a-z",
+	"print":  "0-~ -.",
+	"punct":  `:-@\[-\` + "`" + `\{-~!-.`,
+	"space":  " \t\r",
+	"upper":  "A-Z",
+	"xdigit": "0-9a-fA-F",
+}
+
+var (
+	// Both also match an escaped character, so that a bracket after a backslash starts nothing.
+	bracketExpression  = regexp.MustCompile(`\\.|\[[!^]?\]?(?:\[:[a-z]+:\]|\\.|[^\]\\])*\]`)
+	characterClassName = regexp.MustCompile(`\\.|\[:[a-z]+:\]`)
+)
+
+// expandCharacterClasses returns pattern with ranges in place of classes such as [:alpha:], which Mutagen does not know.
+func expandCharacterClasses(pattern string) string {
+	return bracketExpression.ReplaceAllStringFunc(pattern, func(expression string) string {
+		return expression[:1] + characterClassName.ReplaceAllStringFunc(expression[1:], func(class string) string {
+			return cmp.Or(characterClasses[strings.Trim(class, "[:]")], class)
+		})
+	})
+}
+
+// trimGitignoreLine returns line without the carriage return and spaces at its end, and without what follows a NUL. A
+// space that is escaped with a backslash stays.
 func trimGitignoreLine(line string) string {
 	line, _, _ = strings.Cut(strings.TrimSuffix(line, "\r"), "\x00")
-	trimmed := strings.TrimRight(line, " \t")
+	trimmed := strings.TrimRight(line, " ")
 
 	backslashes := len(trimmed) - len(strings.TrimRight(trimmed, "\\"))
 	if backslashes%2 == 1 && len(trimmed) < len(line) {
@@ -285,8 +329,10 @@ func staticAncestorDirs(pattern string) []string {
 // rather than the directory itself. Leading "**/" and interior "/**/"
 // already behave the same under both syntaxes and pass through untouched,
 // as do negation ("!") and anchor ("/") prefixes. More than two stars in a
-// row mean the same as two in git.
+// row mean the same as two in git, and POSIX character classes become ranges.
 func gitignorePatternToMutagen(pattern string) string {
+	pattern = expandCharacterClasses(pattern)
+
 	for strings.Contains(pattern, "***") {
 		pattern = strings.ReplaceAll(pattern, "***", "**")
 	}
