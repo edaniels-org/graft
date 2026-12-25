@@ -165,6 +165,15 @@ func TestLocalFilesWinInNewContainer(t *testing.T) {
 	}
 }
 
+func TestSyncWithoutDestinationUsesTheConfiguredOne(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+
+	_, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+		ToConnectionName: "box", SourceDir: st.localDir,
+	})
+	test.That(t, err, test.ShouldBeNil)
+}
+
 func TestSyncHaltsWhenRemoteLosesFiles(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

@@ -118,13 +118,13 @@ func (conf *RootConfig) Persist(toPath string) error {
 	return nil
 }
 
-// SyncModesFor returns the configured permission modes for the named
-// connection's synchronization from fromLocal, or empty strings when none
-// are recorded. Requests that carry no modes inherit these, so a bare graft
-// sync does not reset modes configured elsewhere. Stored entries are
-// canonicalized before comparison (callers pass canonical paths): a legacy
-// relative entry like "." still matches.
-func (conf *RootConfig) SyncModesFor(connName, fromLocal string) (string, string) {
+// SyncConfigFor returns the config of the named connection's synchronization
+// from fromLocal, or an empty one when none is recorded. Requests inherit from
+// it what they do not say, so a bare graft sync does not reset modes, includes
+// or a destination configured elsewhere. Stored entries are canonicalized
+// before comparison (callers pass canonical paths): a legacy relative entry
+// like "." still matches.
+func (conf *RootConfig) SyncConfigFor(connName, fromLocal string) SynchronizationIntentConfig {
 	conf.configMu.Lock()
 	defer conf.configMu.Unlock()
 
@@ -135,42 +135,18 @@ func (conf *RootConfig) SyncModesFor(connName, fromLocal string) (string, string
 
 		for _, syncConf := range conn.Synchronizations {
 			if canonicalFromLocal(conn.LocalRoot, syncConf.FromLocal) == fromLocal {
-				return syncConf.DefaultFileMode, syncConf.DefaultDirectoryMode
+				return syncConf
 			}
 		}
 	}
 
-	return "", ""
-}
-
-// SyncIncludesFor returns the configured syncInclude patterns for the named
-// connection's synchronization from fromLocal, or nil when none are recorded.
-// A request that carries no includes inherits these, so a bare graft sync does
-// not drop includes configured elsewhere (e.g. right after a daemon restart,
-// before reconcile has run).
-func (conf *RootConfig) SyncIncludesFor(connName, fromLocal string) []string {
-	conf.configMu.Lock()
-	defer conf.configMu.Unlock()
-
-	for _, conn := range conf.Connections {
-		if conn.Name != connName {
-			continue
-		}
-
-		for _, syncConf := range conn.Synchronizations {
-			if canonicalFromLocal(conn.LocalRoot, syncConf.FromLocal) == fromLocal {
-				return syncConf.SyncInclude
-			}
-		}
-	}
-
-	return nil
+	return SynchronizationIntentConfig{}
 }
 
 // canonicalFromLocal best-effort canonicalizes a stored sync source against
 // its connection's local root, falling back to the raw value when it can't
 // resolve (establishment surfaces the error for that entry anyway). Lets the
-// mode/include lookups above match legacy relative config entries (e.g. a
+// lookup above match legacy relative config entries (e.g. a
 // persisted ".") against the canonical path callers query with.
 func canonicalFromLocal(localRoot, fromLocal string) string {
 	canonical, err := canonicalizeSyncFromLocal(localRoot, fromLocal)

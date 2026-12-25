@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -715,7 +716,9 @@ func (srv *Server) SyncFilesToConnection(
 		return nil, err
 	}
 
-	toRemote := req.GetDestDir()
+	configured := srv.rootConfig.SyncConfigFor(req.GetToConnectionName(), sourceDir)
+
+	toRemote := cmp.Or(req.GetDestDir(), configured.ToRemote)
 	if toRemote == "" {
 		toRemote = defaultSyncRemotePath(conn.HomeDir(), srv.identity, sourceDir)
 	}
@@ -727,16 +730,8 @@ func (srv *Server) SyncFilesToConnection(
 	// Empty request modes mean "no opinion": inherit any modes already
 	// configured for this sync so a bare graft sync does not reset them
 	// (e.g. right after a daemon restart, before reconcile has run).
-	fileMode, dirMode := req.GetDefaultFileMode(), req.GetDefaultDirectoryMode()
-	configFileMode, configDirMode := srv.rootConfig.SyncModesFor(req.GetToConnectionName(), sourceDir)
-
-	if fileMode == "" {
-		fileMode = configFileMode
-	}
-
-	if dirMode == "" {
-		dirMode = configDirMode
-	}
+	fileMode := cmp.Or(req.GetDefaultFileMode(), configured.DefaultFileMode)
+	dirMode := cmp.Or(req.GetDefaultDirectoryMode(), configured.DefaultDirectoryMode)
 
 	// Empty request includes mean "no opinion": inherit any configured for this
 	// sync so a bare graft sync does not drop them (e.g. right after a daemon
@@ -744,7 +739,7 @@ func (srv *Server) SyncFilesToConnection(
 	// mode inheritance above.
 	syncInclude := req.GetSyncInclude()
 	if len(syncInclude) == 0 {
-		syncInclude = srv.rootConfig.SyncIncludesFor(req.GetToConnectionName(), sourceDir)
+		syncInclude = configured.SyncInclude
 	}
 
 	syncIntent := SynchronizationIntent{

@@ -8,7 +8,7 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
-func TestRootConfigSyncModesFor(t *testing.T) {
+func TestRootConfigSyncConfigFor(t *testing.T) {
 	conf := &RootConfig{
 		Connections: []ConnectionConfig{{
 			Name:        "conn",
@@ -21,25 +21,25 @@ func TestRootConfigSyncModesFor(t *testing.T) {
 	}
 
 	t.Run("returns recorded modes for a known sync", func(t *testing.T) {
-		fileMode, dirMode := conf.SyncModesFor("conn", "/tight")
-		test.That(t, fileMode, test.ShouldEqual, "600")
-		test.That(t, dirMode, test.ShouldEqual, "700")
+		found := conf.SyncConfigFor("conn", "/tight")
+		test.That(t, found.DefaultFileMode, test.ShouldEqual, "600")
+		test.That(t, found.DefaultDirectoryMode, test.ShouldEqual, "700")
 	})
 
 	t.Run("returns empty modes for a sync without them", func(t *testing.T) {
-		fileMode, dirMode := conf.SyncModesFor("conn", "/plain")
-		test.That(t, fileMode, test.ShouldBeEmpty)
-		test.That(t, dirMode, test.ShouldBeEmpty)
+		found := conf.SyncConfigFor("conn", "/plain")
+		test.That(t, found.DefaultFileMode, test.ShouldBeEmpty)
+		test.That(t, found.DefaultDirectoryMode, test.ShouldBeEmpty)
 	})
 
 	t.Run("returns empty modes for unknown connection or sync", func(t *testing.T) {
-		fileMode, dirMode := conf.SyncModesFor("other", "/tight")
-		test.That(t, fileMode, test.ShouldBeEmpty)
-		test.That(t, dirMode, test.ShouldBeEmpty)
+		found := conf.SyncConfigFor("other", "/tight")
+		test.That(t, found.DefaultFileMode, test.ShouldBeEmpty)
+		test.That(t, found.DefaultDirectoryMode, test.ShouldBeEmpty)
 
-		fileMode, dirMode = conf.SyncModesFor("conn", "/unknown")
-		test.That(t, fileMode, test.ShouldBeEmpty)
-		test.That(t, dirMode, test.ShouldBeEmpty)
+		found = conf.SyncConfigFor("conn", "/unknown")
+		test.That(t, found.DefaultFileMode, test.ShouldBeEmpty)
+		test.That(t, found.DefaultDirectoryMode, test.ShouldBeEmpty)
 	})
 
 	t.Run("relative config entry matches a canonical query", func(t *testing.T) {
@@ -58,10 +58,10 @@ func TestRootConfigSyncModesFor(t *testing.T) {
 			}},
 		}
 
-		fileMode, dirMode := relConf.SyncModesFor("conn", "/root")
-		test.That(t, fileMode, test.ShouldEqual, "640")
-		test.That(t, dirMode, test.ShouldEqual, "750")
-		test.That(t, relConf.SyncIncludesFor("conn", "/root"), test.ShouldResemble, []string{"x"})
+		found := relConf.SyncConfigFor("conn", "/root")
+		test.That(t, found.DefaultFileMode, test.ShouldEqual, "640")
+		test.That(t, found.DefaultDirectoryMode, test.ShouldEqual, "750")
+		test.That(t, found.SyncInclude, test.ShouldResemble, []string{"x"})
 	})
 }
 

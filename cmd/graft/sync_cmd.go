@@ -26,6 +26,7 @@ var syncCmd = &cobra.Command{
 		"count as deleted if others are back, and are deleted on the other side too. So to\n" +
 		"restore files by hand, fill another directory and move it into place when it is\n" +
 		"complete.\n\n" +
+		"Without --dest-dir, a directory that is synced already keeps its destination.\n\n" +
 		"--discard-history loses the remote version of everything that differs: the remote\n" +
 		"content of a file that both sides have, and all files in a remote directory where\n" +
 		"there is a local file of that name. Files that were deleted on one side only come\n" +
@@ -68,7 +69,7 @@ func parseSyncArgs(args []string) string {
 func init() {
 	syncCmd.Flags().StringVarP(&syncTo, "to", "t", "", "Target connection (detected from CWD if omitted)")
 	syncCmd.RegisterFlagCompletionFunc("to", completeConnectionNames) //nolint:errcheck
-	syncCmd.Flags().StringVar(&syncDestDir, "dest-dir", "", "Destination directory")
+	syncCmd.Flags().StringVar(&syncDestDir, "dest-dir", "", "Destination directory (the current one of a directory that is synced already)")
 	syncCmd.Flags().BoolVar(&syncGit, "git", false, "Also replicate the source's .git one-way (remote git is read-only)")
 	// StringArray (not StringSlice) so brace patterns like '**/*.{pb.go,pb2.py}'
 	// are not split on their commas.
