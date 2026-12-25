@@ -126,7 +126,9 @@ func (st *syncTest) waitForFiles(t *testing.T, want map[string]string) {
 	t.Helper()
 
 	for _, dir := range []string{st.localDir, st.remoteDir} {
-		test.That(t, waitFor(t, func() bool { return maps.Equal(readFiles(t, dir), want) }), test.ShouldBeNil)
+		if err := waitFor(t, func() bool { return maps.Equal(readFiles(t, dir), want) }); err != nil {
+			t.Fatalf("%v: %s has %v, not %v", err, dir, readFiles(t, dir), want)
+		}
 	}
 
 	test.That(t, waitFor(t, func() bool {
