@@ -234,72 +234,68 @@ func TestShellHookPrefix(t *testing.T) {
 	test.That(t, prefix, test.ShouldContainSubstring, "MISE_TRUSTED_CONFIG_PATHS=/project/root")
 }
 
-// TestCommandExitStatusAfterSignal signals the whole process group of a command in its shell, with and
-// without the mise hook. Both outputs are redirected, as they are for a client without a terminal.
+// A signal goes to the whole process group of a command, and the command then ends like the same script does in its shell
+// without graft.
 func TestCommandExitStatusAfterSignal(t *testing.T) {
 	binDir := t.TempDir()
-	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"),
-		[]byte("#!/bin/sh\n[ \"$1\" = run ] && shift && exec \"$@\"\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms), test.ShouldBeNil)
-	test.That(t, os.WriteFile(filepath.Join(binDir, "handler"), []byte(`#!/bin/sh
-trap 'exit $1' INT TERM
-trap 'exit 9' USR1
-echo up
-sleep 10 >/dev/null 2>&1 &
-wait
+	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"), []byte("#!/bin/sh\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms),
+		test.ShouldBeNil)
+	// Perl can handle a SIGINT that is ignored when it starts, as it is for a program in the background.
+	test.That(t, os.WriteFile(filepath.Join(binDir, "server"), []byte(`#!/usr/bin/perl
+$| = 1;
+$SIG{INT} = $SIG{TERM} = sub { print "x" x $ARGV[1] if $ARGV[1]; exit $ARGV[0] };
+$SIG{USR1} = sub { exit 9 };
+print STDERR "up\n";
+sleep 1 while 1;
 `), ExecFilePerms), test.ShouldBeNil)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	shellPaths := findShellPaths(t, "bash", "zsh")
-	if !slices.Contains(shellPaths, "/bin/bash") {
-		shellPaths = append(shellPaths, "/bin/bash") // bash 3.2 on macOS, whatever is first in $PATH
-	}
-
-	for _, shellPath := range shellPaths {
-		for _, hook := range []string{"", NewEnvProviderSet().ShellHookPrefix(shellPath)} {
+	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash", "zsh"), "/bin/bash")) {
+		for _, hook := range slices.Compact([]string{"", NewEnvProviderSet().ShellHookPrefix(shellPath)}) {
 			for _, tc := range []struct {
-				script, signal, output string
-				exitStatus             int
+				name, script string
+				// signals are sent one after the other, each once the script has printed "up" to stderr again.
+				signals    []string
+				output     string
+				exitStatus int
 			}{
-				{"cd / && handler 42", SignalInterrupt, "up\n", 42},
-				{"cd / && A=1 handler 42 read it", SignalTerminate, "up\n", 42},
-				{"cd / && handler 0", SignalTerminate, "up\n", 0},
-				{"cd / && handler 42", SignalUser1, "up\n", 9},
-				{"cd / && mise run handler 42", SignalInterrupt, "up\n", 42},
-				{"cd / && mise run handler 42", SignalTerminate, "up\n", 42},
-				{"sh -c 'echo up; exec sleep 300'; echo second", SignalInterrupt, "up\n", 130},
-				{"sh -c 'echo up; exec sleep 300'; echo second", SignalTerminate, "up\n", 143},
-				{"echo up; while :; do :; done", SignalTerminate, "up\n", 143},
-				{"echo up; read line", SignalTerminate, "up\n", 143},
-				{"trap 'echo cleanup; exit 5' TERM; sh -c 'echo up; exec sleep 300' & wait", SignalTerminate, "up\ncleanup\n", 5},
-				{"f() { trap 'echo cleanup; exit 5' TERM; }; f; sh -c 'echo up; exec sleep 300'", SignalTerminate, "up\ncleanup\n", 5},
-				{"trap 'echo cleanup' EXIT; sh -c 'echo up; exec sleep 300' & wait", SignalTerminate, "up\ncleanup\n", 143},
-				{"trap 'echo cleanup' EXIT; echo up; read line", SignalTerminate, "up\ncleanup\n", 143},
-				{"trap 'echo cleanup' EXIT; echo up; false; A=$(: 1) B=2\\ 3 IFS=' ' read line", SignalTerminate, "up\ncleanup\n", 143},
+				{"killed half-way", "server 0; echo second", []string{SignalTerminate}, "", 143},
+				{"program with a status of its own", "server 42; echo second", []string{SignalTerminate}, "", 143},
+				{"program that ends from SIGINT", "sh -c 'echo up >&2; exec sleep 300'; echo second", []string{SignalInterrupt}, "", 130},
+				{"waiting builtin", "echo up >&2; read line", []string{SignalTerminate}, "", 143},
+				{"background program", "server 0 & wait", []string{SignalTerminate}, "", 143},
+				{"output read by the shell", "out=$(server 0 200000); echo second", []string{SignalTerminate}, "", 143},
+				{"TERM trap", "trap 'echo cleanup; exit 5' TERM; server 42", []string{SignalTerminate}, "cleanup\n", 5},
+				{"TERM trap, background", "trap 'kill -9 $!; echo cleanup; exit 5' TERM; server 0 & wait", []string{SignalTerminate}, "cleanup\n", 5},
+				{"EXIT trap", "trap 'echo cleanup' EXIT; echo up >&2; read line", []string{SignalTerminate}, "cleanup\n", 143},
+				{"USR1 trap", "trap 'echo reload' USR1; server 0; echo second", []string{SignalUser1}, "reload\nsecond\n", 0},
+				{"USR1 trap in the background", "trap 'echo reload' USR1; server 0 & wait; echo second", []string{SignalUser1}, "reload\nsecond\n", 0},
+				{
+					"second signal", "trap : TERM; server 0; trap - TERM; echo next; echo up >&2; sleep 300; echo second",
+					[]string{SignalTerminate, SignalTerminate},
+					"next\n", 143,
+				},
 			} {
-				if strings.HasSuffix(shellPath, "zsh") && strings.Contains(tc.script, "EXIT") {
+				if strings.HasSuffix(shellPath, "zsh") && tc.name == "EXIT trap" {
 					continue // zsh does not run it after a signal
 				}
 
-				t.Run(fmt.Sprintf("%s hook=%t %s %s", shellPath, hook != "", tc.script, tc.signal), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s hook=%t %s", shellPath, hook != "", tc.name), func(t *testing.T) {
 					cmd, err := ExecuteLocalCommand(t.Context(),
 						makeCommandWrappedInShell(shellPath, "", tc.script, nil, false, hook), false, true, true)
 					test.That(t, err, test.ShouldBeNil)
 					t.Cleanup(cmd.Release)
 
-					first := make([]byte, len("up\n"))
-					_, err = io.ReadFull(cmd.Stdout(), first)
-					test.That(t, err, test.ShouldBeNil)
-
-					// Bash itself dies from a SIGINT between starting a command and waiting for it. A loop never waits.
-					if !strings.HasSuffix(tc.script, "done") {
-						waitForSleepingShell(t, cmd.PID(), strings.HasSuffix(tc.script, "read line"))
+					for _, signal := range tc.signals {
+						_, err = io.ReadFull(cmd.Stderr(), make([]byte, len("up\n")))
+						test.That(t, err, test.ShouldBeNil)
+						waitForSleepingShell(t, cmd.PID(), tc.name == "waiting builtin" || tc.name == "EXIT trap")
+						test.That(t, cmd.Signal(signal), test.ShouldBeNil)
 					}
 
-					test.That(t, cmd.Signal(tc.signal), test.ShouldBeNil)
-
-					rest, err := io.ReadAll(cmd.Stdout())
+					output, err := io.ReadAll(cmd.Stdout())
 					test.That(t, err, test.ShouldBeNil)
-					test.That(t, string(first)+string(rest), test.ShouldEqual, tc.output)
+					test.That(t, string(output), test.ShouldEqual, tc.output)
 
 					exitStatus, err := cmd.Wait()
 					test.That(t, err, test.ShouldBeNil)
