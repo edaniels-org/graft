@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -584,10 +586,9 @@ func TestAddExplicitPortForward(t *testing.T) {
 	}
 
 	// Need a different local port since echo server already has the remote port.
-	freeListener, freePort := listenFreePort(t)
-	freeListener.Close()
+	localPort := freePort(t)
 
-	spec.LocalPort = freePort
+	spec.LocalPort = localPort
 
 	err := daemon.AddExplicitPortForward(t.Context(), spec)
 	test.That(t, err, test.ShouldBeNil)
@@ -596,11 +597,11 @@ func TestAddExplicitPortForward(t *testing.T) {
 	statuses := daemon.PortForwardStatuses()
 	test.That(t, len(statuses), test.ShouldEqual, 1)
 	test.That(t, statuses[0].GetExplicit(), test.ShouldBeTrue)
-	test.That(t, statuses[0].GetLocalPort(), test.ShouldEqual, freePort)
+	test.That(t, statuses[0].GetLocalPort(), test.ShouldEqual, localPort)
 	test.That(t, statuses[0].GetRemotePort(), test.ShouldEqual, echoPort)
 
 	// Verify data flows through the forward.
-	client, dialErr := (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", freePort))
+	client, dialErr := (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
 	test.That(t, dialErr, test.ShouldBeNil)
 
 	defer client.Close()
@@ -619,12 +620,11 @@ func TestAddExplicitPortForwardIdempotent(t *testing.T) {
 	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
 
 	// Use a port that won't conflict.
-	freeListener, freePort := listenFreePort(t)
-	freeListener.Close()
+	localPort := freePort(t)
 
 	spec := PortForwardSpec{
-		RemotePort: freePort,
-		LocalPort:  freePort,
+		RemotePort: localPort,
+		LocalPort:  localPort,
 		Protocol:   "tcp",
 	}
 
@@ -645,12 +645,11 @@ func TestAddExplicitPortForwardIdempotent(t *testing.T) {
 func TestRemoveExplicitPortForward(t *testing.T) {
 	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
 
-	freeListener, freePort := listenFreePort(t)
-	freeListener.Close()
+	localPort := freePort(t)
 
 	spec := PortForwardSpec{
-		RemotePort: freePort,
-		LocalPort:  freePort,
+		RemotePort: localPort,
+		LocalPort:  localPort,
 		Protocol:   "tcp",
 	}
 
@@ -684,12 +683,11 @@ func TestRemoveAutoDetectedPortForwardReturnsFalse(t *testing.T) {
 func TestExplicitPortForwardSurvivesReconciliation(t *testing.T) {
 	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
 
-	freeListener, freePort := listenFreePort(t)
-	freeListener.Close()
+	localPort := freePort(t)
 
 	spec := PortForwardSpec{
-		RemotePort: freePort,
-		LocalPort:  freePort,
+		RemotePort: localPort,
+		LocalPort:  localPort,
 		Protocol:   "tcp",
 	}
 
@@ -705,17 +703,44 @@ func TestExplicitPortForwardSurvivesReconciliation(t *testing.T) {
 	statuses := daemon.PortForwardStatuses()
 	test.That(t, len(statuses), test.ShouldEqual, 1)
 	test.That(t, statuses[0].GetExplicit(), test.ShouldBeTrue)
-	test.That(t, statuses[0].GetRemotePort(), test.ShouldEqual, freePort)
+	test.That(t, statuses[0].GetRemotePort(), test.ShouldEqual, localPort)
 }
 
-// freePort returns a TCP port that was free a moment ago.
+const portsPerProcess = 100
+
+// claimPorts returns the first of the ports that freePort hands out. Its listener keeps other test processes off them. The
+// system gives none of them to outgoing connections, or to programs that listen on port 0.
+var claimPorts = sync.OnceValues(func() (net.Listener, uint32) {
+	for first := uint32(20000); first < 32000; first += portsPerProcess {
+		listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf("127.0.0.1:%d", first))
+		if err == nil {
+			return listener, first
+		}
+	}
+
+	panic("no free ports for tests")
+})
+
+var portsHandedOut atomic.Uint32
+
+// freePort returns a port that is free, and that no other test takes meanwhile.
 func freePort(t *testing.T) uint32 {
 	t.Helper()
 
-	listener, port := listenFreePort(t)
-	listener.Close()
+	_, first := claimPorts()
 
-	return port
+	for range portsPerProcess {
+		port := first + 1 + portsHandedOut.Add(1)%(portsPerProcess-1)
+
+		tcpTaken, _ := probePortConflict(ProtocolTCP, port)
+		if udpTaken, _ := probePortConflict(ProtocolUDP, port); !tcpTaken && !udpTaken {
+			return port
+		}
+	}
+
+	t.Fatal("no free port")
+
+	return 0
 }
 
 func TestExplicitPortForwardReplacesAutoDetectedOnceItWorks(t *testing.T) {
@@ -752,8 +777,10 @@ func TestExplicitPortForwardReplacesAutoDetectedOnceItWorks(t *testing.T) {
 }
 
 func TestPortForwardReachesProgramOnIPv6Loopback(t *testing.T) {
+	remotePort, localPort := freePort(t), freePort(t)
+
 	// The program is on ::1 only, which a forward can not know before it is detected.
-	tcp, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "[::1]:0")
+	tcp, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", fmt.Sprintf("[::1]:%d", remotePort))
 	if err != nil {
 		t.Skip("this host has no ::1")
 	}
@@ -771,7 +798,7 @@ func TestPortForwardReachesProgramOnIPv6Loopback(t *testing.T) {
 		}
 	}()
 
-	udp, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "[::1]:0")
+	udp, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", fmt.Sprintf("[::1]:%d", remotePort))
 	test.That(t, err, test.ShouldBeNil)
 
 	defer udp.Close()
@@ -790,17 +817,6 @@ func TestPortForwardReachesProgramOnIPv6Loopback(t *testing.T) {
 	}()
 
 	daemon := testDaemonForRelay(connectToTestDaemon(t, startTestRemoteDaemon(t)))
-	localPort := freePort(t)
-
-	portOf := func(addr net.Addr) uint32 {
-		_, port, addrErr := net.SplitHostPort(addr.String())
-		test.That(t, addrErr, test.ShouldBeNil)
-
-		number, addrErr := strconv.ParseUint(port, 10, 32)
-		test.That(t, addrErr, test.ShouldBeNil)
-
-		return uint32(number)
-	}
 
 	echoes := func(network string) {
 		t.Helper()
@@ -822,12 +838,12 @@ func TestPortForwardReachesProgramOnIPv6Loopback(t *testing.T) {
 		test.That(t, string(buf), test.ShouldEqual, "hello")
 	}
 
-	spec := PortForwardSpec{RemotePort: portOf(tcp.Addr()), LocalPort: localPort}
+	spec := PortForwardSpec{RemotePort: remotePort, LocalPort: localPort}
 	test.That(t, daemon.AddExplicitPortForward(t.Context(), spec), test.ShouldBeNil)
 	echoes("tcp")
 
 	// Nothing refuses a UDP packet at once, so this one has to follow what the remote detects.
-	spec = PortForwardSpec{RemotePort: portOf(udp.LocalAddr()), LocalPort: localPort, Protocol: ProtocolUDP}
+	spec = PortForwardSpec{RemotePort: remotePort, LocalPort: localPort, Protocol: ProtocolUDP}
 	test.That(t, daemon.AddExplicitPortForward(t.Context(), spec), test.ShouldBeNil)
 	daemon.reconcilePortForwards(t.Context(), []*graftv1.PortInfo{{Port: spec.RemotePort, Host: "::1", Protocol: "udp"}})
 	echoes("udp")

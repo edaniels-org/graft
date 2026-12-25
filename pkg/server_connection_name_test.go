@@ -117,10 +117,7 @@ func TestDisconnectStopsForwardsToSharedHost(t *testing.T) {
 	var ports []string
 
 	for remotePort := 1001; remotePort <= 1002; remotePort++ {
-		listener, port := listenFreePort(t)
-		test.That(t, listener.Close(), test.ShouldBeNil)
-
-		ports = append(ports, fmt.Sprintf("%d:%d", port, remotePort))
+		ports = append(ports, fmt.Sprintf("%d:%d", freePort(t), remotePort))
 	}
 
 	srv.rootConfig.Connections[0].Ports = ports
