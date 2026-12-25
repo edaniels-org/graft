@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -839,6 +840,9 @@ func (e *endpoint) watchRecursive(ctx context.Context, pollingInterval uint32) {
 	timeutil.StopAndDrainTimer(timer)
 	defer timer.Stop()
 
+	// Track whether or not we've warned about polling, to do so only once.
+	var warned bool
+
 	// Loop until cancellation.
 	var err error
 WatchEstablishment:
@@ -848,7 +852,12 @@ WatchEstablishment:
 		watcher, err = watching.NewRecursiveWatcher(e.root)
 		if err != nil {
 			// Log the failure.
-			logger.Debug("Unable to establish recursive watch:", err)
+			if !errors.Is(err, os.ErrNotExist) && !warned {
+				logger.Warnf("Checking %s for changes only every %s: %v", e.root, pollingDuration, err)
+				warned = true
+			} else {
+				logger.Debug("Unable to establish recursive watch:", err)
+			}
 
 			// Strobe the poll signal (since nothing else will be driving
 			// synchronization from this endpoint at this point in time).
@@ -869,6 +878,7 @@ WatchEstablishment:
 			}
 		}
 		logger.Debug("Watch successfully established")
+		warned = false
 
 		// If accelerated scanning is allowed, then reset the timer (which won't
 		// be running) to fire immediately in the event loop in order to try

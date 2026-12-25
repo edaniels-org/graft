@@ -1,0 +1,395 @@
+package graft
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/mutagen-io/mutagen/pkg/filesystem/watching"
+	"go.viam.com/test"
+	"golang.org/x/sys/unix"
+
+	"github.com/edaniels/graft/errors"
+)
+
+// TestSyncAfterDirectoryIsReplaced replaces a synced directory, or its parent, with a copy while connected. Edits in the
+// copy must still arrive. Both daemons run in this process, so a crash of either ends the test.
+func TestSyncAfterDirectoryIsReplaced(t *testing.T) {
+	files := map[string]string{"a": "1", "b/c": "1"}
+
+	for _, tc := range []struct {
+		name            string
+		local           bool
+		replaced, inner string // the replaced directory, relative to the synced one, and the way back
+	}{
+		{name: "remote", replaced: ".", inner: "."},
+		{name: "local", local: true, replaced: ".", inner: "."},
+		{name: "parent of remote", replaced: "..", inner: "synced"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newSyncTest(t, files)
+
+			dir := st.remoteDir
+			if tc.local {
+				dir = st.localDir
+			}
+
+			copied := t.TempDir()
+			writeFiles(t, filepath.Join(copied, tc.inner), files)
+
+			// The exchange is atomic, so the sync never sees that the directory is missing, which would halt it.
+			test.That(t, unix.Renameat2(unix.AT_FDCWD, copied, unix.AT_FDCWD, filepath.Join(dir, tc.replaced), unix.RENAME_EXCHANGE),
+				test.ShouldBeNil)
+
+			for _, content := range []string{"2", "3"} {
+				edited := map[string]string{"a": content, "b/c": content, "new/" + content: content}
+				writeFiles(t, dir, edited)
+
+				for _, side := range []string{st.localDir, st.remoteDir} {
+					test.That(t, waitFor(t, func() bool {
+						got := readFiles(t, side)
+
+						return got["a"] == content && got["b/c"] == content && got["new/"+content] == content
+					}), test.ShouldBeNil)
+				}
+			}
+		})
+	}
+}
+
+// TestSyncChangesWithoutWrites swaps two directories with equal subdirectories, and makes a file executable.
+func TestSyncChangesWithoutWrites(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a/sub/f": "a", "b/sub/f": "b"})
+
+	test.That(t, unix.Renameat2(unix.AT_FDCWD, filepath.Join(st.remoteDir, "a"), unix.AT_FDCWD, filepath.Join(st.remoteDir, "b"),
+		unix.RENAME_EXCHANGE), test.ShouldBeNil)
+	st.waitForFiles(t, map[string]string{"a/sub/f": "b", "b/sub/f": "a"})
+
+	test.That(t, os.Chmod(filepath.Join(st.remoteDir, "b/sub/f"), 0o700), test.ShouldBeNil)
+	test.That(t, waitFor(t, func() bool {
+		info, err := os.Stat(filepath.Join(st.localDir, "b/sub/f"))
+
+		return err == nil && info.Mode()&0o100 != 0
+	}), test.ShouldBeNil)
+}
+
+// TestSyncBelowSymlink has both synced directories below a symbolic link to a directory.
+func TestSyncBelowSymlink(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "l")
+	test.That(t, os.Symlink(t.TempDir(), link), test.ShouldBeNil)
+	t.Setenv("TMPDIR", link)
+
+	// Only a test that has made no temporary directory yet makes them below the link.
+	t.Run("sync", func(t *testing.T) {
+		st := newSyncTest(t, map[string]string{"a": "1", "b/c": "1"})
+		test.That(t, st.remoteDir, test.ShouldStartWith, link)
+
+		for _, content := range []string{"2", "3"} {
+			files := map[string]string{"a": content, "b/c": content}
+			writeFiles(t, st.remoteDir, files)
+			st.waitForFiles(t, files)
+		}
+	})
+}
+
+// TestWatcherKeepsEventsWhileNobodyReads edits many files before it reads the first event, as happens during a scan. The
+// watch is on a symbolic link, which must not show in the paths.
+func TestWatcherKeepsEventsWhileNobodyReads(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "l")
+	test.That(t, os.Symlink(t.TempDir(), dir), test.ShouldBeNil)
+
+	unseen := map[string]string{}
+
+	for i := range 500 {
+		unseen[fmt.Sprintf("%d/%d", i%5, i)] = "1"
+	}
+
+	writeFiles(t, dir, unseen)
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	writeFiles(t, dir, unseen)
+
+	for len(unseen) > 0 {
+		delete(unseen, <-watcher.Events())
+	}
+}
+
+// TestWatcherStartsAfterFailure watches a path that is a file, which fails, and then the directory that replaces it.
+func TestWatcherStartsAfterFailure(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "synced")
+	test.That(t, os.WriteFile(target, nil, 0o600), test.ShouldBeNil)
+
+	_, err := watching.NewRecursiveWatcher(target)
+	test.That(t, err, test.ShouldNotBeNil)
+
+	test.That(t, os.Remove(target), test.ShouldBeNil)
+	test.That(t, os.Mkdir(target, 0o700), test.ShouldBeNil)
+
+	watcher, err := watching.NewRecursiveWatcher(target)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	writeFiles(t, target, map[string]string{"a": "1"})
+	test.That(t, <-watcher.Events(), test.ShouldEqual, "a")
+}
+
+// waitForEdit edits a file, by path below dir, until the watcher reports it.
+func waitForEdit(t *testing.T, watcher watching.RecursiveWatcher, dir, path string) {
+	t.Helper()
+
+	test.That(t, waitFor(t, func() bool {
+		writeFiles(t, dir, map[string]string{path: "1"})
+
+		for {
+			select {
+			case event := <-watcher.Events():
+				if event == path {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}), test.ShouldBeNil)
+}
+
+// TestWatcherSkipsUnreadableDirectory has directories before and after one that only root can enter, until that changes.
+func TestWatcherSkipsUnreadableDirectory(t *testing.T) {
+	for _, mode := range []os.FileMode{0, 0o400} {
+		dir := t.TempDir()
+		closed := filepath.Join(dir, "b")
+
+		writeFiles(t, dir, map[string]string{"a/a/f": "1", "b/b/f": "1", "c/c/f": "1"})
+		test.That(t, os.Chmod(closed, mode), test.ShouldBeNil)
+		t.Cleanup(func() { test.That(t, os.Chmod(closed, 0o700), test.ShouldBeNil) })
+
+		watcher, err := watching.NewRecursiveWatcher(dir)
+		test.That(t, err, test.ShouldBeNil)
+
+		waitForEdit(t, watcher, dir, "a/a/f")
+		waitForEdit(t, watcher, dir, "c/c/f")
+
+		test.That(t, os.Chmod(closed, 0o700), test.ShouldBeNil)
+		waitForEdit(t, watcher, dir, "b/b/f")
+		test.That(t, watcher.Terminate(), test.ShouldBeNil)
+	}
+}
+
+// TestWatcherLooksIntoReopenedDirectory closes a directory before the watcher gets to a new one below it.
+func TestWatcherLooksIntoReopenedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	closed := filepath.Join(dir, "a")
+
+	writeFiles(t, dir, map[string]string{"a/b/f": "1"})
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	// Nobody reads the first event yet, so the watcher handles the others only after the directory is closed.
+	writeFiles(t, dir, map[string]string{"first": "1", "a/b/new/f": "1"})
+	test.That(t, os.Chmod(closed, 0), test.ShouldBeNil)
+
+	for event := ""; event != "a/b/new"; {
+		event = <-watcher.Events()
+	}
+
+	test.That(t, os.Chmod(closed, 0o700), test.ShouldBeNil)
+	waitForEdit(t, watcher, dir, "a/b/new/f")
+}
+
+// TestWatcherFollowsMovedDirectory moves a directory away, adds a subdirectory there, and moves it back.
+func TestWatcherFollowsMovedDirectory(t *testing.T) {
+	dir, away := t.TempDir(), filepath.Join(t.TempDir(), "away")
+	writeFiles(t, dir, map[string]string{"a/f": "1"})
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	test.That(t, os.Rename(filepath.Join(dir, "a"), away), test.ShouldBeNil)
+	writeFiles(t, away, map[string]string{"new/f": "1"})
+	waitForEdit(t, watcher, dir, "f") // comes after everything about the move
+	test.That(t, os.Rename(away, filepath.Join(dir, "a")), test.ShouldBeNil)
+
+	// Without an event for the subdirectory, a scan would not look into it.
+	for event := ""; event != "a/new"; {
+		event = <-watcher.Events()
+	}
+
+	waitForEdit(t, watcher, dir, "a/new/f")
+}
+
+// TestWatcherDoesNotFollowLinks replaces a directory with a link to another one before the watcher has read the events.
+func TestWatcherDoesNotFollowLinks(t *testing.T) {
+	dir := t.TempDir()
+	replaced := filepath.Join(dir, "a")
+
+	writeFiles(t, dir, map[string]string{"d/x/f": "1", "a/f": "1"})
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	// Nobody reads the first event yet, so the watcher handles the others only after the link is there.
+	writeFiles(t, dir, map[string]string{"first": "1", "a/x/f": "1"})
+	test.That(t, os.RemoveAll(replaced), test.ShouldBeNil)
+	test.That(t, os.Symlink("d", replaced), test.ShouldBeNil)
+
+	waitForEdit(t, watcher, dir, "linked")
+	writeFiles(t, dir, map[string]string{"d/x/f": "2"})
+	writeFiles(t, dir, map[string]string{"last": "1"})
+
+	reported := map[string]bool{}
+	for !reported["last"] {
+		reported[<-watcher.Events()] = true
+	}
+
+	test.That(t, reported["d/x/f"], test.ShouldBeTrue)
+	test.That(t, reported["a/x/f"], test.ShouldBeFalse)
+}
+
+// TestWatcherReachesLongPaths has a directory whose path is longer than the kernel accepts in one piece.
+func TestWatcherReachesLongPaths(t *testing.T) {
+	dir := t.TempDir()
+	path := ""
+
+	deepest, err := os.OpenRoot(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	for name := strings.Repeat("d", unix.NAME_MAX); len(path) <= unix.PathMax; path += name + "/" {
+		test.That(t, deepest.Mkdir(name, 0o700), test.ShouldBeNil)
+
+		parent := deepest
+		deepest, err = parent.OpenRoot(name)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, parent.Close(), test.ShouldBeNil)
+	}
+
+	defer deepest.Close()
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	test.That(t, deepest.Mkdir("new", 0o700), test.ShouldBeNil)
+	test.That(t, <-watcher.Events(), test.ShouldEqual, path+"new")
+	test.That(t, deepest.WriteFile("new/f", nil, 0o600), test.ShouldBeNil)
+	test.That(t, <-watcher.Events(), test.ShouldEqual, path+"new/f")
+}
+
+// TestWatcherReportsWatchLimit runs itself again in a user namespace, which has a limit of its own.
+func TestWatcherReportsWatchLimit(t *testing.T) {
+	const limitedEnv = "GRAFT_TEST_LIMITED_WATCHES"
+
+	if os.Getenv(limitedEnv) == "" {
+		//nolint:gosec // this test binary
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^TestWatcherReportsWatchLimit$")
+
+		cmd.Env = append(os.Environ(), limitedEnv+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:  syscall.CLONE_NEWUSER,
+			UidMappings: []syscall.SysProcIDMap{{HostID: os.Getuid(), Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{HostID: os.Getgid(), Size: 1}},
+		}
+
+		out, err := cmd.CombinedOutput()
+		if errors.Is(err, fs.ErrPermission) || strings.Contains(string(out), limitedEnv+" is not possible") {
+			t.Skip("this host does not let a test set a limit in a user namespace")
+		}
+
+		test.That(t, string(out), test.ShouldContainSubstring, "--- PASS")
+		test.That(t, err, test.ShouldBeNil)
+
+		return
+	}
+
+	if err := os.WriteFile("/proc/sys/user/max_inotify_watches", []byte("10"), 0); err != nil {
+		t.Skip(limitedEnv, "is not possible:", err)
+	}
+
+	dir := t.TempDir()
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	for i := range 20 {
+		test.That(t, os.Mkdir(filepath.Join(dir, strconv.Itoa(i)), 0o700), test.ShouldBeNil)
+	}
+
+	for err == nil {
+		select {
+		case <-watcher.Events():
+		case err = <-watcher.Errors():
+		}
+	}
+
+	test.That(t, errors.Is(err, watching.ErrWatchLimitReached), test.ShouldBeTrue)
+	test.That(t, watcher.Terminate(), test.ShouldBeNil)
+
+	_, err = watching.NewRecursiveWatcher(dir)
+	test.That(t, errors.Is(err, watching.ErrWatchLimitReached), test.ShouldBeTrue)
+
+	// The failures must have left no watches behind.
+	for i := range 11 {
+		test.That(t, os.Remove(filepath.Join(dir, strconv.Itoa(i))), test.ShouldBeNil)
+	}
+
+	watcher, err = watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, watcher.Terminate(), test.ShouldBeNil)
+}
+
+// TestWatcherReportsLostEvents makes more events than the kernel keeps before it reads the first one.
+func TestWatcherReportsLostEvents(t *testing.T) {
+	limit, err := os.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+	test.That(t, err, test.ShouldBeNil)
+
+	limitCount, err := strconv.Atoi(strings.TrimSpace(string(limit)))
+	test.That(t, err, test.ShouldBeNil)
+
+	dir := t.TempDir()
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
+
+	var files [2]*os.File
+	for i := range files {
+		files[i], err = os.Create(filepath.Join(dir, strconv.Itoa(i)))
+		test.That(t, err, test.ShouldBeNil)
+
+		defer files[i].Close()
+	}
+
+	// The kernel merges equal events in a row, so the files take turns.
+	for i := range 2 * limitCount {
+		_, err = files[i%2].WriteString("1")
+		test.That(t, err, test.ShouldBeNil)
+	}
+
+	for err == nil {
+		select {
+		case <-watcher.Events():
+		case err = <-watcher.Errors():
+		}
+	}
+
+	test.That(t, err, test.ShouldEqual, watching.ErrWatchInternalOverflow)
+}
