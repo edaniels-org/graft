@@ -113,10 +113,11 @@ go-lint:
     # All checkouts share the linter, since it takes a while to build. What the build leaves behind is not needed again.
     linter=${XDG_CACHE_HOME:-$HOME/.cache}/graft-lint/$( (go env GOVERSION; cat .custom-gcl.yml) | git hash-object --stdin)
     if [ ! -x "$linter" ]; then
-        tmp=$(mktemp -d)
-        trap 'rm -rf "$tmp"' EXIT
-        GOCACHE=$tmp/build GOMODCACHE=$tmp/mod GOFLAGS=-modcacherw go tool golangci-lint custom
+        # This needs more room than some machines have in /tmp.
         mkdir -p "$(dirname "$linter")"
+        tmp=$(mktemp -d "$linter.XXXXXX")
+        trap 'rm -rf "$tmp"' EXIT
+        TMPDIR=$tmp GOCACHE=$tmp/build GOMODCACHE=$tmp/mod GOFLAGS=-modcacherw go tool golangci-lint custom || { df -h; exit 1; }
         mv custom-gcl "$linter"
     fi
     for target in {{ LINT_TARGETS }}; do
