@@ -84,7 +84,7 @@ func init() {
 		"Sync as if for the first time: each side gets the files that only the other has, and the local version wins where both differ")
 
 	syncCmd.Flags().BoolVar(&syncReset, "reset-ignores", false,
-		"Use .gitignore as it is now, also if it ignores less than before, so that files that were left out are synced")
+		"Use the .gitignore files as they are now, also if they ignore less than before, so that files that were left out are synced")
 
 	rootCmd.AddCommand(syncCmd)
 }

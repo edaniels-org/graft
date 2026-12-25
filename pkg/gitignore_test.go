@@ -39,10 +39,10 @@ func TestGitignorePatternToMutagen(t *testing.T) {
 func parseGitignoreIn(t *testing.T, dir string) []string {
 	t.Helper()
 
-	ignores, err := parseGitignoreToMutagenIgnores(dir)
-	test.That(t, err, test.ShouldBeNil)
+	tree := parseGitignoreToMutagenIgnores(dir)
+	test.That(t, tree.err, test.ShouldBeNil)
 
-	return ignores
+	return tree.patterns
 }
 
 func TestParseGitignoreToMutagenIgnores(t *testing.T) {

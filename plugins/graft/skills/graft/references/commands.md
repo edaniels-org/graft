@@ -128,7 +128,7 @@ command then fails and says which side. Do not run `--discard-history` on your o
 it fills that side from the other one, which is wrong if the files are to come back,
 and the local version of everything that differs wins.
 
-If the command warns that `.gitignore` ignores less than before, tell the user. Do not
+If the command warns that the `.gitignore` files ignore less than before, tell the user. Do not
 run `--reset-ignores` on your own: it sends files that were left out so far.
 
 If the command warns that the sync replaced or deleted files, tell the user. They are

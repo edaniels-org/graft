@@ -149,7 +149,7 @@ func populateSyncStatus(ss *graftv1.SyncStatus, state *synchronization.State, re
 		ss.Status += "\n" + replaced
 	}
 
-	for _, note := range ignoresNotes(ss.GetFromLocal()) {
+	for _, note := range savedSyncNotes(ss.GetFromLocal(), ignoresNote, leftOutNote) {
 		ss.Status += "\n" + note
 	}
 
@@ -879,9 +879,11 @@ func (srv *Server) syncFilesToConnection(
 	}
 
 	replaced := conn.replacedFilesWarnings(ctx, srv.synchronizationManager, sourceDir, srv.replacedFilesDir)
+	notes := append(ignoresNotes(sourceDir), savedSyncNotes(sourceDir, leftOutNote)...)
+	errors.Unchecked(saveSyncNote(sourceDir, leftOutNote, "")) // it is shown again if that fails
 
 	return &graftv1.SyncFilesToConnectionResponse{
-		Warnings: slices.Concat(shadowedIncludeWarnings(shadowed), ignoresNotes(sourceDir), replaced), HistoryDiscarded: req.GetDiscardHistory(),
+		Warnings: slices.Concat(shadowedIncludeWarnings(shadowed), notes, replaced), HistoryDiscarded: req.GetDiscardHistory(),
 	}, nil
 }
 

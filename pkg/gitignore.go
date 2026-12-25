@@ -19,15 +19,15 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
-// The most that the braces of one line and of a whole .gitignore may cost, see gitignoreBraceCost.
+// The most that the braces of one line and of all .gitignore files may cost, see gitignoreBraceCost.
 const (
 	maxLineBraceCost = 1 << 20
 	maxFileBraceCost = 1 << 26
 )
 
-// parseGitignoreToMutagenIgnores reads dir's .gitignore and converts its
+// parseGitignoreToMutagenIgnores reads the .gitignore files in dir and below it, and converts their
 // patterns into Mutagen-syntax ignore patterns. Returns nil when no
-// .gitignore exists, and an error if it cannot be read. Lines that match no file in git,
+// .gitignore exists. The result has an error if the one in dir cannot be read. Lines that match no file in git,
 // and that Mutagen refuses or reads as another path, are skipped and logged. Braces hold alternatives
 // as in Mutagen, unless they cost too much. Then they are plain characters
 // as in git.
@@ -45,8 +45,20 @@ const (
 // reconfigure API); EstablishSynchronization terminates and recreates a
 // session when its recorded ignores no longer match the patterns returned
 // here.
-func parseGitignoreToMutagenIgnores(dir string) ([]string, error) {
-	rd, err := readGitignore(dir)
+func parseGitignoreToMutagenIgnores(dir string) *gitignoreTree {
+	tree := &gitignoreTree{root: withoutLinks(dir)}
+	if home, err := os.UserHomeDir(); err == nil {
+		tree.stateFolder = withoutLinks(graftStateHome(home))
+	}
+
+	tree.readFrom("", nil)
+
+	return tree
+}
+
+// parse returns the patterns of the .gitignore in dir.
+func (tree *gitignoreTree) parse(dir string) ([]string, error) {
+	rd, err := readGitignore(filepath.Join(tree.root, dir))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
@@ -62,22 +74,20 @@ func parseGitignoreToMutagenIgnores(dir string) ([]string, error) {
 
 	var skippedLines []int
 
-	fileBraceCost := 0
-
 	for i, line := range lines {
 		pattern := trimGitignoreLine(line)
 		if pattern == "" || strings.HasPrefix(pattern, "#") {
 			continue
 		}
 
-		pattern = gitignorePatternToMutagen(pattern)
+		pattern = gitignorePatternToMutagen(gitignorePatternFrom(dir, pattern))
 		braceCost := gitignoreBraceCost(pattern)
 
-		if braceCost > maxLineBraceCost || fileBraceCost+braceCost > maxFileBraceCost ||
+		if braceCost > maxLineBraceCost || tree.braceCost+braceCost > maxFileBraceCost ||
 			mutagenignore.EnsurePatternValid(pattern) != nil {
 			pattern = escapeGitignorePattern(pattern)
 		} else {
-			fileBraceCost += braceCost
+			tree.braceCost += braceCost
 		}
 
 		// Mutagen refuses the whole list for one pattern that is not valid.
@@ -88,6 +98,10 @@ func parseGitignoreToMutagenIgnores(dir string) ([]string, error) {
 		}
 
 		ignores = append(ignores, pattern)
+
+		if dir != "" && tree.isTooLargeWith(pattern) {
+			break
+		}
 	}
 
 	if len(skippedLines) > 0 {

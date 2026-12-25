@@ -3,6 +3,7 @@ package graft
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -79,7 +80,7 @@ func TestIgnoresOnlyGetStricterByThemselves(t *testing.T) {
 			st.endSession(t)
 			st.connect(t)
 			test.That(t, st.waitForRemote(t, "c"), test.ShouldNotContainKey, ".env")
-			test.That(t, st.syncWarnings(t, false), test.ShouldHaveLength, 1)
+			test.That(t, st.syncWarnings(t, false), test.ShouldHaveLength, 2) // also that log is left out now
 
 			test.That(t, st.syncWarnings(t, true), test.ShouldBeEmpty)
 			test.That(t, waitFor(t, func() bool { return readFiles(t, st.remoteDir)[".env"] == "mine" }), test.ShouldBeNil)
@@ -175,14 +176,33 @@ func TestIgnoresBelongToTheDirectory(t *testing.T) {
 	test.That(t, syncIgnoresPath(filepath.Join(top, "gone")), test.ShouldBeEmpty)
 }
 
-// TestIgnoresLess goes through all pairs of short lists of patterns.
+// ignoredPaths returns which of some files the patterns ignore.
+func ignoredPaths(t *testing.T, patterns []string) [5]bool {
+	t.Helper()
+
+	ignorer, err := mutagenignore.NewIgnorer(patterns)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ignored [5]bool
+
+	for i, path := range []string{"a", "b", "ab", "d/a", "d/b"} {
+		status, _ := ignorer.Ignore(path, false)
+		ignored[i] = status == ignore.IgnoreStatusIgnored
+	}
+
+	return ignored
+}
+
+// TestIgnoresLess goes through all pairs of short lists of patterns, also to merge them.
 func TestIgnoresLess(t *testing.T) {
 	lists := [][]string{nil}
 
 	for start, length := 0, 0; length < 3; length++ {
 		end := len(lists)
 		for _, list := range lists[start:end] {
-			for _, pattern := range []string{"a", "b", "a*", "!a", "!*b"} {
+			for _, pattern := range []string{"a", "b", "a*", "!a", "!*b", "/d/**/*", "!/d/**/b", "/d/a"} {
 				lists = append(lists, append(list[:len(list):len(list)], pattern))
 			}
 		}
@@ -190,24 +210,29 @@ func TestIgnoresLess(t *testing.T) {
 		start = end
 	}
 
-	ignored := make([][3]bool, len(lists))
+	ignored := make([][5]bool, len(lists))
 
 	for i, list := range lists {
-		ignorer, err := mutagenignore.NewIgnorer(list)
-		test.That(t, err, test.ShouldBeNil)
-
-		for j, path := range []string{"a", "b", "ab"} {
-			status, _ := ignorer.Ignore(path, false)
-			ignored[i][j] = status == ignore.IgnoreStatusIgnored
-		}
+		ignored[i] = ignoredPaths(t, list)
 	}
 
 	for i, before := range lists {
 		for j, patterns := range lists {
-			for path := range 3 {
+			merged := mergeIgnores(before, patterns)
+			mergedIgnores := ignoredPaths(t, merged)
+
+			for path := range 5 {
 				if ignored[i][path] && !ignored[j][path] && !ignoresLess(patterns, before) {
 					t.Fatalf("%q ignores less than %q", patterns, before)
 				}
+
+				if (ignored[i][path] || ignored[j][path]) && !mergedIgnores[path] {
+					t.Fatalf("%q ignores less than %q or %q", merged, before, patterns)
+				}
+			}
+
+			if again := mergeIgnores(merged, patterns); !slices.Equal(again, merged) {
+				t.Fatalf("%q and then %q for %q and %q", merged, again, before, patterns)
 			}
 		}
 
@@ -216,4 +241,10 @@ func TestIgnoresLess(t *testing.T) {
 	}
 
 	test.That(t, ignoresLess([]string{"b", "a"}, []string{"a", "b", "!c"}), test.ShouldBeFalse)
+
+	// No old rule can match what these exceptions match.
+	old := []string{"*.log", "modules/", "/d/**/*"}
+	test.That(t, ignoresLess(append(old, "/e/**/*", "!/e/**/keep"), old), test.ShouldBeFalse)
+	test.That(t, ignoresLess(append(old, "!/d/**/keep"), old), test.ShouldBeTrue)
+	test.That(t, ignoresLess(append(old, "!/e/**/keep.log"), old), test.ShouldBeTrue)
 }

@@ -784,20 +784,6 @@ func (conn *Connection) establishSynchronization(
 		// new includes alter the ignore list), and the map entry is replaced below.
 	}
 
-	// Assembled here, past the no-op returns above, so the shadowed-include
-	// check runs only when a session is genuinely (re)created rather than on
-	// every reconcile tick.
-	stateFolders := stateFolderIgnores(syncIntent, conn.HomeDir())
-
-	ignores, err := settleSyncIgnores(ctx, syncManager, syncSessionName(conn.Name(), syncIntent), syncIntent.FromLocal, stateFolders)
-	if err != nil {
-		return nil, err
-	}
-
-	ignores = applySyncIncludes(ignores, syncIntent.SyncInclude)
-	shadowed := shadowedSyncIncludes(ignores, syncIntent.SyncInclude)
-	ignores = append(ignores, stateFolders...)
-
 	betaConfig, betaErr := syncBetaConfiguration(syncIntent)
 	if betaErr != nil {
 		return nil, errors.WrapPrefix(betaErr, "invalid sync permission modes")
@@ -816,6 +802,20 @@ func (conn *Connection) establishSynchronization(
 	if _, connErr := conn.lockedDaemon().lockedRemoteClientConn(); connErr != nil {
 		return nil, errors.New("connection is not available")
 	}
+
+	// Assembled here, past the no-op returns above, so the shadowed-include
+	// check runs only when a session is genuinely (re)created rather than on
+	// every reconcile tick, also while the remote can not take the sync.
+	stateFolders := stateFolderIgnores(syncIntent, conn.HomeDir())
+
+	ignores, err := settleSyncIgnores(ctx, syncManager, syncSessionName(conn.Name(), syncIntent), syncIntent.FromLocal, stateFolders)
+	if err != nil {
+		return nil, err
+	}
+
+	ignores = applySyncIncludes(ignores, syncIntent.SyncInclude)
+	shadowed := shadowedSyncIncludes(ignores, syncIntent.SyncInclude)
+	ignores = append(ignores, stateFolders...)
 
 	if err = resetSession(ctx, syncManager, syncSessionName(conn.Name(), syncIntent), discardHistory); err != nil {
 		conn.forgetSync(syncIntent.FromLocal) // the session can be paused, and reconcile resumes it
@@ -1155,6 +1155,10 @@ func (conn *Connection) establishSession(
 	if existing != nil {
 		slog.InfoContext(ctx, "session configuration changed; moving sync history to a new session",
 			"session_id", existing.GetIdentifier(), "new_session_id", sessionID, "name", sessionName)
+
+		if err := noteLeftOutFiles(existing.GetIdentifier(), alphaPath, config.GetIgnores()); err != nil {
+			slog.WarnContext(ctx, "error finding files that are ignored now", "name", sessionName, "error", err)
+		}
 
 		if err := replaceSyncSession(ctx, syncManager, existing.GetIdentifier(), sessionID); err != nil {
 			return "", err

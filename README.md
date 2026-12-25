@@ -273,22 +273,34 @@ local `git gc`/repack re-transfers the rewritten packfiles.
 
 ## Syncing gitignored files (e.g. generated code)
 
-By default sync skips what the `.gitignore` at the top of the synced directory
-ignores. It does not read `.gitignore` files in directories below that, your
-global one or `.git/info/exclude`, so add their lines to the top one if those
-files should stay on your machine. Unlike in git, `*.{jpg,png}` means both
-endings, and upper and lower case always differ, also on a Mac.
+By default sync skips what the `.gitignore` files in the synced directory and
+below it ignore, also if git tracks the file. It does not read your global one or
+`.git/info/exclude`, which are only for your machine, so add their lines to a
+`.gitignore` if those files should stay there. Unlike in git, `*.{jpg,png}` means
+both endings, and upper and lower case always differ, also on a Mac.
 
-Graft reads `.gitignore` when it connects. New rules apply from then on, on
-whichever side you wrote them. If the file ignores less than before, the old
-rules stay in use too, and `graft sync` and `graft status` say so. This is also
-so after you switch to a branch with fewer rules, or if the file is missing or can
-not be read. Like git, graft does not follow a `.gitignore` that is a symbolic link,
-so use a copy. `graft sync --reset-ignores` takes the file as it is now, and then
-syncs what only the old rules left out. A directory that you rename, or make anew
-and connect as a new one, starts with the file.
+**A file is left out if a `.gitignore` ignores it now, or did at an earlier connect.**
+`graft sync --reset-ignores` forgets the earlier ones. So a change to a `.gitignore`, on either side,
+never sends a file by itself.
 
-That is usually what you want, but not for generated files you deliberately
+- Graft reads the files when it connects. `graft sync` alone does not apply new rules, so connect
+  again after you add or rename a directory whose own `.gitignore` names files that should not be synced.
+- After you remove a rule, or switch to a branch with fewer rules, the old ones still count. `graft sync`
+  says so at once, and `graft status` from the next connect on. For a directory that is gone, neither
+  says anything.
+- A new exception, such as `!keep.log`, needs `--reset-ignores` if an old rule could match the same
+  file. Otherwise it counts at the next connect.
+- Files that were synced before and are ignored now stay on both sides as they are. `graft status` tells
+  how many there are and names a few, until `graft sync` has said so too. If more files are left out
+  before that, it tells of those instead.
+- A synced directory that you rename, or make anew and connect as a new one, starts with its files.
+- Like git, graft does not follow a `.gitignore` that is a symbolic link, so use a copy. If one below the
+  top is a link or can not be read, nothing in its directory is synced until that is corrected, and
+  graft names it. If it is the one at the top, the old rules stay, or if there are none, the sync fails.
+- If the files below the top have more than about 20,000 rules, or fewer in directories with long
+  paths, new ones there do not count, and graft says so. The first sync of such a directory fails.
+
+Leaving out ignored files is usually what you want, but not for generated files you deliberately
 keep out of git yet still need on both ends, like generated protobufs for
 example, that a build on the remote produces and you want mirrored back locally.
 

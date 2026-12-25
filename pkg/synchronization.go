@@ -225,9 +225,8 @@ func stateFolderIgnores(intent SynchronizationIntent, remoteHome string) []strin
 	var ignores []string
 
 	add := func(folder, root string) {
-		escape := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `{`, `\{`)
 		if inside, ok := hasPathPrefix(folder, root); ok && inside != "" {
-			ignores = append(ignores, escape.Replace(inside))
+			ignores = append(ignores, pathPatternEscaper.Replace(inside))
 		}
 	}
 

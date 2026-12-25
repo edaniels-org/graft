@@ -282,7 +282,7 @@ graph LR
 
 When `graft sync` is called, the local daemon:
 
-1. Reads `.gitignore` rules from the source directory, and ignores graft's own state folder if the synced directory contains it
+1. Reads the `.gitignore` files in the source directory and below it, and ignores graft's own state folder if the synced directory contains it
 2. Creates the remote directory
 3. Creates a mutagen sync session with `TwoWayResolved` mode, or resumes the paused one
 4. If the session is halted, not connected or can not scan a side, resumes it to see whether the cause is gone, and otherwise returns an error that says what is wrong
@@ -321,7 +321,21 @@ The same goes for `.git` in every directory, since git on the local machine goes
 
 Mutagen can not change the configuration of a session. If the ignore rules, which come from `.gitignore` and `syncInclude`, or the file modes differ from those of the session when graft establishes the sync, `establishSession` makes a new one and moves the history to it.
 
-`.gitignore` is synced itself, so it can change on either side. The rules of a directory therefore only get stricter by themselves. `settleSyncIgnores` saves them in `graft-ignores` in the sync state directory, under the inode and the name of the directory without links and in lower case, so that all its spellings and connections share them. The device number is not part of it, since it can change when a disk is mounted again. If `.gitignore` ignores less than the saved rules, these stay and its new ones follow, until `graft sync --reset-ignores`. A directory without saved rules, for example one that was made anew, starts with those of its session, and otherwise with the file. If that can not be read, or is a link, the sync fails. An inode can be used again for another directory of that name, which then has the old rules too until they are reset.
+Mutagen takes one list of patterns, in which the last match decides. `gitignoreTree` puts the patterns of deeper `.gitignore` files later, with their directory in front: in `sub`, `/a` becomes `/sub/a`, and `a` becomes `/sub/**/a`. It does not enter directories that the rules so far ignore, so `node_modules` costs nothing. It reads each other directory once whenever a sync is set up and in each `graft sync`, about 0.2 seconds for 100,000 files, but not for `graft status`. In a scan, a path skips all patterns of directories that it is not in, which is a change in our Mutagen fork. So 3,800 patterns of 480 files cost 0.6 seconds for 188,000 paths.
+
+`.gitignore` files are synced themselves, so they can change on either side. Therefore a file is left out if a `.gitignore` ignores it now, or did at an earlier connect, until `graft sync --reset-ignores`. `settleSyncIgnores` sees to that whenever a sync is set up:
+
+- If the files ignore all that the saved patterns ignore (`ignoresLess`), the patterns of the files are used and saved.
+- Otherwise `mergeIgnores` adds to the saved patterns. The last match decides, so it repeats a rule if an old exception would win over it, and adds a new exception only if `canMatchSame` shows that no old rule matches the same file. That goes by the start and the last part of the patterns, so in doubt a file is left out although no `.gitignore` ever ignored it.
+- Patterns of a directory that does not exist wait at the end without a note, for the case that it comes back.
+
+The patterns are saved in `graft-ignores` in the sync state directory, under the inode and the name of the directory without links and in lower case, so that all its spellings and connections share them, and with a lock for each directory. The device number is not part of it, since it can change when a disk is mounted again. A directory without saved patterns, for example one that was made anew, starts with those of its session, and otherwise with the files. An inode can be used again for another directory of that name, which then has the old rules too until they are reset.
+
+If the file at the top can not be read, or is a link, the saved patterns stay, or if there are none, the sync fails. For one below that, the session gets a pattern for all of its directory, which is not saved, so it ends once the file can be read.
+
+A remote can write any `.gitignore`, so there are two limits. Each pattern has the path of its directory in front, so a small file can become large, and Mutagen can not start a session with more than 100 MB. So the files below the top may add 4 MB, where each pattern counts as 200 bytes more than its length, and old patterns may add as much. Beyond that only the file at the top is merged. And after 5 million comparisons of a rule with an exception, less than a second, the rest count as matching, so that more is left out.
+
+What `graft status` says about ignores is saved next to the rules when the sync is set up, so that it does not read the tree. If `establishSession` replaces a session because its ignores changed, `noteLeftOutFiles` looks in the history of the old one for files that the new patterns ignore. The first cycle of the new session takes them out of the history, so each change is told once. All of this comes after the remote directory is made, since graft tries again every second if that fails.
 
 Each side watches its directory for changes. On Linux that takes one inotify watch per directory, ignored ones included. If a side can not watch its directory, usually because the system limit is reached (`fs.inotify.max_user_watches`), it scans the whole directory every 10 seconds instead, and tries to watch again each time. Its daemon log then has a warning with "Checking ... for changes only every 10s".
 
