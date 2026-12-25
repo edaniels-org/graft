@@ -1,20 +1,28 @@
 package graft
 
 import (
-	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	"github.com/denormal/go-gitignore"
 	"github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore"
 	mutagenignore "github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore/mutagen"
 )
 
+// The most that the braces of one line and of a whole .gitignore may cost, see gitignoreBraceCost.
+const (
+	maxLineBraceCost = 1 << 20
+	maxFileBraceCost = 1 << 26
+)
+
 // parseGitignoreToMutagenIgnores reads dir's .gitignore and converts its
 // patterns into Mutagen-syntax ignore patterns. Returns nil when no
-// .gitignore exists or it cannot be read.
+// .gitignore exists or it cannot be read. Lines that Mutagen refuses and
+// that match no file in git are skipped and logged. Braces hold alternatives
+// as in Mutagen, unless they cost too much. Then they are plain characters
+// as in git.
 //
 // Git and Mutagen ignore syntaxes are close but not identical: Mutagen's
 // doublestar matching lets a trailing "/**" match the directory itself
@@ -35,18 +43,124 @@ func parseGitignoreToMutagenIgnores(dir string) []string {
 		return nil
 	}
 
-	parser := gitignore.NewParser(bytes.NewReader(rd), func(_ gitignore.Error) bool {
-		return true
-	})
+	// Going through runes replaces invalid UTF-8, which a session can not store.
+	lines := strings.Split(string([]rune(string(rd))), "\n")
+	ignores := make([]string, 0, len(lines))
 
-	patterns := parser.Parse()
+	var skippedLines []int
 
-	ignores := make([]string, 0, len(patterns))
-	for _, pattern := range patterns {
-		ignores = append(ignores, gitignorePatternToMutagen(pattern.String()))
+	fileBraceCost := 0
+
+	for i, line := range lines {
+		pattern := trimGitignoreLine(line)
+		if pattern == "" || strings.HasPrefix(pattern, "#") {
+			continue
+		}
+
+		pattern = gitignorePatternToMutagen(pattern)
+		braceCost := gitignoreBraceCost(pattern)
+
+		if braceCost > maxLineBraceCost || fileBraceCost+braceCost > maxFileBraceCost ||
+			mutagenignore.EnsurePatternValid(pattern) != nil {
+			pattern = escapeGitignorePattern(pattern)
+		} else {
+			fileBraceCost += braceCost
+		}
+
+		// Mutagen refuses the whole list for one pattern that is not valid.
+		if mutagenignore.EnsurePatternValid(pattern) != nil {
+			skippedLines = append(skippedLines, i+1)
+
+			continue
+		}
+
+		ignores = append(ignores, pattern)
+	}
+
+	if len(skippedLines) > 0 {
+		slog.Warn("skipped .gitignore lines that match no file", "dir", dir,
+			"count", len(skippedLines), "first_lines", skippedLines[:min(5, len(skippedLines))])
 	}
 
 	return ignores
+}
+
+// gitignoreBraceCost returns about how many bytes Mutagen reads to match pattern once, or 0 if it has no braces.
+// Mutagen copies the pattern for each combination of alternatives. The result is only exact enough to compare it with
+// the limits, and can be too high.
+func gitignoreBraceCost(pattern string) int {
+	groups := strings.Split(pattern, "{")[1:]
+	if len(groups) == 0 {
+		return 0
+	}
+
+	// A copy costs about as much as reading 256 bytes even if the pattern is short.
+	cost := len(pattern) + 256
+
+	for _, group := range groups {
+		cost *= max(2, strings.Count(group, ",")+1)
+		if cost > maxLineBraceCost {
+			break
+		}
+	}
+
+	return cost
+}
+
+// escapeGitignorePattern returns pattern with a backslash before each character that is a plain one in git but not in
+// Mutagen. These are braces, and brackets inside a bracket expression, where a closing one is plain if it comes first.
+func escapeGitignorePattern(pattern string) string {
+	var escaped strings.Builder
+
+	inBrackets, isFirst := false, false
+
+	for i := 0; i < len(pattern); i++ {
+		char := pattern[i]
+
+		switch {
+		case char == '\\' && i+1 < len(pattern):
+			escaped.WriteByte(char)
+
+			i++
+		case char == '{', char == '}', inBrackets && (char == '[' || char == ']' && isFirst):
+			escaped.WriteByte('\\')
+		case char == '[':
+			inBrackets, isFirst = true, true
+
+			escaped.WriteByte(char)
+
+			if i+1 == len(pattern) || pattern[i+1] != '!' && pattern[i+1] != '^' {
+				continue
+			}
+
+			i++
+			escaped.WriteByte(pattern[i])
+
+			continue
+		case char == ']':
+			inBrackets = false
+		}
+
+		isFirst = false
+
+		escaped.WriteByte(pattern[i])
+	}
+
+	return escaped.String()
+}
+
+// trimGitignoreLine returns line without the carriage return, spaces and tabs at its end, and without what follows a
+// NUL. A space or tab that is escaped with a backslash stays.
+func trimGitignoreLine(line string) string {
+	line, _, _ = strings.Cut(strings.TrimSuffix(line, "\r"), "\x00")
+	trimmed := strings.TrimRight(line, " \t")
+
+	backslashes := len(trimmed) - len(strings.TrimRight(trimmed, "\\"))
+	if backslashes%2 == 1 && len(trimmed) < len(line) {
+		return line[:len(trimmed)+1]
+	}
+
+	return trimmed
 }
 
 // applySyncIncludes appends graft's syncInclude override patterns to the
@@ -170,8 +284,13 @@ func staticAncestorDirs(pattern string) []string {
 // ("/**/*/") so that it matches only the directory's contents, as in git,
 // rather than the directory itself. Leading "**/" and interior "/**/"
 // already behave the same under both syntaxes and pass through untouched,
-// as do negation ("!") and anchor ("/") prefixes.
+// as do negation ("!") and anchor ("/") prefixes. More than two stars in a
+// row mean the same as two in git.
 func gitignorePatternToMutagen(pattern string) string {
+	for strings.Contains(pattern, "***") {
+		pattern = strings.ReplaceAll(pattern, "***", "**")
+	}
+
 	switch {
 	case strings.HasSuffix(pattern, "/**"):
 		return pattern + "/*"

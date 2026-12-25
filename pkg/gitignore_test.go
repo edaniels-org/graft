@@ -1,9 +1,13 @@
 package graft
 
 import (
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore"
 	mutagenignore "github.com/mutagen-io/mutagen/pkg/synchronization/core/ignore/mutagen"
@@ -17,6 +21,7 @@ func TestGitignorePatternToMutagen(t *testing.T) {
 		{"/server/**/*proto/**", "/server/**/*proto/**/*"},
 		{"!/server/**/*proto/**", "!/server/**/*proto/**/*"},
 		{"build/**/", "build/**/*/"},
+		{"build/*****", "build/**/*"},
 		{"node_modules", "node_modules"},
 		{"*.pb.go", "*.pb.go"},
 		{"/target", "/target"},
@@ -52,6 +57,99 @@ func TestParseGitignoreToMutagenIgnores(t *testing.T) {
 			"*.log",
 		})
 	})
+
+	t.Run("lines that name no file are skipped and logged", func(t *testing.T) {
+		defer log.SetOutput(log.Writer())
+
+		for _, line := range []string{"/", "!/", "/ ", "//", "!//", "/.", "!", "[", "a[", "a[]", "{[!]", `a\`, "a**["} {
+			dir := t.TempDir()
+			gitignore := "*.log\n" + line + "\n.env\n"
+			test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o600), test.ShouldBeNil)
+
+			logFile, err := os.Create(filepath.Join(dir, "daemon.log"))
+			test.That(t, err, test.ShouldBeNil)
+
+			defer logFile.Close()
+
+			log.SetOutput(logFile)
+
+			test.That(t, parseGitignoreToMutagenIgnores(dir), test.ShouldResemble, []string{"*.log", ".env"})
+
+			logged, err := os.ReadFile(logFile.Name())
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, string(logged), test.ShouldContainSubstring, "count=1 first_lines=[2]")
+		}
+	})
+
+	t.Run("line endings, blanks at the end and unusual characters", func(t *testing.T) {
+		dir := t.TempDir()
+		gitignore := "a.txt\r\n  \n#comment\n\\#name\ntrailing \t\n!negated  \nescaped\\ \n" +
+			"backslash\\\\ \nin side\nsecret**\nnul\x00 more\nbytes\xff\xfe\nlast"
+		test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o600), test.ShouldBeNil)
+
+		test.That(t, parseGitignoreToMutagenIgnores(dir), test.ShouldResemble, []string{
+			"a.txt", "\\#name", "trailing", "!negated", "escaped\\ ",
+			"backslash\\\\", "in side", "secret**", "nul", "bytes\uFFFD\uFFFD", "last",
+		})
+	})
+}
+
+func TestGitignoreLinesWithPlainBracesAndBrackets(t *testing.T) {
+	for _, tc := range []struct {
+		line, ignored, synced string
+	}{
+		{"a{b", "a{b", "ab"},
+		{"a}b", "a}b", "ab"},
+		{"{**", "{x", "x"},
+		{"a[]b]", "a]", "ax"},
+		{"a[!]b]", "ax", "a]"},
+		{`{[]\]]`, "{]", "{x"},
+		{"[^a{[]", "x", "a"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			dir := t.TempDir()
+			test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(tc.line), 0o600), test.ShouldBeNil)
+
+			ignorer, err := mutagenignore.NewIgnorer(parseGitignoreToMutagenIgnores(dir))
+			test.That(t, err, test.ShouldBeNil)
+
+			status, _ := ignorer.Ignore(tc.ignored, false)
+			test.That(t, status, test.ShouldEqual, ignore.IgnoreStatusIgnored)
+
+			status, _ = ignorer.Ignore(tc.synced, false)
+			test.That(t, status, test.ShouldNotEqual, ignore.IgnoreStatusIgnored)
+		})
+	}
+}
+
+func TestGitignoreBracesAreAlternativesUpToALimit(t *testing.T) {
+	const (
+		common = "/{src,lib,test}/**/{gen,out}/*.{jpg,jpeg,png,gif,svg,webp}"
+		large  = "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"
+	)
+
+	tooManyGroups := strings.Repeat("{,}", 100) + "b"
+	tooManyAlternatives := strings.Repeat("{"+strings.Repeat(",", 1000)+"}", 10) + "b"
+	lines := append([]string{common, tooManyGroups, tooManyAlternatives}, slices.Repeat([]string{large}, 100_000)...)
+
+	dir := t.TempDir()
+	test.That(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(strings.Join(lines, "\n")), 0o600), test.ShouldBeNil)
+
+	parsed := make(chan []string, 1)
+
+	go func() { parsed <- parseGitignoreToMutagenIgnores(dir) }()
+
+	select {
+	case ignores := <-parsed:
+		test.That(t, len(ignores), test.ShouldEqual, len(lines))
+		test.That(t, ignores[0], test.ShouldEqual, common)
+		test.That(t, ignores[1], test.ShouldEqual, escapeGitignorePattern(tooManyGroups))
+		test.That(t, ignores[2], test.ShouldEqual, escapeGitignorePattern(tooManyAlternatives))
+		test.That(t, ignores[3], test.ShouldEqual, large)
+		test.That(t, ignores[len(ignores)-1], test.ShouldEqual, escapeGitignorePattern(large))
+	case <-time.After(time.Minute):
+		test.That(t, "still reading .gitignore after a minute", test.ShouldBeEmpty)
+	}
 }
 
 func TestApplySyncIncludes(t *testing.T) {
