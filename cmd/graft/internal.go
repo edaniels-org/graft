@@ -45,7 +45,7 @@ func reportCwd(ctx context.Context, pid uint64, cwd string) error {
 	}
 
 	unanswered := filepath.Join(sessionPath, "unanswered")
-	if info, statErr := os.Stat(unanswered); statErr == nil && time.Since(info.ModTime()) < reportCwdPause {
+	if info, statErr := os.Stat(unanswered); statErr == nil && time.Since(info.ModTime()).Abs() < reportCwdPause {
 		return errors.New("the daemon did not answer a moment ago")
 	}
 

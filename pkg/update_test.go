@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"go.viam.com/test"
 
@@ -133,10 +134,29 @@ func TestDownloadAndVerify(t *testing.T) {
 			},
 		}
 
+		// An update that was killed leaves this.
+		self, exeErr := os.Executable()
+		test.That(t, exeErr, test.ShouldBeNil)
+
+		self, exeErr = filepath.EvalSymlinks(self)
+		test.That(t, exeErr, test.ShouldBeNil)
+
+		// The other one is not graft's.
+		left, script := filepath.Join(filepath.Dir(self), "graft-update-1234"), filepath.Join(filepath.Dir(self), "graft-update-all")
+		for _, path := range []string{left, script} {
+			test.That(t, os.WriteFile(path, []byte("half"), 0o600), test.ShouldBeNil)
+			test.That(t, os.Chtimes(path, time.Time{}, time.Now().Add(-2*time.Hour)), test.ShouldBeNil)
+		}
+
+		defer os.Remove(script)
+
 		tmpPath, targetPath, dlErr := DownloadAndVerify(t.Context(), client, "v1.0.0")
 		test.That(t, dlErr, test.ShouldBeNil)
 
 		defer os.Remove(tmpPath)
+
+		test.That(t, localPathExists(left), test.ShouldBeFalse)
+		test.That(t, localPathExists(script), test.ShouldBeTrue)
 
 		written, readErr := os.ReadFile(tmpPath)
 		test.That(t, readErr, test.ShouldBeNil)

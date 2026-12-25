@@ -65,8 +65,8 @@ func listenUnixSocket(path string) (net.Listener, error) {
 }
 
 // replaceFile gives the file at path new content in one step. A reader never sees part of it, and the old content stays if
-// that fails or the process ends, and with sync also if the machine does. The file keeps its mode and owner, and a
-// symbolic link stays one. If there is no file, one is made with FilePerms.
+// that fails or the process ends, and with sync also if the machine does. The file keeps its owner, and its mode
+// without the rights of others, and a symbolic link stays one. If there is no file, one is made with FilePerms.
 func replaceFile(path string, content []byte, sync bool) error {
 	// It must be writable, even though replacing it would not need that.
 	old, err := os.OpenFile(path, os.O_WRONLY, 0)
@@ -94,15 +94,18 @@ func replaceFile(path string, content []byte, sync bool) error {
 	return err
 }
 
-// writeAndRename writes content to a new file next to the one at path, with the mode and owner that info has, and renames
-// it to that.
+// writeAndRename writes content to a new file next to the one at path, with the owner that info has and its mode without the
+// rights of others, and renames it to that.
 func writeAndRename(path string, content []byte, info os.FileInfo, sync bool) error {
 	path, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return errors.Wrap(err)
 	}
 
-	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	prefix := "." + filepath.Base(path) + "."
+	removeLeftovers(filepath.Dir(path), prefix)
+
+	file, err := os.CreateTemp(filepath.Dir(path), prefix+"*")
 	if err != nil {
 		return errors.Wrap(err)
 	}
@@ -115,7 +118,7 @@ func writeAndRename(path string, content []byte, info os.FileInfo, sync bool) er
 		}
 	}
 
-	if err := file.Chmod(info.Mode().Perm()); err != nil {
+	if err := file.Chmod(info.Mode().Perm() &^ 0o077); err != nil {
 		return errors.Wrap(err)
 	}
 
@@ -134,6 +137,23 @@ func writeAndRename(path string, content []byte, info os.FileInfo, sync bool) er
 	}
 
 	return errors.Wrap(os.Rename(file.Name(), path))
+}
+
+// removeLeftovers removes the files in dir that [os.CreateTemp] made with prefix, and that nobody has written to for an hour
+// because their process was killed.
+func removeLeftovers(dir, prefix string) {
+	entries, _ := os.ReadDir(dir) //nolint:errcheck // making a new file fails then too
+
+	for _, entry := range entries {
+		number, ok := strings.CutPrefix(entry.Name(), prefix)
+		if _, err := strconv.ParseUint(number, 10, 32); !ok || err != nil || !entry.Type().IsRegular() {
+			continue
+		}
+
+		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+			errors.Unchecked(os.Remove(filepath.Join(dir, entry.Name())))
+		}
+	}
 }
 
 // hasPathPrefix checks whether path has the given prefix on a directory boundary.
