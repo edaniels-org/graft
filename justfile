@@ -19,7 +19,10 @@ LD_FLAGS := '-ldflags "-w -s' + _LD_BUILD_VERSION + _LD_BUILD_UPDATE_URL + '"'
 GO_ENV_FLAGS := "GOBIN=$HOME/go/bin"
 GO_BUILD_FLAGS := '-trimpath ' + if env('RACE', 'false') == "true" { "-race" } else { "" }
 PLATFORMS := "linux-amd64 linux-arm64 darwin-arm64"
-LINT_GOOS_LIST := "linux darwin"
+
+# What to lint as os:cgo. The files that need cgo on macOS can only be linted there.
+
+LINT_TARGETS := if os() == "macos" { "linux:0 darwin:1" } else { "linux:0 darwin:0" }
 
 # Build a single platform binary (no embedding)
 build-graft os arch:
@@ -104,15 +107,15 @@ test-linux *ARGS:
         golang:1.26 go test -race {{ ARGS }} ./...
 
 go-lint:
-    @for goos in {{ LINT_GOOS_LIST }}; do \
-        echo "go fix (GOOS=$goos)..."; \
-        CGO_ENABLED=0 GOOS=$goos go fix ./... || exit 1; \
+    @for target in {{ LINT_TARGETS }}; do \
+        echo "go fix ($target)..."; \
+        CGO_ENABLED=${target#*:} GOOS=${target%:*} go fix ./... || exit 1; \
     done
     go tool gofumpt -l -w $(go list -f '{{{{.Dir}}' ./... | grep -v /gen/)
     [ -f ./custom-gcl ] && [ ./custom-gcl -nt .custom-gcl.yml ] || go tool golangci-lint custom
-    @for goos in {{ LINT_GOOS_LIST }}; do \
-        echo "golangci-lint (GOOS=$goos)..."; \
-        CGO_ENABLED=0 GOOS=$goos ./custom-gcl run -v --fix ./... || exit 1; \
+    @for target in {{ LINT_TARGETS }}; do \
+        echo "golangci-lint ($target)..."; \
+        CGO_ENABLED=${target#*:} GOOS=${target%:*} ./custom-gcl run -v --fix ./... || exit 1; \
     done
 
 just-lint:

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -238,45 +237,7 @@ func restart(ctx context.Context, originalArgs []string, originalEnv []string) e
 
 	slog.WarnContext(ctx, "restarting with command", "arg0", execAs, "args", newArgs)
 
-	if runtime.GOOS == "darwin" {
-		if err := receiveMissingPreemptSignals(); err != nil {
-			return err
-		}
-	}
-
-	if err := syscall.Exec(execAs, newArgs, originalEnv); err != nil {
-		return errors.Wrap(err)
-	}
-
-	return nil
-}
-
-// receiveMissingPreemptSignals sends this process SIGURG once per thread and waits for each to arrive. On macOS
-// syscall.Exec waits until as many SIGURG have arrived as the Go runtime has sent to its threads to preempt them.
-// File watcher callbacks run on dispatch threads, which macOS refuses to signal, so without this the wait can last
-// forever. The runtime counts at most one missing signal per thread, and any SIGURG makes up for one. All of them
-// have to arrive before the exec, because macOS can kill a program that gets a signal while it starts. The exec may
-// no longer wait for a preemption that comes after this function, so call it once the daemon has stopped its work.
-func receiveMissingPreemptSignals() error {
-	received := make(chan os.Signal, 1)
-	signal.Notify(received, syscall.SIGURG)
-
-	threads, _ := runtime.ThreadCreateProfile(nil)
-	for range threads {
-		if err := syscall.Kill(os.Getpid(), syscall.SIGURG); err != nil {
-			return errors.Wrap(err)
-		}
-
-		select {
-		case <-received:
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-
-	// A preemption by the runtime also ends a wait above, so the last signal can still be on its way.
-	time.Sleep(10 * time.Millisecond)
-
-	return nil
+	return replaceProcess(execAs, newArgs, originalEnv)
 }
 
 type runtimeContext struct {

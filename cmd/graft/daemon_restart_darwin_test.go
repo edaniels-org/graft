@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,29 +23,49 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
-const restartTestDirEnv = "GRAFT_TEST_RESTART_DIR"
+const (
+	restartTestEnv = "GRAFT_TEST_RESTART"
 
-// init makes this test binary the process that TestRestartAfterWatchingFiles starts, and also the one that
-// process restarts as.
+	afterWatchingFiles = "after-watching-files"
+	whileSignaled      = "while-signaled"
+)
+
+// init makes this test binary the process that the tests below restart, and also the one that it restarts as.
 func init() {
-	dir := os.Getenv(restartTestDirEnv)
-	if dir == "" {
+	restarts := map[string]func(dir string) error{
+		afterWatchingFiles: watchFilesAndRestart,
+		whileSignaled:      restartWhileSignaled,
+	}
+
+	run, ok := restarts[os.Getenv(restartTestEnv)]
+	if !ok {
 		return
 	}
 
 	processMain = func() {
 		if slices.Contains(os.Args, "--is-restart") {
-			os.Stdout.WriteString(restartedMessage(os.Getpid()))
+			// Go gives its children the limit on open files that it was started with.
+			limit, err := exec.CommandContext(context.Background(), "/bin/sh", "-c", "ulimit -Sn").Output()
+			if err != nil {
+				panic(err)
+			}
+
+			os.Stdout.WriteString(restartedMessage(os.Getpid(), strings.TrimSpace(string(limit))))
 
 			return
 		}
 
-		panic(watchFilesAndRestart(dir))
+		dir, err := os.Getwd()
+		if err != nil {
+			panic(err)
+		}
+
+		panic(run(dir))
 	}
 }
 
-func restartedMessage(pid int) string {
-	return fmt.Sprintf("restarted as pid %d\n", pid)
+func restartedMessage(pid int, openFilesLimit string) string {
+	return fmt.Sprintf("restarted as pid %d with at most %s open files\n", pid, openFilesLimit)
 }
 
 // watchFilesAndRestart collects garbage while the callbacks of several file watchers run, as in a daemon with
@@ -83,16 +106,51 @@ func watchFilesAndRestart(dir string) error {
 	return restart(context.Background(), os.Args, os.Environ())
 }
 
-func TestRestartAfterWatchingFiles(t *testing.T) {
+// restartWhileSignaled restarts while this process gets signals all the time, as one does whose children end or whose
+// goroutines are preempted. It only returns if that fails.
+func restartWhileSignaled(string) error {
+	for _, sig := range []syscall.Signal{syscall.SIGCHLD, syscall.SIGURG} {
+		received := make(chan os.Signal, 1)
+		signal.Notify(received, sig)
+
+		go func() {
+			for {
+				errors.Unchecked(syscall.Kill(os.Getpid(), sig))
+			}
+		}()
+
+		<-received
+	}
+
+	return restart(context.Background(), os.Args, os.Environ())
+}
+
+// testRestart starts this test binary to restart as the given value of restartTestEnv says.
+func testRestart(t *testing.T, how string) {
+	t.Helper()
+
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, os.Args[0]) //nolint:gosec // this test binary
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `ulimit -Sn 200 && exec "$0"`, os.Args[0]) //nolint:gosec // this test binary
 
-	cmd.Env = append(os.Environ(), restartTestDirEnv+"="+t.TempDir())
+	cmd.Dir = t.TempDir()
+
+	cmd.Env = append(os.Environ(), restartTestEnv+"="+how)
 	output, err := cmd.CombinedOutput()
 
 	test.That(t, context.Cause(ctx), test.ShouldBeNil)
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, string(output), test.ShouldContainSubstring, restartedMessage(cmd.Process.Pid))
+	test.That(t, string(output), test.ShouldContainSubstring, restartedMessage(cmd.Process.Pid, "200"))
+}
+
+func TestRestartAfterWatchingFiles(t *testing.T) {
+	testRestart(t, afterWatchingFiles)
+}
+
+func TestRestartWhileSignaled(t *testing.T) {
+	// A signal ends only some of the restarts that do not guard against it.
+	for range 10 {
+		testRestart(t, whileSignaled)
+	}
 }

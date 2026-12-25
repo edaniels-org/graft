@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,6 +11,10 @@ import (
 )
 
 func TestVersionBinaryOutput(t *testing.T) {
+	if gitPath, err := os.Stat(filepath.Join("..", "..", ".git")); err == nil && !gitPath.IsDir() {
+		t.Skip("go build records no revision in a git worktree")
+	}
+
 	// Run graft --version; urfave/cli prints "graft version <ver>\n" to stdout.
 	out, err := exec.CommandContext(t.Context(), testGraftBinary, "--version").CombinedOutput()
 	test.That(t, err, test.ShouldBeNil)
