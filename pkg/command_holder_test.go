@@ -400,7 +400,7 @@ func TestCommandRegistryAdoptHolders(t *testing.T) {
 				test.That(t, exited.Run(), test.ShouldBeNil)
 
 				// The command the dead holder ran, still alive in its own group.
-				orphan, err := ExecuteLocalCommand(t.Context(), []string{"sleep", "300"}, false, false, false)
+				orphan, err := ExecuteLocalCommand(t.Context(), []string{"sleep", "300"}, nil, false, false)
 				test.That(t, err, test.ShouldBeNil)
 
 				orphanDone := make(chan struct{})

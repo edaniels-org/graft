@@ -23,7 +23,7 @@ import (
 func startManagedCommand(t *testing.T, reg *CommandRegistry, command []string, spec ManagedCommandSpec) *ManagedCommand {
 	t.Helper()
 
-	cmd, err := ExecuteLocalCommand(t.Context(), command, false, false, false)
+	cmd, err := ExecuteLocalCommand(t.Context(), command, nil, false, false)
 	test.That(t, err, test.ShouldBeNil)
 
 	managed, err := reg.Register(cmd, spec)
@@ -325,7 +325,7 @@ func TestCommandRegistryReconcileStaleKillsLeftovers(t *testing.T) {
 // The shell of a command dies with the daemon on Linux, and leaves what it started. After that the id of its group can go
 // to another one, whose leader can have ended too.
 func TestIsGroupOfCommandWithoutItsLeader(t *testing.T) {
-	leftover, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "sleep 300 >/dev/null 2>&1 &"}, false, false, false)
+	leftover, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "sleep 300 >/dev/null 2>&1 &"}, nil, false, false)
 	test.That(t, err, test.ShouldBeNil)
 
 	_, err = leftover.Wait()
@@ -345,7 +345,7 @@ func TestIsGroupOfCommandWithoutItsLeader(t *testing.T) {
 // On macOS only the start time tells the first process of a command from a later one with its PID, which can start in the
 // same second.
 func TestIsGroupOfCommandWithAnotherStartTime(t *testing.T) {
-	other, err := ExecuteLocalCommand(t.Context(), []string{"sleep", "300"}, false, false, false)
+	other, err := ExecuteLocalCommand(t.Context(), []string{"sleep", "300"}, nil, false, false)
 	test.That(t, err, test.ShouldBeNil)
 	t.Cleanup(func() {
 		errors.Unchecked(other.Signal(SignalKill))

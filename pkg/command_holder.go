@@ -116,6 +116,8 @@ type holderLaunch struct {
 	Argv           []string `json:"argv"`
 	ExtraEnv       []string `json:"extraEnv"`
 	Pty            bool     `json:"pty"`
+	Rows           int64    `json:"rows,omitempty"`
+	Cols           int64    `json:"cols,omitempty"`
 	RedirectStdout bool     `json:"redirectStdout"`
 	RedirectStderr bool     `json:"redirectStderr"`
 	Display        string   `json:"display"`
@@ -283,7 +285,7 @@ func startCommandHolder(dir, id string, launchReader io.Reader) (*commandHolder,
 	}
 
 	cmd, err := ExecuteLocalCommand(context.Background(), launch.Argv,
-		launch.Pty, launch.RedirectStdout, launch.RedirectStderr, launch.ExtraEnv...)
+		terminalSize(launch.Pty, launch.Rows, launch.Cols), launch.RedirectStdout, launch.RedirectStderr, launch.ExtraEnv...)
 	if err != nil {
 		return nil, err
 	}

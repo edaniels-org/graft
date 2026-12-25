@@ -596,6 +596,8 @@ message StartCommand {
   // name that identifies the command like its id does; optional. The daemon refuses a name that a running
   // command has. Of several commands with one name, the name means the running one, or else the newest.
   string name = 15;
+
+  WindowChange window = 16; // the first size of the pseudo terminal; optional
 }
 
 // AttachCommand re-attaches a client to a managed command, replaying buffered

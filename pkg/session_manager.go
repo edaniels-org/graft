@@ -587,6 +587,7 @@ func (mgr *SessionManager) RunCommand(runCtx context.Context, start *graftv1.Sta
 		start.GetRedirectStderr(),
 		start.GetPersistence(),
 		start.GetName(),
+		start.GetWindow(),
 	)
 	if err != nil {
 		return nil, errors.Wrap(err)

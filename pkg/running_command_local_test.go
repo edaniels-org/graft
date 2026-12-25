@@ -41,7 +41,7 @@ func TestExecuteLocalCommandNonPtyGetsOwnProcessGroup(t *testing.T) {
 	cmd, err := ExecuteLocalCommand(
 		t.Context(),
 		[]string{"sh", "-c", "read line"},
-		false, // no pty
+		nil,   // no pty
 		false, // no redirect stdout
 		false, // no redirect stderr
 	)
@@ -66,7 +66,7 @@ func TestLocalCommandSignalReachesGrandchildren(t *testing.T) {
 	cmd, err := ExecuteLocalCommand(
 		t.Context(),
 		[]string{"sh", "-c", "sleep 300 & echo $!; wait"},
-		false, // no pty
+		nil,   // no pty
 		false, // no redirect stdout
 		false, // no redirect stderr
 	)
@@ -92,7 +92,7 @@ func TestLocalCommandSignalKill(t *testing.T) {
 	cmd, err := ExecuteLocalCommand(
 		t.Context(),
 		[]string{"sh", "-c", "trap '' TERM; read line"},
-		false, // no pty
+		nil,   // no pty
 		false, // no redirect stdout
 		false, // no redirect stderr
 	)
@@ -109,7 +109,7 @@ func TestLocalCommandSignalKill(t *testing.T) {
 
 // A command that is paused has not ended.
 func TestLocalCommandWaitsWhilePaused(t *testing.T) {
-	cmd, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "read line; exit 7"}, false, false, false)
+	cmd, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "read line; exit 7"}, nil, false, false)
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, cmd.Signal("STOP"), test.ShouldBeNil)
 
@@ -148,7 +148,7 @@ func TestCommandRunsOnlyInItsDirectory(t *testing.T) {
 }
 
 func TestLocalCommandClosesItsPipes(t *testing.T) {
-	cmd, err := ExecuteLocalCommand(t.Context(), []string{"true"}, false, false, false)
+	cmd, err := ExecuteLocalCommand(t.Context(), []string{"true"}, nil, false, false)
 	test.That(t, err, test.ShouldBeNil)
 
 	_, err = cmd.Wait()
@@ -175,7 +175,7 @@ func TestExecuteLocalCommandRedirectStdoutCompletes(t *testing.T) {
 	cmd, err := ExecuteLocalCommand(
 		t.Context(),
 		[]string{"echo", "hello"},
-		false, // no pty
+		nil,   // no pty
 		true,  // redirect stdout
 		false, // no redirect stderr
 	)
@@ -213,7 +213,7 @@ func TestExecuteLocalCommandRedirectStderrCompletes(t *testing.T) {
 	cmd, err := ExecuteLocalCommand(
 		t.Context(),
 		[]string{"sh", "-c", "echo err >&2"},
-		false, // no pty
+		nil,   // no pty
 		false, // no redirect stdout
 		true,  // redirect stderr
 	)
@@ -248,7 +248,8 @@ func TestExecuteLocalCommandRedirectStderrCompletes(t *testing.T) {
 }
 
 func TestExecuteLocalCommandPtyWithBothOutputsRedirected(t *testing.T) {
-	cmd, err := ExecuteLocalCommand(t.Context(), []string{"sh", "-c", "read line; echo out $line; echo err >&2; exit 3"}, true, true, true)
+	cmd, err := ExecuteLocalCommand(t.Context(),
+		[]string{"sh", "-c", "read line; echo out $line; echo err >&2; exit 3"}, terminalSize(true, 0, 0), true, true)
 	test.That(t, err, test.ShouldBeNil)
 	t.Cleanup(cmd.Release)
 

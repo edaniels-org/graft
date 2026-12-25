@@ -286,7 +286,7 @@ sleep 1 while 1;
 
 				t.Run(fmt.Sprintf("%s hook=%t %s", shellPath, hook != "", tc.name), func(t *testing.T) {
 					cmd, err := ExecuteLocalCommand(t.Context(),
-						makeCommandWrappedInShell(shellPath, "/", tc.script, nil, false, hook), false, true, true)
+						makeCommandWrappedInShell(shellPath, "/", tc.script, nil, false, hook), nil, true, true)
 					test.That(t, err, test.ShouldBeNil)
 					t.Cleanup(cmd.Release)
 
@@ -353,7 +353,7 @@ func TestSignalWhileMiseHookRuns(t *testing.T) {
 	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash"), "/bin/bash")) {
 		for _, command := range []string{"sleep 300", "read line"} {
 			cmd, err := ExecuteLocalCommand(t.Context(), makeCommandWrappedInShell(shellPath, "", "export READY="+ready+"; "+command,
-				nil, false, NewEnvProviderSet().ShellHookPrefix(shellPath)), false, true, true)
+				nil, false, NewEnvProviderSet().ShellHookPrefix(shellPath)), nil, true, true)
 			test.That(t, err, test.ShouldBeNil)
 			t.Cleanup(cmd.Release)
 
@@ -373,7 +373,7 @@ func TestSignalWhileMiseHookRuns(t *testing.T) {
 func TestBashReplacesItselfWithCommand(t *testing.T) {
 	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash"), "/bin/bash")) {
 		cmd, err := ExecuteLocalCommand(t.Context(),
-			makeCommandWrappedInShell(shellPath, "/", "sh -c 'echo $$'", nil, false, ""), false, true, true)
+			makeCommandWrappedInShell(shellPath, "/", "sh -c 'echo $$'", nil, false, ""), nil, true, true)
 		test.That(t, err, test.ShouldBeNil)
 		t.Cleanup(cmd.Release)
 

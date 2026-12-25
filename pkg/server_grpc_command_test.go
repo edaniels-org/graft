@@ -550,3 +550,27 @@ func TestCommandSignalerPassesUnreadStdin(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, exitStatus, test.ShouldEqual, 42)
 }
+
+func TestTerminalHasItsSizeFromTheStart(t *testing.T) {
+	daemon := connectToTestLocalDaemon(t, startTestRemoteDaemon(t))
+
+	for _, persistence := range []graftv1.CommandPersistence{
+		graftv1.CommandPersistence_COMMAND_PERSISTENCE_KILL,
+		graftv1.CommandPersistence_COMMAND_PERSISTENCE_KEEP,
+	} {
+		for want, window := range map[string]*graftv1.WindowChange{
+			"37 111": {Height: 37, Width: 111},
+			"40 80":  nil, // an older client
+		} {
+			req := startShellRequest("stty size", "conn1")
+			req.GetStart().AllocatePty = true
+			req.GetStart().Persistence = persistence
+			req.GetStart().Window = window
+
+			_, rc := openRunningCommand(t, daemon, req)
+			output, err := io.ReadAll(rc.Stdout())
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, strings.TrimSpace(string(output)), test.ShouldEqual, want)
+		}
+	}
+}

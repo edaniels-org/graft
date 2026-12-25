@@ -332,7 +332,7 @@ func TestCommandEndsIfItsClientLeavesWhileItStarts(t *testing.T) {
 		started := make(chan error, 1)
 
 		go func() {
-			_, err := conn.RunCommand(ctx, "", false, "sleep", []string{"300"}, nil, false, false, true, true, persistence, "")
+			_, err := conn.RunCommand(ctx, "", false, "sleep", []string{"300"}, nil, false, false, true, true, persistence, "", nil)
 			started <- err
 		}()
 
