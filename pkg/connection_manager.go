@@ -1246,7 +1246,7 @@ func (mgr *ConnectionManager) writeConnectionRootsFile() {
 		return
 	}
 
-	if err := os.WriteFile(mgr.connectionRootsPath, []byte(content), FilePerms); err != nil {
+	if err := replaceFile(mgr.connectionRootsPath, []byte(content), false); err != nil {
 		slog.Error("error writing connection roots file", "error", err)
 	}
 }

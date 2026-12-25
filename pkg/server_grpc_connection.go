@@ -500,7 +500,10 @@ func (srv *Server) RemoveConnection(
 	// Other requests go on meanwhile.
 	waitForRemoteRemoval(ctx, remoteDone)
 
-	return &graftv1.RemoveConnectionResponse{}, nil
+	srv.serverMu.Lock()
+	defer srv.serverMu.Unlock()
+
+	return &graftv1.RemoveConnectionResponse{}, srv.configUnsaved
 }
 
 // startRemovingConnection is startRemoving of the connection manager, and also removes the connection from the config.
@@ -637,9 +640,7 @@ func (srv *Server) UpdateConnectionRoots(
 	conf.LocalRoot = cmp.Or(req.GetLocalRoot(), conf.LocalRoot)
 	conf.RemoteRoot = cmp.Or(req.GetRemoteRoot(), conf.RemoteRoot)
 
-	srv.persistConfig()
-
-	return &graftv1.UpdateConnectionRootsResponse{}, nil
+	return &graftv1.UpdateConnectionRootsResponse{}, srv.saveConfig()
 }
 
 func (srv *Server) GetConnectionAvailableCommands(

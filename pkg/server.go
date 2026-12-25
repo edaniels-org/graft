@@ -50,6 +50,7 @@ type Server struct {
 	envProviders           *EnvProviderSet
 	activeWorkers          sync.WaitGroup
 	serverMu               sync.Mutex // not held while waiting for a remote
+	configUnsaved          error      // why the config is not saved, or nil
 	nameLocks              sync.Map   // channels by connection name, see lockName
 	oobListenersMu         sync.Mutex
 	namedStartMu           sync.Mutex // held while a command with a name starts
@@ -993,10 +994,30 @@ func (srv *Server) saveNewConnection(conf ConnectionConfig) bool {
 	return added
 }
 
+// configUnsavedMessage starts the error of a request that did what it should, but whose change could not be saved.
+const configUnsavedMessage = "this lasts only until the graft daemon restarts, as the config can not be saved"
+
+// persistConfig saves the config, unless the server has no path for it. An error is logged and kept in configUnsaved. Must
+// be called with serverMu held.
 func (srv *Server) persistConfig() {
+	srv.configUnsaved = nil
+
+	if srv.rootConfigPath == "" {
+		return
+	}
+
 	if err := srv.rootConfig.Persist(srv.rootConfigPath); err != nil {
 		slog.Error("error persisting config", "error", err)
+
+		srv.configUnsaved = errors.WrapPrefix(err, configUnsavedMessage)
 	}
+}
+
+// saveConfig is persistConfig for a request, which fails if the config can not be saved.
+func (srv *Server) saveConfig() error {
+	srv.persistConfig()
+
+	return srv.configUnsaved
 }
 
 // UpdateForwardCommands updates the commands to forward for the connection associated with the destination label and
@@ -1035,9 +1056,7 @@ func (srv *Server) UpdateForwardCommands(commands []ForwardCommandIntent, toDest
 		}
 	}
 
-	srv.persistConfig()
-
-	return nil
+	return srv.saveConfig()
 }
 
 // RemoveForwardCommands removes the specified commands from the connection associated with the
@@ -1073,7 +1092,9 @@ func (srv *Server) RemoveForwardCommands(commands []string, fromDestination stri
 		}
 	}
 
-	srv.persistConfig()
+	if err := srv.saveConfig(); err != nil {
+		return err
+	}
 
 	return checkForwarded(conn.Name(), commands, forwarded)
 }
@@ -1116,9 +1137,7 @@ func (srv *Server) UpdateEnvForward(names []string, toDestination string) error 
 		}
 	}
 
-	srv.persistConfig()
-
-	return nil
+	return srv.saveConfig()
 }
 
 var errEnvForwardTooBroad = errors.NewBare("env forward pattern is too broad")
@@ -1180,7 +1199,9 @@ func (srv *Server) RemoveEnvForward(names []string, fromDestination string) erro
 		}
 	}
 
-	srv.persistConfig()
+	if err := srv.saveConfig(); err != nil {
+		return err
+	}
 
 	return checkForwarded(conn.Name(), names, forwarded)
 }
@@ -1206,9 +1227,7 @@ func (srv *Server) SetForwardAgent(enabled bool, toDestination string) error {
 		}
 	}
 
-	srv.persistConfig()
-
-	return nil
+	return srv.saveConfig()
 }
 
 // UpdateSynchronization saves the synchronization of fromLocal, as conn resolved it, and then persists the config. It can
@@ -1235,9 +1254,7 @@ func (srv *Server) UpdateSynchronization(conn *Connection, fromLocal string) err
 
 	conf.RemoteRoot = cmp.Or(conf.RemoteRoot, conn.RemoteRoot())
 
-	srv.persistConfig()
-
-	return nil
+	return srv.saveConfig()
 }
 
 // Close shuts down each service and removes the daemon socket path for future

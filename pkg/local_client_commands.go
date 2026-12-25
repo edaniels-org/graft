@@ -536,30 +536,38 @@ func (client *LocalClient) InitializeDockerConnection(ctx context.Context, param
 	return client.postInitConnection(ctx, resp.GetName(), params)
 }
 
+// postInitConnection sets up what the user wants with a new connection. It goes on after an error and returns all of them, and
+// says only once, at the end, that the daemon could not save the connection and its settings.
 func (client *LocalClient) postInitConnection(
 	ctx context.Context,
 	resolvedConnectionName string,
 	params ConnectParams,
 ) error {
-	if len(params.ForwardCommands) > 0 {
-		if fwdErr := client.ForwardCommands(ctx, params.ForwardCommands, resolvedConnectionName,
-			params.ForwardPrefix, params.ForwardEverywhere,
-		); fwdErr != nil {
-			return fwdErr
+	var failed []error
+
+	// did returns whether a step worked, also if it is not saved.
+	did := func(err error) bool {
+		if err == nil || strings.Contains(err.Error(), configUnsavedMessage) {
+			return true
 		}
+
+		failed = append(failed, err)
+
+		return false
 	}
 
+	forwards := len(params.ForwardCommands) > 0 && did(client.ForwardCommands(ctx, params.ForwardCommands, resolvedConnectionName,
+		params.ForwardPrefix, params.ForwardEverywhere))
+
 	if len(params.PortForwards) > 0 {
-		if fwdErr := client.AddPortForwards(ctx, params.PortForwards, resolvedConnectionName); fwdErr != nil {
-			return fwdErr
-		}
+		did(client.AddPortForwards(ctx, params.PortForwards, resolvedConnectionName))
 	}
 
 	if params.ForwardAgent {
-		if fwdErr := client.SetForwardAgent(ctx, true, resolvedConnectionName); fwdErr != nil {
-			return fwdErr
-		}
+		did(client.SetForwardAgent(ctx, true, resolvedConnectionName))
 	}
+
+	synced := false
 
 	if params.WithSync {
 		syncDest := params.RemoteRoot
@@ -577,20 +585,25 @@ func (client *LocalClient) postInitConnection(
 			DefaultFileMode:      params.SyncDefaultFileMode,
 			DefaultDirectoryMode: params.SyncDefaultDirectoryMode,
 		}
-		if syncErr := client.Sync(ctx, syncParams); syncErr != nil {
-			return syncErr
-		}
+		synced = did(client.Sync(ctx, syncParams))
 	}
 
-	client.printConnectSummary(resolvedConnectionName, params.LocalRoot, params.RemoteRoot, params.WithSync)
+	client.printConnectSummary(resolvedConnectionName, params.LocalRoot, params.RemoteRoot, synced)
 
-	if len(params.ForwardCommands) != 0 {
+	if forwards {
 		names := make([]string, 0, len(params.ForwardCommands))
 		for _, command := range params.ForwardCommands {
 			names = append(names, ForwardCommandIntent{Name: command, Prefix: params.ForwardPrefix}.LocalName(resolvedConnectionName))
 		}
 
 		fmt.Fprintf(client.outWriter, "  forwards:     %s\n", PrintableLine(strings.Join(names, ", ")))
+	}
+
+	// A change without content saves what is not saved yet, or says why the daemon can not.
+	failed = append(failed, client.ForwardCommands(ctx, nil, resolvedConnectionName, false, false))
+
+	if err := errors.Join(failed...); err != nil {
+		return errors.New(err.Error())
 	}
 
 	return nil
@@ -1393,10 +1406,6 @@ func (client *LocalClient) reportDetached(started *graftv1.CommandStarted, name 
 func (client *LocalClient) ForwardCommands(
 	ctx context.Context, commands []string, connectionName string, withPrefix, everywhere bool,
 ) error {
-	if len(commands) == 0 {
-		return nil
-	}
-
 	if _, err := client.UpdateConnectionForwardCommands(ctx, &graftv1.UpdateConnectionForwardCommandsRequest{
 		ConnectionName: connectionName,
 		Commands:       commands,
