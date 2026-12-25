@@ -269,7 +269,7 @@ func (hp *holderProcess) drainInto(stdoutRing, stderrRing *outputRing, wg *sync.
 			}
 
 			return
-		case holderFrameHello, holderFrameStdin, holderFrameResize, holderFrameExitAck:
+		case holderFrameHello, holderFrameStdin, holderFrameResize, holderFrameSignaled, holderFrameExitAck:
 			// Not sent by holders.
 		default:
 			// Unknown frames come from a newer holder and are ignored.

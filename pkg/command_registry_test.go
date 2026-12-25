@@ -186,6 +186,7 @@ func TestCommandRegistryDrainForcedWhenDescendantHoldsOutput(t *testing.T) {
 	// the command staying "running" until the descendant dies.
 	reg := NewCommandRegistry("")
 	reg.drainGrace = 100 * time.Millisecond
+	reg.killGrace = time.Hour // only applies after a signal
 
 	managed := startManagedCommand(t, reg,
 		[]string{"sh", "-c", "sleep 300 & echo started; exit 5"},
