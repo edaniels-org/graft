@@ -139,9 +139,10 @@ kept for 7 days in the folder that the warning names. Do not copy them back on y
 Export connection-scoped logs (sync, command execution, daemon
 communication).
 
-### `graft lsp <remote-executable>`
+### `graft lsp <remote-executable> [args...]`
 
-Run a remote language server with local-side I/O. Falls back to local
+Run a remote language server with local-side I/O. Everything after the
+executable is passed to it. Falls back to local
 execution if the daemon is unavailable or the remote lacks the executable.
 Rewrites file URIs using the connection's path remappings; files outside the
 synced tree (e.g. cargo registry sources) are exposed as read-only

@@ -20,6 +20,9 @@ func TestParseDestinationRemoteDir(t *testing.T) {
 		{"user@host with remote dir", "user@host:~/proj", "user@host", "~/proj"},
 		{"user@host with absolute remote dir", "user@host:/home/user/proj", "user@host", "/home/user/proj"},
 		{"host with port-like colon but treated as remote dir", "myhost:~/work", "myhost", "~/work"},
+		{"at sign in remote dir", "user@host:~/a@b", "user@host", "~/a@b"},
+		{"IPv6 address", "[::1]", "[::1]", ""},
+		{"IPv6 address with remote dir", "user@[fe80::1]:~/proj", "user@[fe80::1]", "~/proj"},
 		{"complex user@host:dir", "deploy@192.168.1.1:~/apps/myapp", "deploy@192.168.1.1", "~/apps/myapp"},
 	}
 

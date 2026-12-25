@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -621,4 +622,16 @@ func TestLSPProxyLifetime(t *testing.T) {
 			test.That(t, localPathExists(file), test.ShouldEqual, tc.wantFile)
 		})
 	}
+}
+
+func TestLSPServerGetsArgumentsUnchanged(t *testing.T) {
+	arguments := []string{"--stdio", "$(echo x)", "`echo x`", `{"a":1}`, "it's", "", ">file", "#x", "*", "$HOME", "k=v&", "a  b\nc"}
+
+	// The remote shell gets the words after the executable joined with spaces.
+	command := lspServerCommand("dev", "server", arguments)
+	line := `printf '<%s>' ` + strings.Join(command[5:], " ")
+
+	output, err := exec.CommandContext(t.Context(), "bash", "-c", line).Output()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(output), test.ShouldEqual, "<"+strings.Join(arguments, "><")+">")
 }

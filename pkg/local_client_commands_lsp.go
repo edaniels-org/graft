@@ -46,7 +46,7 @@ const (
 // ServeLSP serves a stdio LSP server forwarding responses from the session's connection.
 // If the executable is not available on the remote (or there is no connection), it falls back
 // to executing the local binary directly.
-func (client *LocalClient) ServeLSP(ctx context.Context, executable string) error {
+func (client *LocalClient) ServeLSP(ctx context.Context, executable string, arguments []string) error {
 	client.logger.InfoContext(ctx, "serving LSP", "executable", executable)
 
 	selectResp, err := client.selectConnection(ctx)
@@ -54,7 +54,7 @@ func (client *LocalClient) ServeLSP(ctx context.Context, executable string) erro
 		client.logger.DebugContext(ctx, "error selecting connection for LSP", "cwd", client.cwd, "error", err)
 		fmt.Fprintln(os.Stderr, "failed to select connection; running locally")
 
-		return ExecLocalLSP(executable)
+		return ExecLocalLSP(executable, arguments)
 	}
 
 	availResp, err := client.GetConnectionAvailableCommands(ctx,
@@ -71,14 +71,12 @@ func (client *LocalClient) ServeLSP(ctx context.Context, executable string) erro
 			"available_commands", len(availResp.GetCommands()), "error", err)
 		fmt.Fprintln(os.Stderr, "failed to find remote lsp; running locally")
 
-		return ExecLocalLSP(executable)
+		return ExecLocalLSP(executable, arguments)
 	}
 
 	fmt.Fprintln(os.Stderr, "will run remote lsp")
 
-	// The connection is named because graft run would otherwise select one for
-	// its own parent, this process, which has none of the session's pins.
-	serverCommand := []string{os.Args[0], "run", "--to", selectResp.GetConnectionName(), executable}
+	serverCommand := lspServerCommand(selectResp.GetConnectionName(), executable, arguments)
 
 	var lspArgs lspRewriterArgs
 
@@ -110,6 +108,14 @@ func (client *LocalClient) ServeLSP(ctx context.Context, executable string) erro
 	}
 
 	return nil
+}
+
+// lspServerCommand returns the graft run invocation that starts a language server with exactly the given arguments.
+//
+// The connection is named because graft run would otherwise select one for
+// its own parent, this process, which has none of the session's pins.
+func lspServerCommand(connectionName, executable string, arguments []string) []string {
+	return append([]string{os.Args[0], "run", "--to", connectionName, executable}, quoteArgumentsForRemoteShell(arguments)...)
 }
 
 // lspProxy relays messages between an LSP client and a language server.
@@ -743,13 +749,13 @@ func handleTextDocumentContent(
 
 // ExecLocalLSP replaces the current process with the given executable, passing
 // through any arguments after "graft lsp <executable>".
-func ExecLocalLSP(executable string) error {
+func ExecLocalLSP(executable string, arguments []string) error {
 	execPath, err := exec.LookPath(executable)
 	if err != nil {
 		return errors.Wrap(err)
 	}
 
-	return errors.Wrap(syscall.Exec(execPath, append([]string{executable}, os.Args[3:]...), os.Environ()))
+	return errors.Wrap(syscall.Exec(execPath, append([]string{executable}, arguments...), os.Environ()))
 }
 
 type lspRewriterArgs struct {
