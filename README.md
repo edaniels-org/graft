@@ -222,6 +222,17 @@ Not kept are:
   files or came from an old backup while graft was not connected.
 - What the remote changes in `.git` while graft is connected.
 
+## What a sync leaves out or does late
+
+- If a directory has a path of more than 4,096 bytes below the synced directory, the sync changes nothing on either side
+  until that directory is shorter or gone. `graft status` names it.
+- Another disk that is mounted inside a synced directory is not synced. `graft status` lists it as a problem.
+- On Linux, what you mount into a synced directory while graft is connected is only noticed at the next connect. Until then,
+  the files and edits in it are not synced.
+- On Linux, each directory needs an inotify watch. If the system has no room for all of them, changes on that side are only
+  noticed every 10 seconds, and its daemon log says so. A larger `fs.inotify.max_user_watches`, set with `sysctl`, makes
+  room.
+
 ## Syncing .git (read-only remote git)
 
 By default graft does not sync `.git`, so git commands on the remote fail with

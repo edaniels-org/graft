@@ -337,6 +337,14 @@ func (s *scanner) directory(
 		}, nil
 	}
 
+	// Verify that the path isn't too long. This has to end the scan. If only this
+	// directory were left out, then a rename that makes its path too long would
+	// look like a deletion to the other side.
+	if len(path) > filesystem.MaximumPathLength {
+		return nil, fmt.Errorf("the path of a directory is longer than %d bytes, shorten or remove it: %.100s...",
+			filesystem.MaximumPathLength, path)
+	}
+
 	// If the directory is not yet opened, then open it and defer its closure.
 	if directory == nil {
 		if d, err := parent.OpenDirectory(metadata.Name); err != nil {

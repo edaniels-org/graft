@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/mutagen-io/mutagen/pkg/filesystem"
 )
 
 const (
@@ -229,6 +231,11 @@ func newDirectory(descriptor int) (*os.File, error) {
 func (w *LinuxRecursiveWatcher) watchDirectory(
 	directory *os.File, path string, record func(int32, string) bool, visit func(string) error,
 ) error {
+	// Scans fail at such a directory, so they need no events from below it.
+	if len(path) > filesystem.MaximumPathLength {
+		return visit(path)
+	}
+
 	watch, err := unix.InotifyAddWatch(w.descriptor, directory.Name(), inotifyMask)
 	if errors.Is(err, unix.ENOSPC) {
 		return fmt.Errorf("%w (fs.inotify.max_user_watches)", ErrWatchLimitReached)
