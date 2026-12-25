@@ -9,8 +9,6 @@ import (
 	"strconv"
 
 	"golang.org/x/crypto/ssh"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
@@ -363,19 +361,6 @@ func CheckRemoteDirectories(info RemoteEnvironmentInfo) CheckResult {
 			"Binary: " + binPath,
 		},
 	}
-}
-
-// DialDaemonSocket dials a graft daemon socket and returns the gRPC client connection.
-func DialDaemonSocket(sockPath string) (*grpc.ClientConn, error) {
-	clientConn, err := grpc.NewClient(
-		"unix://"+sockPath,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	if err != nil {
-		return nil, errors.Wrap(err)
-	}
-
-	return clientConn, nil
 }
 
 // DefaultSSHConfigResolver returns the default SSH config resolver.

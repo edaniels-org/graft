@@ -154,7 +154,7 @@ func NewServer(
 	}
 
 	sockDir := filepath.Dir(sockPath)
-	pidPath := filepath.Join(sockDir, "graftd.pid")
+	pidPath := filepath.Join(sockDir, daemonPIDFileName)
 
 	if mkErr := os.MkdirAll(sockDir, DirPerms); mkErr != nil {
 		return nil, errors.Wrap(mkErr)
@@ -169,18 +169,8 @@ func NewServer(
 		if killErr := killDaemonByPIDFile(pidPath); killErr != nil {
 			return nil, errors.WrapPrefix(killErr, "error replacing existing daemon")
 		}
-
-		// The killed daemon's Close() may have already removed the socket.
-		if removeErr := os.Remove(sockPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			return nil, errors.Wrap(removeErr)
-		}
-	} else if _, statErr := os.Stat(sockPath); statErr == nil {
-		argsClone := slices.Clone(os.Args)
-		argsClone = append(argsClone, "--replace")
-
-		return nil, errors.New(
-			"daemon already running on " + sockPath + " or didn't cleanly shutdown (use " +
-				strings.Join(argsClone, " ") + " if needed)")
+	} else if runningErr := checkNoDaemon(sockPath); runningErr != nil {
+		return nil, runningErr
 	}
 
 	// Remote daemons don't own sync sessions, so the non-persistent manager
@@ -286,9 +276,9 @@ func (srv *Server) Run(runCtx context.Context) error {
 
 	// Bind before starting any work, so that a failure leaves nothing running. A client that connects from here
 	// on waits for Serve below.
-	listener, err := listenUnixSocket(srv.sockPath)
+	listener, err := listenDaemonSocket(srv.sockPath)
 	if err != nil {
-		return errors.Wrap(err)
+		return err
 	}
 
 	if err := os.WriteFile(srv.pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
@@ -1257,8 +1247,8 @@ func (srv *Server) UpdateSynchronization(conn *Connection, fromLocal string) err
 	return srv.saveConfig()
 }
 
-// Close shuts down each service and removes the daemon socket path for future
-// daemons to set up.
+// Close shuts down each service and removes the daemon's socket and PID file. Another daemon can start as soon as the
+// socket is gone, and then keeps its own.
 func (srv *Server) Close() {
 	srv.serverMu.Lock()
 
@@ -1269,15 +1259,14 @@ func (srv *Server) Close() {
 	}
 
 	srv.closed = true
-	defer os.Remove(srv.sockPath)
-	defer os.Remove(srv.pidPath)
-
 	started := srv.runCtx != nil
 	srv.serverMu.Unlock()
 
 	if !started {
 		return
 	}
+
+	defer removePIDFile(srv.pidPath, os.Getpid())
 
 	// Close connections before Shutdown. Shutdown halts the controllers,
 	// after which Pause fails with "controller disabled" and never flips the

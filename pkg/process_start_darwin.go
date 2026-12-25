@@ -2,6 +2,7 @@ package graft
 
 import (
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -19,6 +20,36 @@ func processStartTime(pid int) (string, error) {
 	started := info.Proc.P_starttime
 
 	return fmt.Sprintf("%d.%06d", started.Sec, started.Usec), nil
+}
+
+// startOfProcess returns the time at which the process started.
+func startOfProcess(pid int) (time.Time, error) {
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return time.Time{}, errors.Wrap(err)
+	}
+
+	return time.Unix(info.Proc.P_starttime.Unix()), nil
+}
+
+// processName returns the start of the name of the program that the process runs, or "" if unknown.
+func processName(pid int) string {
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return ""
+	}
+
+	return unix.ByteSliceToString(info.Proc.P_comm[:])
+}
+
+// peerPID returns the PID of the process at the other end of a connected unix socket, or 0 if unknown.
+func peerPID(fd int) int {
+	pid, err := unix.GetsockoptInt(fd, unix.SOL_LOCAL, unix.LOCAL_PEERPID)
+	if err != nil {
+		return 0
+	}
+
+	return pid
 }
 
 // processParent returns the PID of the parent of a process, or 0 if that is not known.

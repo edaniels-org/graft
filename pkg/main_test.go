@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -12,9 +13,22 @@ import (
 	"github.com/edaniels/graft/errors"
 )
 
+// listenForTestEnv has the path of the unix socket on which the test binary listens instead of running tests.
+const listenForTestEnv = "GRAFT_TEST_LISTEN"
+
 // TestMain lets the test binary act as a command holder, since daemons under test
 // spawn holders with commandHolderArgv, which runs this same binary.
 func TestMain(m *testing.M) {
+	if path := os.Getenv(listenForTestEnv); path != "" {
+		if _, err := net.Listen("unix", path); err != nil { //nolint:noctx // until the process ends
+			panic(err)
+		}
+
+		os.Stdout.WriteString("listening")
+
+		select {}
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == CommandHolderSubcommand {
 		os.Exit(CommandHolderMain(os.Args[2:]))
 	}

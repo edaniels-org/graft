@@ -38,10 +38,30 @@ func (client *LocalClient) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// Restart tells the daemon to restart.
+// daemonRestartTimeout is how long a daemon gets to end its connections and to start again.
+const daemonRestartTimeout = 30 * time.Second
+
+// Restart tells the daemon to restart and waits until the new one answers. An error is returned if it does not in time.
 func (client *LocalClient) Restart(ctx context.Context) error {
+	sockPath, err := DaemonSocketPathForCurrentHost(ServerRoleLocal)
+	if err != nil {
+		return err
+	}
+
+	asked := time.Now()
+
 	if _, err := client.GraftServiceClient.Restart(ctx, &graftv1.RestartRequest{}); err != nil {
 		return client.handleError(err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, daemonRestartTimeout)
+	defer cancel()
+
+	if err := waitForDaemonSince(ctx, sockPath, asked); err != nil {
+		logsPath, _ := DaemonLogsPathForCurrentHost(ServerRoleLocal) //nolint:errcheck // only for the message
+
+		return client.handleErrorMiddleware(errors.WrapPrefix(err,
+			"the daemon has not come back after the restart, see "+path.Join(logsPath, "error.log")))
 	}
 
 	return nil

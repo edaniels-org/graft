@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"go.viam.com/test"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/edaniels/graft/errors"
 	graftv1 "github.com/edaniels/graft/gen/proto/graft/v1"
@@ -25,18 +27,22 @@ func TestConnectAndCheckSocketMissing(t *testing.T) {
 	test.That(t, ver, test.ShouldBeNil)
 }
 
-func TestConnectAndCheckStaleSocket(t *testing.T) {
-	// Create a regular file at the socket path to simulate a stale socket
-	// (file exists but no daemon is listening).
-	dir := t.TempDir()
-	sockPath := filepath.Join(dir, "stale.sock")
+// leaveSocket leaves a unix socket at path on which nothing listens, as a daemon does that was killed.
+func leaveSocket(t *testing.T, path string) {
+	t.Helper()
 
-	f, err := os.Create(sockPath)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	test.That(t, err, test.ShouldBeNil)
-	f.Close()
+	listener.SetUnlinkOnClose(false)
+	test.That(t, listener.Close(), test.ShouldBeNil)
+}
+
+func TestConnectAndCheckStaleSocket(t *testing.T) {
+	sockPath := testSocketPath(t, "stale.sock")
+	leaveSocket(t, sockPath)
 
 	conn, svc, ver, err := ConnectAndCheck(t.Context(), sockPath)
-	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, errors.Is(err, ErrDaemonNotRunning), test.ShouldBeTrue)
 	test.That(t, conn, test.ShouldBeNil)
 	test.That(t, svc, test.ShouldBeNil)
 	test.That(t, ver, test.ShouldBeNil)
@@ -53,12 +59,72 @@ func TestNewLocalClientDaemonNotRunning(t *testing.T) {
 
 type minimalStatusServer struct {
 	graftv1.UnimplementedGraftServiceServer
+
+	started    time.Time
+	restarting chan struct{} // closed by a request to restart
 }
 
 func (s *minimalStatusServer) Status(
 	_ context.Context, _ *graftv1.StatusRequest,
 ) (*graftv1.StatusResponse, error) {
-	return &graftv1.StatusResponse{Healthy: true}, nil
+	return &graftv1.StatusResponse{Healthy: true, Uptime: durationpb.New(time.Since(s.started))}, nil
+}
+
+// Restart answers like a daemon that goes on for a while before another one replaces it.
+func (s *minimalStatusServer) Restart(context.Context, *graftv1.RestartRequest) (*graftv1.RestartResponse, error) {
+	close(s.restarting)
+
+	return &graftv1.RestartResponse{}, nil
+}
+
+// serveMinimalStatus serves a daemon that has just started on the socket at path.
+func serveMinimalStatus(t *testing.T, path string) (*minimalStatusServer, *grpc.Server) {
+	t.Helper()
+
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
+	test.That(t, err, test.ShouldBeNil)
+
+	daemon := &minimalStatusServer{started: time.Now(), restarting: make(chan struct{})}
+	grpcServer := grpc.NewServer()
+	graftv1.RegisterGraftServiceServer(grpcServer, daemon)
+
+	go grpcServer.Serve(lis) //nolint:errcheck
+
+	t.Cleanup(grpcServer.Stop)
+
+	return daemon, grpcServer
+}
+
+func TestRestartWaitsForNewDaemon(t *testing.T) {
+	useTestStateHome(t)
+
+	sockPath, err := DaemonSocketPathForCurrentHost(ServerRoleLocal)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, os.MkdirAll(filepath.Dir(sockPath), DirPerms), test.ShouldBeNil)
+
+	old, oldServer := serveMinimalStatus(t, sockPath)
+
+	client, ctx, err := NewLocalClient(t.Context(), os.Stdout, os.Stderr, nil, false, slog.Default())
+	test.That(t, err, test.ShouldBeNil)
+
+	defer client.Close()
+
+	restarted := make(chan error, 1)
+
+	go func() { restarted <- client.Restart(ctx) }()
+
+	<-old.restarting
+
+	// The old daemon still answers, and then there is none for a moment.
+	select {
+	case err := <-restarted:
+		t.Fatalf("restart returned before the new daemon started: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	oldServer.Stop()
+	serveMinimalStatus(t, sockPath)
+	test.That(t, <-restarted, test.ShouldBeNil)
 }
 
 func TestWaitForDaemonTimeout(t *testing.T) {
@@ -85,24 +151,12 @@ func testSocketPath(t *testing.T, name string) string {
 func TestWaitForDaemonAlreadyRunning(t *testing.T) {
 	sockPath := testSocketPath(t, "test.sock")
 
-	var lc net.ListenConfig
-
-	lis, err := lc.Listen(t.Context(), "unix", sockPath)
-	test.That(t, err, test.ShouldBeNil)
-
-	defer lis.Close()
-
-	grpcServer := grpc.NewServer()
-	graftv1.RegisterGraftServiceServer(grpcServer, &minimalStatusServer{})
-
-	go grpcServer.Serve(lis) //nolint:errcheck
-	defer grpcServer.Stop()
+	serveMinimalStatus(t, sockPath)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	err = WaitForDaemon(ctx, sockPath)
-	test.That(t, err, test.ShouldBeNil)
+	test.That(t, WaitForDaemon(ctx, sockPath), test.ShouldBeNil)
 }
 
 func TestVersionMismatchDetection(t *testing.T) {

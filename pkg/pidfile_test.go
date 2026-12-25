@@ -1,7 +1,9 @@
 package graft
 
 import (
+	"cmp"
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,9 +15,19 @@ import (
 	"go.viam.com/test"
 )
 
+// standInForDaemon lets a program with the given name pass for a daemon in the test.
+func standInForDaemon(t *testing.T, name string) {
+	t.Helper()
+
+	old := daemonNamePrefix
+	daemonNamePrefix = name
+
+	t.Cleanup(func() { daemonNamePrefix = old })
+}
+
 func TestKillDaemonByPIDFileNoPIDFile(t *testing.T) {
 	dir := t.TempDir()
-	pidPath := filepath.Join(dir, "graftd.pid")
+	pidPath := filepath.Join(dir, daemonPIDFileName)
 
 	// Should be a no-op when the file doesn't exist.
 	test.That(t, killDaemonByPIDFile(pidPath), test.ShouldBeNil)
@@ -23,7 +35,7 @@ func TestKillDaemonByPIDFileNoPIDFile(t *testing.T) {
 
 func TestKillDaemonByPIDFileUnreadable(t *testing.T) {
 	dir := t.TempDir()
-	pidPath := filepath.Join(dir, "graftd.pid")
+	pidPath := filepath.Join(dir, daemonPIDFileName)
 
 	// A directory where the PID file should be cannot be read; the old daemon
 	// is then unidentifiable and must be treated as unkillable so the caller
@@ -37,15 +49,11 @@ func TestKillDaemonByPIDFileUnreadable(t *testing.T) {
 
 func TestKillDaemonByPIDFileInvalidContent(t *testing.T) {
 	dir := t.TempDir()
-	pidPath := filepath.Join(dir, "graftd.pid")
+	pidPath := filepath.Join(dir, daemonPIDFileName)
 
 	test.That(t, os.WriteFile(pidPath, []byte("garbage"), 0o600), test.ShouldBeNil)
 
 	test.That(t, killDaemonByPIDFile(pidPath), test.ShouldBeNil)
-
-	// File should be removed after invalid content.
-	_, err := os.Stat(pidPath)
-	test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
 }
 
 func TestKillDaemonByPIDFileStalePID(t *testing.T) {
@@ -57,18 +65,16 @@ func TestKillDaemonByPIDFileStalePID(t *testing.T) {
 	deadPID := cmd.Process.Pid
 
 	dir := t.TempDir()
-	pidPath := filepath.Join(dir, "graftd.pid")
+	pidPath := filepath.Join(dir, daemonPIDFileName)
 
 	test.That(t, os.WriteFile(pidPath, []byte(strconv.Itoa(deadPID)), 0o600), test.ShouldBeNil)
 
 	test.That(t, killDaemonByPIDFile(pidPath), test.ShouldBeNil)
-
-	// File should be cleaned up for a dead process.
-	_, err := os.Stat(pidPath)
-	test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
 }
 
 func TestKillDaemonByPIDFileLiveProcess(t *testing.T) {
+	standInForDaemon(t, "sleep")
+
 	// Start a sleep process that we can kill.
 	cmd := exec.CommandContext(context.Background(), "sleep", "60")
 	test.That(t, cmd.Start(), test.ShouldBeNil)
@@ -84,7 +90,7 @@ func TestKillDaemonByPIDFileLiveProcess(t *testing.T) {
 	}()
 
 	dir := t.TempDir()
-	pidPath := filepath.Join(dir, "graftd.pid")
+	pidPath := filepath.Join(dir, daemonPIDFileName)
 
 	test.That(t, os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0o600), test.ShouldBeNil)
 
@@ -100,6 +106,100 @@ func TestKillDaemonByPIDFileLiveProcess(t *testing.T) {
 	// PID file should be removed.
 	_, err = os.Stat(pidPath)
 	test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
+}
+
+// startListener starts a process that listens on a unix socket at path and never accepts a connection. It returns its PID,
+// and a channel that is closed once it has ended.
+func startListener(t *testing.T, path string) (int, <-chan struct{}) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // this test binary
+
+	cmd.Env = append(os.Environ(), listenForTestEnv+"="+path)
+
+	ready, err := cmd.StdoutPipe()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, cmd.Start(), test.ShouldBeNil)
+
+	_, err = ready.Read(make([]byte, 1))
+	test.That(t, err, test.ShouldBeNil)
+
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+
+		cmd.Wait() //nolint:errcheck // it is killed
+	}()
+
+	t.Cleanup(func() {
+		cmd.Process.Kill() //nolint:errcheck // it can have ended
+		<-ended
+	})
+
+	return cmd.Process.Pid, ended
+}
+
+func TestKillDaemonByPIDFileOnlyIfItIsTheDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listenOn string
+		age      time.Duration // of the PID file
+		program  string        // the name that a daemon has, or empty if this one has it
+		content  string        // of the PID file, if it is not the PID of the process
+		isDaemon bool
+	}{
+		{name: "a process that got the PID later stays", listenOn: "other.sock", age: time.Hour},
+		// The file can be younger than the process if it was copied.
+		{name: "another program stays", listenOn: "other.sock", program: "graft"},
+		// Its start is later than the file if the clock was set forward since.
+		{name: "a process that has the daemon's socket is the daemon", listenOn: daemonSocketName, age: time.Hour, isDaemon: true},
+		{name: "also if the file names another", listenOn: daemonSocketName, content: "1", isDaemon: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := mkShortTempDir(t, "pid-")
+			pidPath := filepath.Join(dir, daemonPIDFileName)
+			pid, _ := startListener(t, filepath.Join(dir, tc.listenOn))
+
+			test.That(t, os.WriteFile(pidPath, []byte(cmp.Or(tc.content, strconv.Itoa(pid))), 0o600), test.ShouldBeNil)
+			standInForDaemon(t, tc.program)
+
+			written := time.Now().Add(-tc.age)
+			test.That(t, os.Chtimes(pidPath, written, written), test.ShouldBeNil)
+			test.That(t, killDaemonByPIDFile(pidPath), test.ShouldBeNil)
+			test.That(t, syscall.Kill(pid, 0) == nil, test.ShouldEqual, !tc.isDaemon)
+		})
+	}
+}
+
+func TestNoDaemonStartsBesideOneThatHangs(t *testing.T) {
+	standInForDaemon(t, "") // the test binary
+
+	dir := mkShortTempDir(t, "pid-")
+	path := filepath.Join(dir, daemonSocketName)
+	pid, ended := startListener(t, path)
+
+	test.That(t, os.WriteFile(filepath.Join(dir, daemonPIDFileName), []byte(strconv.Itoa(pid)), 0o600), test.ShouldBeNil)
+
+	// Clients that gave up still wait in the queue, until it is full.
+	for range 5000 {
+		conn, err := net.Dial("unix", path) //nolint:noctx // it does not wait
+		if err != nil {
+			break
+		}
+
+		conn.Close()
+	}
+
+	_, err := listenDaemonSocket(path)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "daemon already running")
+	test.That(t, killDaemonByPIDFile(filepath.Join(dir, daemonPIDFileName)), test.ShouldBeNil)
+	<-ended
+
+	listener, err := listenDaemonSocket(path)
+	test.That(t, err, test.ShouldBeNil)
+	listener.Close()
 }
 
 func TestKillDaemonByPIDFileStartingProcess(t *testing.T) {
@@ -134,20 +234,19 @@ func TestKillDaemonByPIDFileStartingProcess(t *testing.T) {
 				return nil
 			}
 
-			pidPath := filepath.Join(t.TempDir(), "graftd.pid")
+			pidPath := filepath.Join(t.TempDir(), daemonPIDFileName)
 			test.That(t, os.WriteFile(pidPath, []byte(strconv.Itoa(tc.pid)), 0o600), test.ShouldBeNil)
 
 			test.That(t, killDaemonByPIDFile(pidPath), test.ShouldBeNil)
 			test.That(t, signalled, test.ShouldBeEmpty)
-
-			_, err := os.Stat(pidPath)
-			test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
 		})
 	}
 }
 
 func TestKillDaemonByPIDFileESRCHRaces(t *testing.T) {
 	t.Run("daemon dies between liveness probe and SIGTERM", func(t *testing.T) {
+		standInForDaemon(t, "sleep")
+
 		old := processSignal
 
 		t.Cleanup(func() { processSignal = old })
@@ -180,7 +279,7 @@ func TestKillDaemonByPIDFileESRCHRaces(t *testing.T) {
 		})
 
 		dir := t.TempDir()
-		pidPath := filepath.Join(dir, "graftd.pid")
+		pidPath := filepath.Join(dir, daemonPIDFileName)
 		test.That(t, os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0o600), test.ShouldBeNil)
 
 		// ESRCH means the old daemon is gone, which is exactly what --replace
@@ -192,6 +291,8 @@ func TestKillDaemonByPIDFileESRCHRaces(t *testing.T) {
 	})
 
 	t.Run("daemon dies between SIGTERM wait and SIGKILL", func(t *testing.T) {
+		standInForDaemon(t, "") // it becomes the sleep at its end
+
 		old := processSignal
 
 		t.Cleanup(func() { processSignal = old })
@@ -245,7 +346,7 @@ func TestKillDaemonByPIDFileESRCHRaces(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 
-		pidPath := filepath.Join(dir, "graftd.pid")
+		pidPath := filepath.Join(dir, daemonPIDFileName)
 		test.That(t, os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0o600), test.ShouldBeNil)
 
 		test.That(t, killDaemonByPIDFile(pidPath), test.ShouldBeNil)
@@ -256,6 +357,8 @@ func TestKillDaemonByPIDFileESRCHRaces(t *testing.T) {
 }
 
 func TestKillDaemonByPIDFileSIGTERMResistant(t *testing.T) {
+	standInForDaemon(t, "") // it becomes the sleep at its end
+
 	// The production SIGTERM window is generous (it covers a daemon
 	// gracefully terminating its managed commands); shorten it so the test
 	// exercises the SIGKILL escalation quickly.
@@ -290,7 +393,7 @@ func TestKillDaemonByPIDFileSIGTERMResistant(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	pidPath := filepath.Join(dir, "graftd.pid")
+	pidPath := filepath.Join(dir, daemonPIDFileName)
 
 	test.That(t, os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0o600), test.ShouldBeNil)
 

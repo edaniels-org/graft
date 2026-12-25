@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -26,6 +27,49 @@ func processStartTime(pid int) (string, error) {
 	}
 
 	return strings.TrimSpace(string(bootID)) + "." + fields[statStartTime], nil
+}
+
+// startOfProcess returns the time at which the process started. It is off if the clock was set since then.
+func startOfProcess(pid int) (time.Time, error) {
+	const ticksPerSecond = 100 // USER_HZ, the same on all platforms that graft is built for
+
+	fields, err := readProcessStat(pid)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	ticks, err := strconv.ParseInt(fields[statStartTime], 10, 64)
+	if err != nil {
+		return time.Time{}, errors.Wrap(err)
+	}
+
+	// The process started this long after the system did. In a container /proc/uptime can be that of the container.
+	var uptime unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &uptime); err != nil {
+		return time.Time{}, errors.Wrap(err)
+	}
+
+	return time.Now().Add(time.Duration(ticks)*time.Second/ticksPerSecond - time.Duration(uptime.Nano())), nil
+}
+
+// processName returns the start of the name of the program that the process runs, or "" if unknown.
+func processName(pid int) string {
+	name, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil {
+		return ""
+	}
+
+	return strings.TrimSpace(string(name))
+}
+
+// peerPID returns the PID of the process at the other end of a connected unix socket, or 0 if unknown.
+func peerPID(fd int) int {
+	peer, err := unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)
+	if err != nil {
+		return 0
+	}
+
+	return int(peer.Pid)
 }
 
 // processParent returns the PID of the parent of a process, or 0 if that is not known.
