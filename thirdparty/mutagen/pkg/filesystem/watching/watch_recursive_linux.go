@@ -361,13 +361,13 @@ func (w *LinuxRecursiveWatcher) process(watch int32, mask uint32, name string, s
 		path := joinRelative(directory, name)
 
 		// Follow changes to the directory tree. When a directory was moved
-		// away, another one can be in its place already, as after an exchange.
-		// A change of permissions only matters if they were in the way.
+		// away, whatever takes its place has an event of its own, also after an
+		// exchange. A change of permissions only matters if they were in the way.
 		var err error
-		if mask&unix.IN_ISDIR == 0 || mask&unix.IN_DELETE != 0 ||
+		if mask&unix.IN_ISDIR == 0 || mask&(unix.IN_DELETE|unix.IN_MOVED_FROM) != 0 ||
 			mask&unix.IN_ATTRIB != 0 && !w.inaccessible[path] {
 			err = send(path)
-		} else if mask&(unix.IN_MOVED_FROM|unix.IN_MOVED_TO|unix.IN_ATTRIB) != 0 {
+		} else if mask&(unix.IN_MOVED_TO|unix.IN_ATTRIB) != 0 {
 			delete(w.inaccessible, path)
 			err = w.watchTree(path, w.setPath, send)
 		} else {
