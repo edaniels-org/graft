@@ -509,6 +509,45 @@ func TestRemoteRunningCommandDeliberateDetachHook(t *testing.T) {
 	test.That(t, waitErr, test.ShouldNotBeNil)
 }
 
+// The end of a client ends its stream, and the end of the stream soon ends the client, so graft can see both at once.
+func TestRemoteRunningCommandDeliberateDetachOrTakenOver(t *testing.T) {
+	for range 200 {
+		for code, wantDetach := range map[codes.Code]bool{codes.Canceled: true, codes.Aborted: false} {
+			ctx, leave := context.WithCancel(t.Context())
+			if wantDetach {
+				leave()
+			}
+
+			stream := newFakeRunStream(ctx, nil)
+
+			stream.recvCh <- fakeRecvItem{err: status.Error(code, "the stream ended")}
+
+			detached := make(chan struct{})
+			rc := newResumableRemoteRunningCommand(ctx, stream, true, "cmd1", "conn1",
+				func(context.Context, uint64, uint64) (runCommandStreamClient, *graftv1.CommandAttached, error) {
+					return nil, nil, status.Error(codes.NotFound, "gone")
+				}, 0, 0, func() { close(detached) })
+
+			_, waitErr := rc.Wait()
+
+			leave()
+			test.That(t, status.Code(waitErr), test.ShouldEqual, code)
+
+			wait := 10 * time.Second
+			if !wantDetach {
+				wait = time.Millisecond
+			}
+
+			select {
+			case <-detached:
+				test.That(t, wantDetach, test.ShouldBeTrue)
+			case <-time.After(wait):
+				test.That(t, wantDetach, test.ShouldBeFalse)
+			}
+		}
+	}
+}
+
 func TestRemoteRunningCommandDeliberateDetachHookNotFiredOnExit(t *testing.T) {
 	stream1 := newFakeRunStream(t.Context(), nil)
 

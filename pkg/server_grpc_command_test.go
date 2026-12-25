@@ -295,6 +295,25 @@ func TestAttachSaysHowMuchOutputIsMissing(t *testing.T) {
 	test.That(t, notes.String(), test.ShouldStartWith, "graft: the first 7 B of stdout are missing")
 }
 
+func TestSignalBeforeAttachLeavesTheCommand(t *testing.T) {
+	sockPath, srv := startTestRemoteDaemonWithServer(t)
+	managed := startManagedCommand(t, srv.cmdRegistry, []string{"sleep", "300"}, ManagedCommandSpec{Persistence: persistenceKeep})
+
+	ctx, interrupt := context.WithCancel(t.Context())
+	interrupt()
+
+	client := &LocalClient{GraftServiceClient: graftv1.NewGraftServiceClient(connectToTestDaemon(t, sockPath).ClientConn())}
+	exitCode, err := client.AttachManagedCommand(ctx, managed.ID(), "")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, exitCode, test.ShouldEqual, 130)
+
+	select {
+	case <-managed.Done():
+		test.That(t, "the command", test.ShouldEqual, "still running")
+	default:
+	}
+}
+
 func TestDetachCommandRPC(t *testing.T) {
 	sockPath, srv := startTestRemoteDaemonWithServer(t)
 	srv.cmdRegistry.detachKillDelay = 100 * time.Millisecond

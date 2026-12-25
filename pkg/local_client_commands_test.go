@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
 	"syscall"
 	"testing"
@@ -437,4 +438,35 @@ func TestRunCommandDetachedSaysThatNameIsMissing(t *testing.T) {
 	test.That(t, client.RunCommandDetached(t.Context(), "make", nil, "box", false, "build"), test.ShouldBeNil)
 	test.That(t, stdout.String(), test.ShouldEqual, "abcd1234\n")
 	test.That(t, stderr.String(), test.ShouldContainSubstring, "runs without the name build")
+}
+
+// A signal that comes while the command starts only ends the context of the CLI.
+func TestSignalBeforeTheCommandStarted(t *testing.T) {
+	for sig, want := range map[syscall.Signal]string{syscall.SIGINT: SignalInterrupt, syscall.SIGTERM: SignalTerminate} {
+		t.Run(want, func(t *testing.T) {
+			ctx, stop := signal.NotifyContext(t.Context(), sig)
+			defer stop()
+
+			test.That(t, syscall.Kill(os.Getpid(), sig), test.ShouldBeNil)
+			<-ctx.Done()
+
+			stream := newFakeRunStream(t.Context(), nil)
+			forwarded := make(chan string, 1)
+			handler := RunCommandGRPCClientHandler{
+				stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+				runningCmd: NewRemoteRunningCommand(stream, true),
+				signalCommand: func(_ context.Context, name string) error {
+					forwarded <- name
+
+					stream.recvCh <- exitResp(7)
+
+					return nil
+				},
+			}
+
+			_, err := handler.Handle(ctx)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, <-forwarded, test.ShouldEqual, want)
+		})
+	}
 }
