@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -220,10 +221,26 @@ func (client *LocalClient) PrintDaemonLogs(ctx context.Context) error {
 	}
 
 	for _, logLine := range logs {
-		RenderJSONLogLine(client.outWriter, logLine)
+		client.printLogLine(logLine)
 	}
 
 	return nil
+}
+
+var ansiStyle = regexp.MustCompile(`\x1b\[\d+m`)
+
+// printLogLine prints a line of the daemon's log, with colors only where all other output has them.
+func (client *LocalClient) printLogLine(line string) {
+	var rendered strings.Builder
+
+	RenderJSONLogLine(&rendered, line)
+
+	text := rendered.String()
+	if color.NoColor {
+		text = ansiStyle.ReplaceAllString(text, "")
+	}
+
+	fmt.Fprint(client.outWriter, text)
 }
 
 // PrintDaemonStatus prints daemon health, version, and recent logs with colored rendering.
@@ -255,7 +272,7 @@ func (client *LocalClient) PrintDaemonStatus(ctx context.Context, connectionName
 
 		for _, logLine := range logs {
 			fmt.Fprint(w, "  ")
-			RenderJSONLogLine(w, logLine)
+			client.printLogLine(logLine)
 		}
 	}
 

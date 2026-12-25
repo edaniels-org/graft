@@ -181,6 +181,9 @@ func TestCommandInSubshellDoesNotMoveSession(t *testing.T) {
 	dev, other := newTestConnection("dev", root), newTestConnection("other", elsewhere)
 	dev.UpdateForwardCommands([]ForwardCommandIntent{{Name: "make"}})
 
+	other.remoteRoot = "/remote"
+	other.synchronizations[elsewhere] = activeSync{destination: "/remote"}
+
 	srv := newTestServer(t, nil, dev, other)
 	shims, prompt := newTestShell(t, srv.sessMgr, root)
 
@@ -188,6 +191,7 @@ func TestCommandInSubshellDoesNotMoveSession(t *testing.T) {
 		&graftv1.SessionSelectConnectionRequest{Pid: testSessionPID, Cwd: elsewhere})
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, selected.GetConnectionName(), test.ShouldEqual, "other")
+	test.That(t, len(selected.GetPathRemappings()), test.ShouldEqual, 1) // the synced root counts once
 
 	_, err = srv.GetConnectionAvailableCommands(t.Context(),
 		&graftv1.GetConnectionAvailableCommandsRequest{Pid: testSessionPID, Cwd: elsewhere})

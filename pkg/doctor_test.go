@@ -29,11 +29,14 @@ func TestDoctorCheckShellActivation(t *testing.T) {
 	})
 
 	t.Run("not active", func(t *testing.T) {
-		result := CheckShellActivation(func(_ string) (string, bool) {
-			return "", false
-		})
-		test.That(t, result.Status, test.ShouldEqual, CheckWarn)
-		test.That(t, result.Message, test.ShouldContainSubstring, "not active")
+		for shell, command := range map[string]string{
+			"/bin/zsh":      `eval "$(graft activate zsh)"`,
+			"/usr/bin/fish": "graft activate fish | source",
+		} {
+			result := CheckShellActivation(func(key string) (string, bool) { return shell, key == "SHELL" })
+			test.That(t, result.Status, test.ShouldEqual, CheckWarn)
+			test.That(t, result.Message, test.ShouldEqual, "not active (run '"+command+"' to activate)")
+		}
 	})
 
 	t.Run("malformed session", func(t *testing.T) {

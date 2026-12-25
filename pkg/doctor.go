@@ -36,6 +36,20 @@ type CheckResult struct {
 	Details []string
 }
 
+// activationLine returns the command that activates graft in the user's shell.
+func activationLine(lookupEnv func(string) (string, bool)) string {
+	shell := "bash"
+	if shellPath, ok := lookupEnv("SHELL"); ok {
+		shell = filepath.Base(shellPath)
+	}
+
+	if shell == "fish" {
+		return `'graft activate fish | source'`
+	}
+
+	return `'eval "$(graft activate ` + shell + `)"'`
+}
+
 // CheckShellActivation checks whether the graft shell session is active.
 func CheckShellActivation(lookupEnv func(string) (string, bool)) CheckResult {
 	sessStr, ok := lookupEnv("GRAFT_SESSION")
@@ -43,7 +57,7 @@ func CheckShellActivation(lookupEnv func(string) (string, bool)) CheckResult {
 		return CheckResult{
 			Name:    "Shell activation",
 			Status:  CheckWarn,
-			Message: "not active (run 'eval $(graft shell)' to activate)",
+			Message: "not active (run " + activationLine(lookupEnv) + " to activate)",
 		}
 	}
 
