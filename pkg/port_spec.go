@@ -41,6 +41,15 @@ func IsPortSpec(s string) bool {
 	return portSpecPattern.MatchString(s)
 }
 
+// checkNoPortSpec returns an error for a command that can only be a port spec with a mistake, such as 80:80:80 or 80/sctp.
+func checkNoPortSpec(command string) error {
+	if command != "" && command[0] >= '0' && command[0] <= '9' && strings.ContainsAny(command, ":/") {
+		return errors.Errorf("%q is no command and no port, which is [local_port:]remote_port[/tcp or /udp]", command)
+	}
+
+	return nil
+}
+
 // ParsePortSpec parses a port spec string into a PortForwardSpec.
 // Format: [local_port:]remote_port[/protocol].
 func ParsePortSpec(s string) (PortForwardSpec, error) {
@@ -112,6 +121,11 @@ func (s PortForwardSpec) EffectiveProtocol() string {
 	}
 
 	return s.Protocol
+}
+
+// key returns what tells the forwards of a connection apart, which is not the local port.
+func (s PortForwardSpec) key() string {
+	return portForwardKey(s.EffectiveProtocol(), s.RemotePort)
 }
 
 // EffectiveLocalPort returns the local port, defaulting to RemotePort if zero.

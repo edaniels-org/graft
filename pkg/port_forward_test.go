@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -54,6 +56,36 @@ func TestPortConflictDetectionTCP(t *testing.T) {
 	test.That(t, conflict, test.ShouldBeFalse)
 }
 
+func TestPortConflictDetectionDoesNotConnect(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:0", "0.0.0.0:0", ":0"} {
+		t.Run(address, func(t *testing.T) {
+			listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", address)
+			test.That(t, err, test.ShouldBeNil)
+
+			defer listener.Close()
+
+			tcpListener, ok := listener.(*net.TCPListener)
+			test.That(t, ok, test.ShouldBeTrue)
+
+			_, port, err := net.SplitHostPort(listener.Addr().String())
+			test.That(t, err, test.ShouldBeNil)
+
+			number, err := strconv.ParseUint(port, 10, 32)
+			test.That(t, err, test.ShouldBeNil)
+
+			conflict, reason := probePortConflict("tcp", uint32(number))
+			test.That(t, conflict, test.ShouldBeTrue)
+			test.That(t, reason, test.ShouldContainSubstring, "already in use")
+
+			// A connection would be waiting by now.
+			test.That(t, tcpListener.SetDeadline(time.Now().Add(100*time.Millisecond)), test.ShouldBeNil)
+
+			_, err = listener.Accept()
+			test.That(t, errors.Is(err, os.ErrDeadlineExceeded), test.ShouldBeTrue)
+		})
+	}
+}
+
 func TestPortConflictDetectionUDP(t *testing.T) {
 	// Occupy a UDP port.
 	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
@@ -83,6 +115,11 @@ func TestPortConflictDetectionUDP(t *testing.T) {
 	})
 	test.That(t, fwd.conflict, test.ShouldBeTrue)
 	test.That(t, fwd.conflictReason, test.ShouldContainSubstring, "already in use")
+}
+
+func TestPortConflictReasonForPrivilegedPort(t *testing.T) {
+	reason := portConflictReason(80, errors.Wrap(syscall.EACCES))
+	test.That(t, reason, test.ShouldContainSubstring, "no permission to listen on local port 80")
 }
 
 func TestListeningPortsEqual(t *testing.T) {
@@ -671,6 +708,145 @@ func TestExplicitPortForwardSurvivesReconciliation(t *testing.T) {
 	test.That(t, statuses[0].GetRemotePort(), test.ShouldEqual, freePort)
 }
 
+// freePort returns a TCP port that was free a moment ago.
+func freePort(t *testing.T) uint32 {
+	t.Helper()
+
+	listener, port := listenFreePort(t)
+	listener.Close()
+
+	return port
+}
+
+func TestExplicitPortForwardReplacesAutoDetectedOnceItWorks(t *testing.T) {
+	daemon := newRemoteDaemon(&noopConnector{}, slog.LevelDebug)
+	remotePort, localPort := freePort(t), freePort(t)
+
+	forwardsTo := func() uint32 {
+		statuses := daemon.PortForwardStatuses()
+		test.That(t, len(statuses), test.ShouldEqual, 1)
+		test.That(t, statuses[0].GetConflict(), test.ShouldBeFalse)
+
+		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", statuses[0].GetLocalPort()))
+		test.That(t, err, test.ShouldBeNil)
+		conn.Close()
+
+		return statuses[0].GetLocalPort()
+	}
+
+	daemon.reconcilePortForwards(t.Context(), []*graftv1.PortInfo{{Port: remotePort, Host: "0.0.0.0", Protocol: "tcp"}})
+	test.That(t, forwardsTo(), test.ShouldEqual, remotePort)
+
+	taken, takenPort := listenFreePort(t)
+	defer taken.Close()
+
+	err := daemon.AddExplicitPortForward(t.Context(), PortForwardSpec{RemotePort: remotePort, LocalPort: takenPort})
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, forwardsTo(), test.ShouldEqual, remotePort)
+
+	test.That(t, daemon.AddExplicitPortForward(t.Context(), PortForwardSpec{RemotePort: remotePort, LocalPort: localPort}), test.ShouldBeNil)
+	test.That(t, forwardsTo(), test.ShouldEqual, localPort)
+
+	_, err = (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", remotePort))
+	test.That(t, err, test.ShouldNotBeNil)
+}
+
+func TestPortForwardReachesProgramOnIPv6Loopback(t *testing.T) {
+	// The program is on ::1 only, which a forward can not know before it is detected.
+	tcp, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("this host has no ::1")
+	}
+	defer tcp.Close()
+
+	go func() {
+		for {
+			conn, acceptErr := tcp.Accept()
+			if acceptErr != nil {
+				return
+			}
+
+			io.Copy(conn, conn) //nolint:errcheck // test echo server
+			conn.Close()
+		}
+	}()
+
+	udp, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "[::1]:0")
+	test.That(t, err, test.ShouldBeNil)
+
+	defer udp.Close()
+
+	go func() {
+		buf := make([]byte, 100)
+
+		for {
+			n, addr, readErr := udp.ReadFrom(buf)
+			if readErr != nil {
+				return
+			}
+
+			udp.WriteTo(buf[:n], addr) //nolint:errcheck // test echo server
+		}
+	}()
+
+	daemon := testDaemonForRelay(connectToTestDaemon(t, startTestRemoteDaemon(t)))
+	localPort := freePort(t)
+
+	portOf := func(addr net.Addr) uint32 {
+		_, port, addrErr := net.SplitHostPort(addr.String())
+		test.That(t, addrErr, test.ShouldBeNil)
+
+		number, addrErr := strconv.ParseUint(port, 10, 32)
+		test.That(t, addrErr, test.ShouldBeNil)
+
+		return uint32(number)
+	}
+
+	echoes := func(network string) {
+		t.Helper()
+
+		conn, connErr := (&net.Dialer{}).DialContext(t.Context(), network, fmt.Sprintf("127.0.0.1:%d", localPort))
+		test.That(t, connErr, test.ShouldBeNil)
+
+		defer conn.Close()
+
+		_, connErr = conn.Write([]byte("hello"))
+		test.That(t, connErr, test.ShouldBeNil)
+
+		buf := make([]byte, 5)
+
+		test.That(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)), test.ShouldBeNil)
+
+		_, connErr = io.ReadFull(conn, buf)
+		test.That(t, connErr, test.ShouldBeNil)
+		test.That(t, string(buf), test.ShouldEqual, "hello")
+	}
+
+	spec := PortForwardSpec{RemotePort: portOf(tcp.Addr()), LocalPort: localPort}
+	test.That(t, daemon.AddExplicitPortForward(t.Context(), spec), test.ShouldBeNil)
+	echoes("tcp")
+
+	// Nothing refuses a UDP packet at once, so this one has to follow what the remote detects.
+	spec = PortForwardSpec{RemotePort: portOf(udp.LocalAddr()), LocalPort: localPort, Protocol: ProtocolUDP}
+	test.That(t, daemon.AddExplicitPortForward(t.Context(), spec), test.ShouldBeNil)
+	daemon.reconcilePortForwards(t.Context(), []*graftv1.PortInfo{{Port: spec.RemotePort, Host: "::1", Protocol: "udp"}})
+	echoes("udp")
+
+	// So do packets without content.
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "udp", fmt.Sprintf("127.0.0.1:%d", localPort))
+	test.That(t, err, test.ShouldBeNil)
+
+	defer conn.Close()
+
+	_, err = conn.Write(nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)), test.ShouldBeNil)
+
+	n, err := conn.Read(make([]byte, 1))
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, n, test.ShouldEqual, 0)
+}
+
 func TestAddExplicitPortForwardConflict(t *testing.T) {
 	// Occupy a port.
 	listener, port := listenFreePort(t)
@@ -725,4 +901,86 @@ func (n *noopConnector) InitializeRemote(_ context.Context) (bool, error) { retu
 
 func (n *noopConnector) ConnectToRemoteDaemon(_ context.Context, _, _ string) (RemoteDaemonConnection, bool, error) {
 	return nil, false, nil
+}
+
+func TestPortForwardsOfConnection(t *testing.T) {
+	remotePort, localPort, otherPort := freePort(t), freePort(t), freePort(t)
+	spec := func(local uint32) string { return fmt.Sprintf("%d:%d", local, remotePort) }
+
+	// Earlier versions saved both of these, though only the first worked.
+	srv, configPath := newTestLocalServer(t, &RootConfig{Connections: []ConnectionConfig{{
+		Name: "dev", Destination: "ssh://host", Ports: []string{spec(localPort), spec(otherPort)},
+	}}})
+	srv.connMgr.RegisterConnectorFactory(sshSchemeName, &aliasConnectorFactory{})
+	srv.connectSavedConnections(t.Context(), srv.registerSavedConnections(t.Context()))
+
+	conn, err := srv.connMgr.Connection("dev")
+	test.That(t, err, test.ShouldBeNil)
+
+	daemon := conn.lockedDaemon()
+
+	add := func(specs ...string) error {
+		ports, err := ParsePortSpecsToProto(specs)
+		test.That(t, err, test.ShouldBeNil)
+
+		_, err = srv.AddPortForwards(t.Context(), &graftv1.AddPortForwardsRequest{ConnectionName: "dev", Ports: ports})
+
+		return err
+	}
+	remove := func(port string) error {
+		ports, err := ParsePortSpecsToProto([]string{port})
+		test.That(t, err, test.ShouldBeNil)
+
+		_, err = srv.RemovePortForwards(t.Context(), &graftv1.RemovePortForwardsRequest{ConnectionName: "dev", Ports: ports})
+
+		return err
+	}
+	saved := func() []string {
+		var conf RootConfig
+		test.That(t, conf.Reload(configPath), test.ShouldBeNil)
+
+		return conf.Connections[0].Ports
+	}
+
+	t.Run("a second local port is refused", func(t *testing.T) {
+		err := add(spec(otherPort))
+		test.That(t, errors.Is(err, errPortForwardedElsewhere), test.ShouldBeTrue)
+		test.That(t, err.Error(), test.ShouldContainSubstring, fmt.Sprintf("local port %d", localPort))
+	})
+
+	t.Run("a port that is not forwarded can not be removed", func(t *testing.T) {
+		err := remove(strconv.Itoa(int(localPort)))
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, fmt.Sprintf("that of remote port %d", remotePort))
+		test.That(t, len(daemon.PortForwardStatuses()), test.ShouldEqual, 1)
+	})
+
+	t.Run("the remote port is enough to remove a forward for good", func(t *testing.T) {
+		test.That(t, remove(strconv.Itoa(int(remotePort))), test.ShouldBeNil)
+		test.That(t, daemon.PortForwardStatuses(), test.ShouldBeEmpty)
+		test.That(t, saved(), test.ShouldBeEmpty)
+
+		// The port can be one that is forwarded automatically.
+		test.That(t, daemon.needsPortReconciliation(), test.ShouldBeTrue)
+	})
+
+	t.Run("forwards before one that fails are saved", func(t *testing.T) {
+		taken, takenPort := listenFreePort(t)
+		defer taken.Close()
+
+		test.That(t, add(spec(localPort), fmt.Sprintf("%d:1", takenPort)), test.ShouldNotBeNil)
+		test.That(t, saved(), test.ShouldResemble, []string{spec(localPort)})
+	})
+}
+
+func TestForwardCommandsRefusesMistypedPorts(t *testing.T) {
+	srv, _ := newTestLocalServer(t, &RootConfig{})
+
+	for _, port := range []string{"80:80:80", "8080/sctp", "127.0.0.1:8080:80"} {
+		err := srv.UpdateForwardCommands([]ForwardCommandIntent{{Name: port}}, "")
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "is no command and no port")
+	}
+
+	test.That(t, checkNoPortSpec("7z"), test.ShouldBeNil)
 }

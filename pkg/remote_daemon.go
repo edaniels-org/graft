@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh/agent"
@@ -37,7 +38,8 @@ type activePortForward struct {
 	remotePort     uint32
 	localPort      uint32
 	protocol       string
-	listener       net.Listener       // for TCP
+	host           string             // the remote address it goes to
+	listener       io.Closer          // for both protocols
 	cancel         context.CancelFunc // cancels listener accept loop (fwdCtx)
 	relayCancel    context.CancelFunc // cancels relay goroutines (relayCtx); used during Close()
 	conflict       bool
@@ -93,6 +95,7 @@ type remoteDaemon struct {
 	agentForwardFailures map[string]int
 	portForwards         map[string]*activePortForward
 	explicitPorts        map[string]PortForwardSpec // keyed by portForwardKey(protocol, remotePort)
+	explicitPortRemoved  bool                       // set until the next reconciliation
 
 	remoteRoots                  atomic.Pointer[[]string]
 	availableCommands            atomic.Pointer[[]string]
@@ -246,49 +249,33 @@ func withExplicit() portForwardOption {
 func (d *remoteDaemon) AddExplicitPortForward(ctx context.Context, spec PortForwardSpec) error {
 	localPort := spec.EffectiveLocalPort()
 	protocol := spec.EffectiveProtocol()
-	key := portForwardKey(protocol, spec.RemotePort)
+	key := spec.key()
+	host := loopbackIPv4
 
 	d.mu.Lock()
 
-	// Check if this explicit forward already exists.
-	if _, ok := d.explicitPorts[key]; ok {
+	if explicit, ok := d.explicitPorts[key]; ok {
 		d.mu.Unlock()
 
-		return nil
+		return checkSameLocalPort(explicit, spec)
 	}
 
-	// Record the explicit intent.
-	d.explicitPorts[key] = spec
-
-	// If an auto-detected forward already exists for this remote port, replace it
-	// (it may have a different local port or we need to mark it explicit).
 	if existing, ok := d.portForwards[key]; ok {
 		if existing.localPort == localPort && !existing.conflict {
 			// Same local port, just mark as explicit.
 			existing.explicit = true
-
+			d.explicitPorts[key] = spec
 			d.mu.Unlock()
 
 			return nil
 		}
 
-		// Different local port or conflicted; tear down and restart.
-		if existing.listener != nil {
-			existing.listener.Close()
-		}
-
-		existing.cancel()
-		existing.relayCancel()
-		delete(d.portForwards, key)
+		host = existing.host
 	}
 
 	d.mu.Unlock()
 
-	portInfo := &graftv1.PortInfo{
-		Port:     spec.RemotePort,
-		Host:     "127.0.0.1",
-		Protocol: protocol,
-	}
+	portInfo := &graftv1.PortInfo{Port: spec.RemotePort, Host: host, Protocol: protocol}
 
 	// Use the daemon's long-lived context, not the caller's request context.
 	// The caller is typically a gRPC handler whose context is canceled when
@@ -301,33 +288,66 @@ func (d *remoteDaemon) AddExplicitPortForward(ctx context.Context, spec PortForw
 
 	newFwd := d.startPortForward(fwdCtx, portInfo, withLocalPort(localPort), withExplicit())
 
-	if newFwd.conflict {
-		d.mu.Lock()
-		delete(d.explicitPorts, key)
-		d.mu.Unlock()
-
-		return errors.Errorf("port %d already in use locally: %s", localPort, newFwd.conflictReason)
-	}
-
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.closed {
-		newFwd.cancel()
-		newFwd.relayCancel()
+	// Another request for the same can have been faster.
+	if explicit, ok := d.explicitPorts[key]; ok || newFwd.conflict || d.closed {
+		newFwd.stop()
 
-		return errors.New("daemon is closed")
+		switch {
+		case ok:
+			return checkSameLocalPort(explicit, spec)
+		case d.closed:
+			return errors.New("daemon is closed")
+		default:
+			return errors.New(newFwd.conflictReason)
+		}
 	}
 
+	// An auto-detected forward to another local port ends only now that this one works.
+	if existing, ok := d.portForwards[key]; ok {
+		existing.stop()
+	}
+
+	d.explicitPorts[key] = spec
 	d.portForwards[key] = newFwd
 
 	return nil
 }
 
+var errPortForwardedElsewhere = errors.NewBare("the remote port is forwarded already")
+
+// checkSameLocalPort returns an error if a remote port that is forwarded as existing says is requested on another local port.
+func checkSameLocalPort(existing, requested PortForwardSpec) error {
+	if existing.EffectiveLocalPort() == requested.EffectiveLocalPort() {
+		return nil
+	}
+
+	return errors.WrapSuffix(errPortForwardedElsewhere, fmt.Sprintf(
+		"port %d to local port %d. To use another one, run 'graft forward remove %s' first",
+		existing.RemotePort, existing.EffectiveLocalPort(), existing))
+}
+
+// stop closes the local port and every connection through it.
+func (fwd *activePortForward) stop() {
+	fwd.close()
+	fwd.relayCancel()
+}
+
+// close closes the local port. TCP connections that were accepted stay.
+func (fwd *activePortForward) close() {
+	if fwd.listener != nil {
+		fwd.listener.Close()
+	}
+
+	fwd.cancel()
+}
+
 // RemoveExplicitPortForward removes a user-requested port forward. Returns true if the
 // port was an explicit forward and was removed, false if it was only auto-detected.
 func (d *remoteDaemon) RemoveExplicitPortForward(spec PortForwardSpec) bool {
-	key := portForwardKey(spec.EffectiveProtocol(), spec.RemotePort)
+	key := spec.key()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -338,15 +358,12 @@ func (d *remoteDaemon) RemoveExplicitPortForward(spec PortForwardSpec) bool {
 
 	delete(d.explicitPorts, key)
 
+	d.explicitPortRemoved = true
+
 	// Cancel the active forward. On the next reconciliation, if auto-detection
 	// sees this port, it will re-create it as auto-detected.
 	if fwd, ok := d.portForwards[key]; ok {
-		if fwd.listener != nil {
-			fwd.listener.Close()
-		}
-
-		fwd.cancel()
-		fwd.relayCancel()
+		fwd.stop()
 		delete(d.portForwards, key)
 	}
 
@@ -355,13 +372,10 @@ func (d *remoteDaemon) RemoveExplicitPortForward(spec PortForwardSpec) bool {
 
 // IsExplicitPortForward returns true if the given port spec is currently an explicit forward.
 func (d *remoteDaemon) IsExplicitPortForward(protocol string, remotePort uint32) bool {
-	spec := PortForwardSpec{Protocol: protocol, RemotePort: remotePort}
-	key := portForwardKey(spec.EffectiveProtocol(), remotePort)
-
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	_, ok := d.explicitPorts[key]
+	_, ok := d.explicitPorts[PortForwardSpec{Protocol: protocol, RemotePort: remotePort}.key()]
 
 	return ok
 }
@@ -1561,7 +1575,7 @@ func (d *remoteDaemon) runPortWatchStream(
 			lastPorts = result.resp.GetPorts()
 			d.reconcilePortForwards(ctx, lastPorts)
 		case <-conflictRetry.C:
-			if lastPorts != nil && d.hasConflictedForwards() {
+			if lastPorts != nil && d.needsPortReconciliation() {
 				d.reconcilePortForwards(ctx, lastPorts)
 			}
 		case <-ctx.Done():
@@ -1570,9 +1584,14 @@ func (d *remoteDaemon) runPortWatchStream(
 	}
 }
 
-func (d *remoteDaemon) hasConflictedForwards() bool {
+// needsPortReconciliation returns whether there can be something to do though the remote ports are the same.
+func (d *remoteDaemon) needsPortReconciliation() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	if d.explicitPortRemoved {
+		return true
+	}
 
 	for _, fwd := range d.portForwards {
 		if fwd.conflict {
@@ -1589,6 +1608,8 @@ func (d *remoteDaemon) hasConflictedForwards() bool {
 func (d *remoteDaemon) reconcilePortForwards(ctx context.Context, remotePorts []*graftv1.PortInfo) {
 	d.mu.Lock()
 
+	d.explicitPortRemoved = false
+
 	remoteSet := make(map[string]*graftv1.PortInfo, len(remotePorts))
 	for _, p := range remotePorts {
 		// The protocol is shown to the user and to agents, so it must not be any text the remote likes.
@@ -1602,23 +1623,25 @@ func (d *remoteDaemon) reconcilePortForwards(ctx context.Context, remotePorts []
 	// Inject explicit ports so they are never torn down by auto-detection disappearing.
 	for key, spec := range d.explicitPorts {
 		if _, ok := remoteSet[key]; !ok {
+			host := loopbackIPv4
+			if fwd, ok := d.portForwards[key]; ok {
+				host = fwd.host
+			}
+
 			remoteSet[key] = &graftv1.PortInfo{
 				Port:     spec.RemotePort,
-				Host:     "127.0.0.1",
+				Host:     host,
 				Protocol: spec.EffectiveProtocol(),
 			}
 		}
 	}
 
 	for key, fwd := range d.portForwards {
-		if _, ok := remoteSet[key]; !ok {
+		// A program that restarted can listen on another address, and gets a new forward below.
+		if p, ok := remoteSet[key]; !ok || dialableHost(p.GetHost()) != fwd.host {
 			slog.InfoContext(ctx, "stopping port forward", "protocol", fwd.protocol, "port", fwd.remotePort)
 
-			if fwd.listener != nil {
-				fwd.listener.Close()
-			}
-
-			fwd.cancel()
+			fwd.close()
 			delete(d.portForwards, key)
 		}
 	}
@@ -1647,11 +1670,7 @@ func (d *remoteDaemon) reconcilePortForwards(ctx context.Context, remotePorts []
 		}
 
 		if p, ok := remoteSet[key]; ok {
-			if fwd.listener != nil {
-				fwd.listener.Close()
-			}
-
-			fwd.cancel()
+			fwd.close()
 			delete(d.portForwards, key)
 
 			toStart[key] = portToStart{info: p, opts: explicitOptsForKey(key)}
@@ -1685,22 +1704,22 @@ func (d *remoteDaemon) reconcilePortForwards(ctx context.Context, remotePorts []
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.closed {
-		for _, fwd := range newForwards {
-			fwd.cancel()
-			fwd.relayCancel()
+	for key, fwd := range newForwards {
+		// The user can have added one meanwhile.
+		if _, ok := d.portForwards[key]; ok || d.closed {
+			fwd.stop()
+
+			continue
 		}
 
-		return
+		d.portForwards[key] = fwd
 	}
-
-	maps.Copy(d.portForwards, newForwards)
 }
 
 func (d *remoteDaemon) startPortForward(ctx context.Context, portInfo *graftv1.PortInfo, opts ...portForwardOption) *activePortForward {
 	port := portInfo.GetPort()
 	protocol := portInfo.GetProtocol()
-	host := portInfo.GetHost()
+	host := dialableHost(portInfo.GetHost())
 
 	var pfo portForwardOptions
 	for _, o := range opts {
@@ -1719,6 +1738,7 @@ func (d *remoteDaemon) startPortForward(ctx context.Context, portInfo *graftv1.P
 		remotePort:  port,
 		localPort:   localPort,
 		protocol:    protocol,
+		host:        host,
 		cancel:      cancel,
 		relayCancel: relayCancel,
 		explicit:    pfo.explicit,
@@ -1749,13 +1769,15 @@ func (d *remoteDaemon) startPortForward(ctx context.Context, portInfo *graftv1.P
 		udpConn, err := net.ListenUDP("udp", addr)
 		if err != nil {
 			fwd.conflict = true
-			fwd.conflictReason = fmt.Sprintf("port %d already in use locally", localPort)
+			fwd.conflictReason = portConflictReason(localPort, err)
 
 			cancel()
 			relayCancel()
 
 			return fwd
 		}
+
+		fwd.listener = udpConn
 
 		d.activeWorkers.Go(func() {
 			defer udpConn.Close()
@@ -1772,7 +1794,7 @@ func (d *remoteDaemon) startPortForward(ctx context.Context, portInfo *graftv1.P
 	listener, err := lc.Listen(fwdCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
 	if err != nil {
 		fwd.conflict = true
-		fwd.conflictReason = fmt.Sprintf("port %d already in use locally", localPort)
+		fwd.conflictReason = portConflictReason(localPort, err)
 
 		cancel()
 		relayCancel()
@@ -2058,10 +2080,8 @@ func (d *remoteDaemon) handleUDPForward(
 						return
 					}
 
-					if len(resp.GetPayload()) > 0 {
-						if _, writeErr := udpConn.WriteToUDP(resp.GetPayload(), clientAddr); writeErr != nil {
-							return
-						}
+					if _, writeErr := udpConn.WriteToUDP(resp.GetPayload(), clientAddr); writeErr != nil {
+						return
 					}
 				}
 			})
@@ -2297,32 +2317,68 @@ func portForwardKey(protocol string, port uint32) string {
 	return protocol + ":" + strconv.FormatUint(uint64(port), 10)
 }
 
-// probePortConflict checks whether a port is already in use locally.
+// probePortConflict checks whether a port is already in use locally, or may not be used. It does not connect to the program
+// that has it, which would be asked again and again otherwise.
 func probePortConflict(protocol string, port uint32) (bool, string) {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	reason := fmt.Sprintf("port %d already in use locally", port)
+	err := bindTCPPort(port)
 
-	if protocol == "tcp" {
-		dialer := net.Dialer{Timeout: 200 * time.Millisecond} //nolint:mnd // short probe timeout
-
-		probeConn, err := dialer.Dial("tcp", addr)
-		if err == nil {
-			probeConn.Close()
-
-			return true, reason
+	if protocol == ProtocolUDP {
+		var probe net.PacketConn
+		if probe, err = (&net.ListenConfig{}).ListenPacket(context.Background(), "udp", fmt.Sprintf(":%d", port)); err == nil {
+			err = probe.Close()
 		}
-
-		return false, ""
 	}
 
-	var lc net.ListenConfig
-
-	probeConn, err := lc.ListenPacket(context.Background(), "udp", fmt.Sprintf(":%d", port))
 	if err != nil {
-		return true, reason
+		return true, portConflictReason(port, err)
 	}
-
-	probeConn.Close()
 
 	return false, ""
+}
+
+// portConflictReason says why listening on a local port failed.
+func portConflictReason(port uint32, err error) string {
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Sprintf("no permission to listen on local port %d, use one above 1023 such as in 8080:80", port)
+	}
+
+	return fmt.Sprintf("port %d already in use locally", port)
+}
+
+// bindTCPPort returns an error if a program has the local port, without listening on it.
+func bindTCPPort(port uint32) error {
+	addresses := [][4]byte{{127, 0, 0, 1}}
+
+	// macOS lets graft listen on 127.0.0.1 and take the connections of a program that listens on all addresses.
+	if runtime.GOOS == osDarwin {
+		addresses = append(addresses, [4]byte{})
+	}
+
+	for _, address := range addresses {
+		// A command that starts meanwhile must not inherit it.
+		syscall.ForkLock.RLock()
+
+		fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+		if err == nil {
+			syscall.CloseOnExec(fd)
+		}
+
+		syscall.ForkLock.RUnlock()
+
+		if err != nil {
+			return errors.Wrap(err)
+		}
+
+		// As Go does when it listens, so that connections that have ended do not count.
+		err = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+		if err == nil {
+			err = syscall.Bind(fd, &syscall.SockaddrInet4{Port: int(port), Addr: address})
+		}
+
+		if err = errors.Join(err, syscall.Close(fd)); err != nil {
+			return errors.Wrap(err)
+		}
+	}
+
+	return nil
 }
