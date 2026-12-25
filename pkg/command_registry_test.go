@@ -301,9 +301,6 @@ func TestCommandRegistryReconcileStaleKillsLeftovers(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "commands.json")
 	leftover := startManagedCommand(t, NewCommandRegistry(statePath), []string{"sh", "-c", "read line"}, ManagedCommandSpec{})
 
-	// On Linux the environment of a process is empty for a moment after it has started.
-	test.That(t, waitFor(t, func() bool { return isGroupOfCommand(leftover.PID(), leftover.started, leftover.spawnID) }), test.ShouldBeNil)
-
 	// The next daemon only has the state file.
 	reg := NewCommandRegistry(statePath)
 	reg.killGrace = 100 * time.Millisecond
@@ -340,6 +337,26 @@ func TestIsGroupOfCommandWithoutItsLeader(t *testing.T) {
 	test.That(t, isGroupOfCommand(group, leftover.started, ""), test.ShouldBeFalse)
 	// macOS does not tell whose it is.
 	test.That(t, isGroupOfCommand(group, leftover.started, leftover.spawnID), test.ShouldEqual, runtime.GOOS == osLinux)
+}
+
+// Linux does not show the environment of a process while it starts a program, which this command does all the time.
+func TestIsGroupOfCommandThatStartsPrograms(t *testing.T) {
+	t.Setenv("LONG", strings.Repeat("x", 100_000)) // takes several reads
+
+	script := filepath.Join(t.TempDir(), "again")
+	test.That(t, os.WriteFile(script, []byte("#!/bin/sh\nexec \"$0\"\n"), ExecFilePerms), test.ShouldBeNil)
+
+	command, err := ExecuteLocalCommand(t.Context(), []string{script}, nil, false, false)
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() {
+		errors.Unchecked(command.Signal(SignalKill))
+		errors.UncheckedValue(command.Wait())
+		command.Release()
+	})
+
+	for range 50 {
+		test.That(t, isGroupOfCommand(command.PID(), command.started, command.spawnID), test.ShouldBeTrue)
+	}
 }
 
 // On macOS only the start time tells the first process of a command from a later one with its PID, which can start in the

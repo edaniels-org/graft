@@ -32,6 +32,9 @@ const (
 	// still running after its leader exited.
 	groupExitPollInterval = 50 * time.Millisecond
 
+	// environmentWait is how long to wait for the environment of a process that is starting a program.
+	environmentWait = time.Second
+
 	// defaultDetachKillDelay is how long a kill-policy command survives after
 	// its client stream breaks without an explicit goodbye. Deliberate exits
 	// (Ctrl-C, LSP shutdown) are killed immediately via an explicit
@@ -1156,12 +1159,15 @@ func terminateStaleGroup(pid int, started, spawnID string, grace time.Duration, 
 // environment of others can not be read, the command's first process has to be there still, with its start time. It returns
 // false elsewhere, and if what it needs is not known.
 func isGroupOfCommand(group int, started, spawnID string) bool {
-	return slices.ContainsFunc(runningInGroup(group), func(pid int) bool {
+	var starting bool
+
+	isOfCommand := func(pid int) bool {
 		switch runtime.GOOS {
 		case osLinux:
-			environ, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
+			environ, complete := processEnvironment(pid)
+			starting = starting || !complete
 
-			return err == nil && spawnID != "" && slices.Contains(strings.Split(string(environ), "\x00"), spawnIDEnv+"="+spawnID)
+			return spawnID != "" && slices.Contains(environ, spawnIDEnv+"="+spawnID)
 		case osDarwin:
 			startTime, err := processStartTime(pid)
 
@@ -1169,7 +1175,39 @@ func isGroupOfCommand(group int, started, spawnID string) bool {
 		default:
 			return false
 		}
-	})
+	}
+
+	for deadline := time.Now().Add(environmentWait); ; time.Sleep(groupExitPollInterval) {
+		starting = false
+
+		if slices.ContainsFunc(runningInGroup(group), isOfCommand) {
+			return true
+		}
+
+		if !starting || time.Now().After(deadline) {
+			return false
+		}
+	}
+}
+
+// processEnvironment returns the environment of a process on Linux, or none if it can not be read, and whether that is
+// complete. While the process starts a program, the file is empty or ends too early.
+func processEnvironment(pid int) ([]string, bool) {
+	file, err := os.Open("/proc/" + strconv.Itoa(pid) + "/environ")
+	if err != nil {
+		return nil, true
+	}
+	defer file.Close()
+
+	environ, err := io.ReadAll(file)
+	if err != nil {
+		return nil, true
+	}
+
+	// Once the process has started another program, nothing can be read from this file any more, not even its start.
+	n, _ := file.ReadAt(make([]byte, 1), 0) //nolint:errcheck // it is the end of the file then
+
+	return strings.Split(string(environ), "\x00"), len(environ) > 0 && n > 0
 }
 
 // newUniqueCommandIDLocked generates a command id not already in use.
