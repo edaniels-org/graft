@@ -405,8 +405,8 @@ func (srv *Server) serveManagedCommand(
 	<-managed.Done()
 
 	exitStatus, _, exitErr := managed.ExitStatus()
-	if errors.Is(exitErr, errCommandHolderLost) && srv.cmdRegistry.holderRuns(managed.ID()) {
-		// This daemon is stopping, and the client attaches to the next one.
+	if srv.cmdRegistry.leftToNextDaemon(managed) {
+		// The client attaches to the next daemon.
 		return errors.Wrap(exitErr)
 	}
 

@@ -182,6 +182,13 @@ func TestWaitAcrossRemoteDaemonRestarts(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, resp.GetUnreachable().GetConnectionName(), test.ShouldEqual, "conn1")
 
+	// The wait tries again until the daemon is gone, which must not look as if a daemon watches the command.
+	again, err := remote.WaitCommand(t.Context(), &graftv1.WaitCommandRequest{CommandId: commandID})
+	test.That(t, err, test.ShouldBeNil)
+
+	_, err = again.Recv()
+	test.That(t, status.Code(err), test.ShouldEqual, codes.Unavailable)
+
 	stopDaemon()
 
 	test.That(t, os.WriteFile(exitFile, nil, 0o600), test.ShouldBeNil)
