@@ -389,7 +389,8 @@ func ParseDestination(destination string) (*url.URL, error) {
 		return nil, errors.Wrap(err)
 	}
 
-	if destURL.Host == "" {
+	// A container has no ID yet when graft saves its creation ID.
+	if destURL.Host == "" && (destURL.Scheme != dockerSchemeName || !destURL.Query().Has(creationIDParam)) {
 		return nil, errors.Errorf("destination %q has no host", destination)
 	}
 

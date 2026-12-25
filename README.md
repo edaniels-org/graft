@@ -192,6 +192,10 @@ When graft makes a new container for a connection, because the old one is gone o
 sync starts with your local files. They win over files of the same name in the image, and files that only the image has
 are copied to you.
 
+The container has the name of the connection. If another container has that name, `graft connect` fails and leaves it
+alone. That can also be one that graft made for an earlier connection, for example if Docker was not running when you
+disconnected.
+
 ## Syncing .git (read-only remote git)
 
 By default graft does not sync `.git`, so git commands on the remote fail with

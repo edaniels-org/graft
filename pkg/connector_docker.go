@@ -244,26 +244,32 @@ func (s *dockerConnectorFactory) CreateConnector(
 	return newDockerConnector(destURL, identity, s.engine)
 }
 
-// dockerCreationLabel is the label that tells a connector which container it created.
-const dockerCreationLabel = "graft.creation"
+const (
+	// dockerCreationLabel is the label with the creation ID on a container that graft created.
+	dockerCreationLabel = "graft.creation"
+
+	// creationIDParam is the query param of a docker destination with the creation ID. That is a random value which
+	// graft saves with the connection before it creates a container for it, so that it can recognize the container.
+	creationIDParam = "creation"
+)
+
+var errNotOwnContainer = errors.NewBare("graft did not make the container for this connection")
 
 type dockerConnector struct {
 	identity      string
 	engine        *dockerEngine
 	containerName string
 	imageTag      string
+	creationID    string
 
 	// mu guards the fields below. InitializeRemote sets the host of destURL to the ID of the container it creates.
 	mu          sync.Mutex
 	containerID string
 	destURL     *url.URL
-
-	// creationID is the value of dockerCreationLabel on the container that InitializeRemote last asked for.
-	creationID string
 }
 
 // newDockerConnector returns an uninitialized docker based [Connection]. The destURL must have
-// an "imageTag" query param and optionally a "containerName" query param.
+// an "imageTag" query param and optionally a "containerName" and a creationIDParam query param.
 func newDockerConnector(
 	destURL *url.URL,
 	identity string,
@@ -279,6 +285,11 @@ func newDockerConnector(
 		containerName = imageTag
 	}
 
+	creationID := destURL.Query().Get(creationIDParam)
+	if creationID == "" {
+		creationID = rand.Text()
+	}
+
 	ownURL := *destURL
 
 	return &dockerConnector{
@@ -286,6 +297,7 @@ func newDockerConnector(
 		engine:        engine,
 		containerName: containerName,
 		imageTag:      imageTag,
+		creationID:    creationID,
 		containerID:   destURL.Host,
 		destURL:       &ownURL,
 	}, nil
@@ -299,7 +311,15 @@ func (conn *dockerConnector) Destination() string {
 }
 
 func (conn *dockerConnector) SafeDestination() string {
-	return conn.Destination()
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	safeURL := *conn.destURL
+	query := safeURL.Query()
+	query.Del(creationIDParam)
+	safeURL.RawQuery = query.Encode()
+
+	return safeURL.String()
 }
 
 func (conn *dockerConnector) Identity() string {
@@ -314,9 +334,20 @@ func (conn *dockerConnector) currentContainerID() string {
 	return conn.containerID
 }
 
-// InitializeRemote starts the docker engine if it is not running, and then starts the container. If there is
-// no container yet, it pulls the image identified in the destination URL and creates one. True is returned if
-// the container existed before the call, even along with an error.
+// setContainerID records the container that the connector uses from now on.
+func (conn *dockerConnector) setContainerID(containerID string) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	conn.containerID = containerID
+	conn.destURL.Host = containerID
+	conn.destURL.Path = ""
+}
+
+// InitializeRemote starts the docker engine if it is not running, and then starts the container. If the ID of the
+// container is not known, it pulls the image identified in the destination URL and creates one, or takes the one that
+// has the name if graft created it for this connection. If the container is gone it returns an error, and the next call
+// creates one. False is returned if the call may have created a container, even along with an error.
 func (conn *dockerConnector) InitializeRemote(initCtx context.Context) (bool, error) {
 	containerID := conn.currentContainerID()
 
@@ -330,7 +361,11 @@ func (conn *dockerConnector) InitializeRemote(initCtx context.Context) (bool, er
 		if inspectErr != nil {
 			slog.ErrorContext(initCtx, "error inspecting container", "error", inspectErr)
 
-			return !cerrdefs.IsNotFound(inspectErr), errors.Wrap(inspectErr)
+			if cerrdefs.IsNotFound(inspectErr) {
+				conn.forgetContainer(containerID)
+			}
+
+			return true, errors.Wrap(inspectErr)
 		}
 
 		if !inspectResp.Container.State.Running {
@@ -369,23 +404,37 @@ func (conn *dockerConnector) InitializeRemote(initCtx context.Context) (bool, er
 		slog.DebugContext(initCtx, "already have image", "image", conn.imageTag)
 	}
 
-	creationID := rand.Text()
+	createCtx, cancelCreate := contextToCreateContainer(initCtx)
+	defer cancelCreate()
 
-	conn.mu.Lock()
-	conn.creationID = creationID
-	conn.mu.Unlock()
-
-	createResp, err := dockerClient.ContainerCreate(initCtx, client.ContainerCreateOptions{
+	createResp, err := dockerClient.ContainerCreate(createCtx, client.ContainerCreateOptions{
 		Name: conn.containerName,
 		Config: &container.Config{
-			Image: conn.imageTag,
-			Tty:   true,
-			// DeinitializeRemote finds the container by this label if the answer to this request is lost.
-			Labels: map[string]string{dockerCreationLabel: creationID},
+			Image:  conn.imageTag,
+			Tty:    true,
+			Labels: map[string]string{dockerCreationLabel: conn.creationID},
 			// The shell keeps the container running. Commands do not run in it.
 			Cmd: []string{defaultShellPath, "-c", "command -v bash > /dev/null && exec bash; exec " + defaultShellPath},
 		},
 	})
+	if cerrdefs.IsConflict(err) {
+		ownID, ownErr := conn.ownContainerID(initCtx, dockerClient)
+		if errors.Is(ownErr, errNotOwnContainer) {
+			return false, errors.Errorf("the container name '%[1]s' is already in use by a container that graft did not make for "+
+				"this connection. Connect with another name, or if nobody needs that container, remove it with: docker rm -f '%[1]s'",
+				conn.containerName)
+		}
+
+		if ownErr != nil {
+			return false, errors.WrapPrefix(ownErr, "error looking at the container that has the name")
+		}
+
+		slog.InfoContext(initCtx, "found the container of this connection", "container_id", ownID)
+		conn.setContainerID(ownID)
+
+		return conn.InitializeRemote(initCtx)
+	}
+
 	if err != nil {
 		slog.ErrorContext(initCtx, "error creating container", "error", err)
 
@@ -397,16 +446,68 @@ func (conn *dockerConnector) InitializeRemote(initCtx context.Context) (bool, er
 
 	// Record the containerID immediately so DeinitializeRemote can clean it up
 	// if a subsequent step (e.g. ContainerStart) fails.
-	conn.mu.Lock()
-	conn.containerID = containerID
-	conn.destURL.Host = containerID
-	conn.mu.Unlock()
+	conn.setContainerID(containerID)
 
 	if _, err := dockerClient.ContainerStart(initCtx, containerID, client.ContainerStartOptions{}); err != nil {
 		return false, errors.Wrap(err)
 	}
 
 	return false, nil
+}
+
+// contextToCreateContainer returns a context for the request to create a container, which gives the engine some time to
+// answer after ctx is canceled. The engine can go on creating the container without the request, and then nobody would
+// remove it. When graft stops, the context ends with ctx, since the next daemon finds the container.
+func contextToCreateContainer(ctx context.Context) (context.Context, context.CancelFunc) {
+	createCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+
+	context.AfterFunc(ctx, func() {
+		if !errors.Is(context.Cause(ctx), ErrShuttingDown) {
+			select {
+			case <-time.After(remoteRemovalWait):
+			case <-createCtx.Done():
+			}
+		}
+
+		cancel()
+	})
+
+	return createCtx, cancel
+}
+
+// ownContainerID returns the ID of the container that has the name if it has the creation ID of this connection, and
+// otherwise errNotOwnContainer. Containers have the labels of their image too, so the creation ID proves nothing if the
+// image has it, which one made with docker commit does.
+func (conn *dockerConnector) ownContainerID(ctx context.Context, dockerClient *client.Client) (string, error) {
+	named, err := dockerClient.ContainerInspect(ctx, conn.containerName, client.ContainerInspectOptions{})
+	if err != nil {
+		return "", errors.Wrap(err)
+	}
+
+	if named.Container.Config.Labels[dockerCreationLabel] != conn.creationID {
+		return "", errors.Wrap(errNotOwnContainer)
+	}
+
+	image, err := dockerClient.ImageInspect(ctx, named.Container.Image)
+	if err != nil {
+		return "", errors.Wrap(err)
+	}
+
+	if image.Config != nil && image.Config.Labels[dockerCreationLabel] == conn.creationID {
+		return "", errors.Wrap(errNotOwnContainer)
+	}
+
+	return named.Container.ID, nil
+}
+
+// forgetContainer makes the next InitializeRemote create a container, unless the connector uses another one by now.
+func (conn *dockerConnector) forgetContainer(containerID string) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	if conn.containerID == containerID {
+		conn.containerID = ""
+	}
 }
 
 func (conn *dockerConnector) Close() error {
@@ -676,39 +777,23 @@ func (conn *dockerConnector) StateFields() []any {
 }
 
 // DeinitializeRemote removes the container. It does not start the docker engine to do so. If the ID of the
-// container is not known, it removes the container that has the name if InitializeRemote created it.
+// container is not known, it removes the container that has the name if graft created it for this connection.
 func (conn *dockerConnector) DeinitializeRemote(ctx context.Context) error {
-	conn.mu.Lock()
-	containerID := conn.containerID
-	conn.containerID = ""
-	creationID := conn.creationID
-	conn.creationID = ""
-	conn.mu.Unlock()
-
-	if containerID == "" && creationID == "" {
-		return nil
-	}
-
 	dockerClient, err := conn.engine.client()
 	if err != nil {
 		return err
 	}
 
+	containerID := conn.currentContainerID()
 	if containerID == "" {
-		inspectResp, err := dockerClient.ContainerInspect(ctx, conn.containerName, client.ContainerInspectOptions{})
-		if cerrdefs.IsNotFound(err) {
+		containerID, err = conn.ownContainerID(ctx, dockerClient)
+		if cerrdefs.IsNotFound(err) || errors.Is(err, errNotOwnContainer) {
 			return nil
 		}
 
 		if err != nil {
 			return errors.WrapPrefix(err, "error looking for container to remove")
 		}
-
-		if inspectResp.Container.Config.Labels[dockerCreationLabel] != creationID {
-			return nil
-		}
-
-		containerID = inspectResp.Container.ID
 	}
 
 	if _, err := dockerClient.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{
@@ -717,6 +802,8 @@ func (conn *dockerConnector) DeinitializeRemote(ctx context.Context) error {
 	}); err != nil && !cerrdefs.IsNotFound(err) {
 		return errors.WrapPrefix(err, "error removing container")
 	}
+
+	conn.forgetContainer(containerID)
 
 	return nil
 }

@@ -58,8 +58,8 @@ type remoteDaemon struct {
 	runCtx context.Context
 	// beforeConnect, if set, runs before each attempt to reach the remote, which is not made if it fails.
 	beforeConnect func(ctx context.Context) error
-	// afterNewContainer, if set, runs once the connector has made a container and before anything uses it. The
-	// container counts as new until it succeeds.
+	// afterNewContainer, if set, runs once the connector has made a container, or found one that it made and whose ID was
+	// not saved, and before anything uses it. The container counts as new until it succeeds.
 	afterNewContainer func(ctx context.Context) error
 	// knownDestination is the connector's destination, which for docker has the ID of the last container that is not new.
 	knownDestination string
@@ -444,7 +444,7 @@ func (d *remoteDaemon) initializeRemote(ctx context.Context) (bool, error) {
 		return existed, err //nolint:wrapcheck // the callers do
 	}
 
-	// The ID in the destination of a docker connector changes only when it makes a container.
+	// The ID in the destination of a docker connector changes only when it makes or finds a container.
 	destination := d.connector.Destination()
 	if d.afterNewContainer != nil && destination != d.knownDestination && strings.HasPrefix(destination, dockerSchemeName+"://") {
 		if err := d.afterNewContainer(ctx); err != nil {

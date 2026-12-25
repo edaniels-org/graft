@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -146,4 +147,25 @@ func (s *sshConnectorFactory) resolveRequested(ctx context.Context, requested *u
 	}
 
 	return resolved, nil
+}
+
+// sameContainer returns whether both docker destinations are of the same connection, for which the container ID and the
+// creation ID do not matter.
+func sameContainer(a, b *url.URL) bool {
+	return a.Scheme == dockerSchemeName && b.Scheme == dockerSchemeName &&
+		a.Query().Get("containerName") == b.Query().Get("containerName") && a.Query().Get("imageTag") == b.Query().Get("imageTag")
+}
+
+// withCreationID returns a docker destination with a creation ID, a new one if it has none. Others are returned as is.
+func withCreationID(destination string) (string, error) {
+	destURL, err := ParseDestination(destination)
+	if err != nil || destURL.Scheme != dockerSchemeName || destURL.Query().Has(creationIDParam) {
+		return destination, err
+	}
+
+	query := destURL.Query()
+	query.Set(creationIDParam, rand.Text())
+	destURL.RawQuery = query.Encode()
+
+	return destURL.String(), nil
 }

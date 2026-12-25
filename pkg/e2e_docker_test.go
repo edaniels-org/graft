@@ -380,6 +380,70 @@ func TestMultipleConnectionsDifferentIdentitiesE2E(t *testing.T) {
 	test.That(t, conn2.RemoteRoot(), test.ShouldEqual, "/tmp/proj2")
 }
 
+// TestLeftoverContainerE2E verifies that graft goes on with the container that it was killed after making, and leaves
+// alone those that it did not make for the connection.
+func TestLeftoverContainerE2E(t *testing.T) {
+	requireDocker(t)
+	env := getOrSetupE2EEnv(t)
+
+	name := sanitizeContainerName("graft-e2e-leftover-" + t.Name())
+	docker := func(args ...string) string {
+		out, err := exec.CommandContext(context.WithoutCancel(t.Context()), "docker", args...).CombinedOutput()
+		test.That(t, string(out), test.ShouldNotContainSubstring, "Error")
+		test.That(t, err, test.ShouldBeNil)
+
+		return strings.TrimSpace(string(out))
+	}
+
+	destURL := func(creationID string) *url.URL {
+		withID := env.dockerDestURL(t, name)
+		withID.RawQuery += "&creation=" + creationID
+
+		return withID
+	}
+
+	connect := func(creationID string) (*Connection, error) {
+		// A manager that is not told to remove the connection stands for a daemon that was killed.
+		mgr := NewConnectionManager(slog.LevelDebug)
+		mgr.RegisterConnectorFactory(dockerSchemeName, env.dockerConnectorFactory(t))
+		t.Cleanup(mgr.Close)
+
+		return mgr.Initialize(t.Context(), name, destURL(creationID), t.TempDir(), "", "test-leftover-aa11", false, nil)
+	}
+
+	t.Cleanup(func() { forceRemoveDockerContainerByName(t, name) })
+
+	connector, err := env.dockerConnectorFactory(t).CreateConnector(t.Context(), destURL("ours"), "")
+	test.That(t, err, test.ShouldBeNil)
+	_, err = connector.InitializeRemote(t.Context())
+	test.That(t, err, test.ShouldBeNil)
+
+	conn, err := connect("ours")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, conn.lockedDaemon().Destination(), test.ShouldEqual, connector.Destination())
+
+	refused := func(creationID string) {
+		containerID := docker("inspect", "-f", "{{.Id}}", name)
+
+		_, err := connect(creationID)
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "is already in use by a container that graft did not make")
+		test.That(t, docker("inspect", "-f", "{{.Id}}", name), test.ShouldEqual, containerID)
+	}
+
+	// Of an earlier connection with that name.
+	refused("others")
+
+	// A container of the user from an image of graft's container, which has the labels of that.
+	image := docker("commit", name)
+
+	t.Cleanup(func() { docker("rmi", image) })
+	docker("rm", "-f", name)
+	docker("run", "-d", "--name", name, image, "sleep", "1000")
+	t.Cleanup(func() { forceRemoveDockerContainerByName(t, name) })
+	refused("ours")
+}
+
 // e2eDockerEnv holds shared state for the E2E Docker tests.
 type e2eDockerEnv struct {
 	imageID       string
