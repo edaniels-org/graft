@@ -1218,6 +1218,25 @@ func (d *remoteDaemon) monitor() {
 	}()
 }
 
+// restartMonitor starts command discovery again, for other remote roots, if it runs.
+func (d *remoteDaemon) restartMonitor() {
+	d.mu.Lock()
+	cancel := d.cancelMonitor
+	d.cancelMonitor = nil
+	closed := d.closed
+	d.mu.Unlock()
+
+	if cancel == nil {
+		return
+	}
+
+	cancel()
+
+	if !closed {
+		d.monitor()
+	}
+}
+
 // monitorPorts starts port watching and forwarding on the remote daemon.
 // No-op if already monitoring.
 func (d *remoteDaemon) monitorPorts() {

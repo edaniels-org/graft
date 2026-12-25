@@ -2,6 +2,7 @@ package graft
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"slices"
 	"testing"
@@ -101,7 +102,7 @@ func TestDisconnectIsFinishedAfterInterrupt(t *testing.T) {
 	})
 }
 
-func TestDisconnectStopsAgentForwardToSharedHost(t *testing.T) {
+func TestDisconnectStopsForwardsToSharedHost(t *testing.T) {
 	srv, _ := newTestLocalServer(t, &RootConfig{})
 	srv.connMgr.RegisterConnectorFactory(sshSchemeName, &aliasConnectorFactory{})
 	test.That(t, connectSSH(t.Context(), srv, "dev", "host"), test.ShouldBeNil)
@@ -110,10 +111,38 @@ func TestDisconnectStopsAgentForwardToSharedHost(t *testing.T) {
 	conn, err := srv.connMgr.Connection("dev")
 	test.That(t, err, test.ShouldBeNil)
 
-	forward, _, started := conn.lockedDaemon().tryBeginAgentForward("dev")
+	daemon := conn.lockedDaemon()
+
+	// Both have the first port.
+	var ports []string
+
+	for remotePort := 1001; remotePort <= 1002; remotePort++ {
+		listener, port := listenFreePort(t)
+		test.That(t, listener.Close(), test.ShouldBeNil)
+
+		ports = append(ports, fmt.Sprintf("%d:%d", port, remotePort))
+	}
+
+	srv.rootConfig.Connections[0].Ports = ports
+	srv.rootConfig.Connections[1].Ports = []string{ports[0] + "/tcp"}
+	srv.reconcileConnections(t.Context())
+	test.That(t, daemon.IsExplicitPortForward("tcp", 1002), test.ShouldBeTrue)
+
+	conf := cloneConnectionConfig(srv.rootConfig.Connections[0])
+	conf.ForwardAgent = true
+	forward, _, started := daemon.tryBeginAgentForward("dev")
 	test.That(t, started, test.ShouldBeTrue)
 	test.That(t, disconnect(t.Context(), srv, "dev"), test.ShouldBeNil)
 	test.That(t, forward.Err(), test.ShouldNotBeNil)
+	test.That(t, daemon.IsExplicitPortForward("tcp", 1001), test.ShouldBeTrue)
+	test.That(t, daemon.IsExplicitPortForward("tcp", 1002), test.ShouldBeFalse)
+
+	// The reconcile loop had its config before the disconnect, and gets to the forwards only now.
+	srv.applyConnectionSpec(t.Context(), conn, conf)
+	test.That(t, daemon.IsExplicitPortForward("tcp", 1002), test.ShouldBeFalse)
+
+	_, _, started = daemon.tryBeginAgentForward("dev")
+	test.That(t, started, test.ShouldBeTrue)
 }
 
 // The name of a container is free again only once it is removed.
@@ -150,8 +179,10 @@ func TestConnectAgainRightAfterInterrupt(t *testing.T) {
 	interrupt()
 
 	start := time.Now()
+	messages := make(messageWriter, 10)
 
-	test.That(t, connect(t.Context()), test.ShouldBeNil)
+	test.That(t, connect(ContextWithOOBWriter(t.Context(), messages)), test.ShouldBeNil)
+	test.That(t, <-messages, test.ShouldEqual, "waiting for an earlier connect or disconnect of box\n")
 	test.That(t, time.Since(start), test.ShouldBeGreaterThanOrEqualTo, 90*time.Millisecond)
 	test.That(t, <-first, test.ShouldNotBeNil)
 
@@ -177,6 +208,21 @@ func (c *busyConnector) RunOneShotCommand(ctx context.Context, command string) (
 		return "", errors.New("busy")
 	default:
 		return c.mockReconnectConnector.RunOneShotCommand(ctx, command)
+	}
+}
+
+func TestConnectFromAnotherDirectorySaysThatRootStays(t *testing.T) {
+	srv, _ := newTestLocalServer(t, &RootConfig{})
+	srv.connMgr.RegisterConnectorFactory(sshSchemeName, &aliasConnectorFactory{})
+
+	for _, tc := range []struct{ localRoot, wantNote string }{
+		{"/work/a", ""}, {"/work/a", ""}, {"", ""}, {"/work/b", "stays the connection of '/work/a'"},
+	} {
+		resp, err := srv.InitializeSSHConnection(t.Context(),
+			&graftv1.InitializeSSHConnectionRequest{Name: "dev", Destination: "host", LocalRoot: tc.localRoot})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp.GetNote(), test.ShouldContainSubstring, tc.wantNote)
+		test.That(t, resp.GetNote() == "", test.ShouldEqual, tc.wantNote == "")
 	}
 }
 
