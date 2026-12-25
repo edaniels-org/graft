@@ -1346,6 +1346,11 @@ func (client *LocalClient) runCommand(
 		Data: startReq,
 	}
 
+	// The program can ask for the size as soon as it starts.
+	if width, height, sizeErr := term.GetSize(int(os.Stdin.Fd())); allocatePty && sizeErr == nil {
+		startReq.Start.Window = &graftv1.WindowChange{Height: int64(height), Width: int64(width)}
+	}
+
 	if f, ok := client.outWriter.(*os.File); ok {
 		startReq.Start.RedirectStdout = !term.IsTerminal(int(f.Fd()))
 	}

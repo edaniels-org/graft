@@ -3479,7 +3479,8 @@ type StartCommand struct {
 	OriginConnectionName string `protobuf:"bytes,14,opt,name=origin_connection_name,json=originConnectionName,proto3" json:"origin_connection_name,omitempty"`
 	// name that identifies the command like its id does; optional. The daemon refuses a name that a running
 	// command has. Of several commands with one name, the name means the running one, or else the newest.
-	Name          string `protobuf:"bytes,15,opt,name=name,proto3" json:"name,omitempty"`
+	Name          string        `protobuf:"bytes,15,opt,name=name,proto3" json:"name,omitempty"`
+	Window        *WindowChange `protobuf:"bytes,16,opt,name=window,proto3" json:"window,omitempty"` // the first size of the pseudo terminal; optional
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3617,6 +3618,13 @@ func (x *StartCommand) GetName() string {
 		return x.Name
 	}
 	return ""
+}
+
+func (x *StartCommand) GetWindow() *WindowChange {
+	if x != nil {
+		return x.Window
+	}
+	return nil
 }
 
 // AttachCommand re-attaches a client to a managed command, replaying buffered
@@ -6352,7 +6360,7 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x14destination_commands\x18\x01 \x03(\v2A.graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntryR\x13destinationCommands\x1ad\n" +
 	"\x18DestinationCommandsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x122\n" +
-	"\x05value\x18\x02 \x01(\v2\x1c.graft.v1.CommandForwardingsR\x05value:\x028\x01\"\xfe\x03\n" +
+	"\x05value\x18\x02 \x01(\v2\x1c.graft.v1.CommandForwardingsR\x05value:\x028\x01\"\xae\x04\n" +
 	"\fStartCommand\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\x04R\x03pid\x12'\n" +
 	"\x0fconnection_name\x18\x02 \x01(\tR\x0econnectionName\x12\x10\n" +
@@ -6369,7 +6377,8 @@ const file_graft_v1_graft_proto_rawDesc = "" +
 	"\x0fredirect_stderr\x18\f \x01(\bR\x0eredirectStderr\x12>\n" +
 	"\vpersistence\x18\r \x01(\x0e2\x1c.graft.v1.CommandPersistenceR\vpersistence\x124\n" +
 	"\x16origin_connection_name\x18\x0e \x01(\tR\x14originConnectionName\x12\x12\n" +
-	"\x04name\x18\x0f \x01(\tR\x04name\"\xa1\x01\n" +
+	"\x04name\x18\x0f \x01(\tR\x04name\x12.\n" +
+	"\x06window\x18\x10 \x01(\v2\x16.graft.v1.WindowChangeR\x06window\"\xa1\x01\n" +
 	"\rAttachCommand\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12'\n" +
@@ -6736,109 +6745,110 @@ var file_graft_v1_graft_proto_depIdxs = []int32{
 	60,  // 11: graft.v1.CommandForwardings.commands:type_name -> graft.v1.CommandForwarding
 	105, // 12: graft.v1.SessionShimmedCommandsResponse.destination_commands:type_name -> graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry
 	1,   // 13: graft.v1.StartCommand.persistence:type_name -> graft.v1.CommandPersistence
-	64,  // 14: graft.v1.RunCommandRequest.start:type_name -> graft.v1.StartCommand
-	66,  // 15: graft.v1.RunCommandRequest.env_var:type_name -> graft.v1.SetEnvVar
-	67,  // 16: graft.v1.RunCommandRequest.window_change:type_name -> graft.v1.WindowChange
-	65,  // 17: graft.v1.RunCommandRequest.attach:type_name -> graft.v1.AttachCommand
-	68,  // 18: graft.v1.RunCommandRequest.ack:type_name -> graft.v1.CommandAck
-	70,  // 19: graft.v1.RunCommandRequest.stdin_eof:type_name -> graft.v1.StdinEOF
-	1,   // 20: graft.v1.CommandStarted.persistence:type_name -> graft.v1.CommandPersistence
-	1,   // 21: graft.v1.CommandAttached.persistence:type_name -> graft.v1.CommandPersistence
-	71,  // 22: graft.v1.RunCommandResponse.started:type_name -> graft.v1.CommandStarted
-	72,  // 23: graft.v1.RunCommandResponse.attached:type_name -> graft.v1.CommandAttached
-	73,  // 24: graft.v1.RunCommandResponse.stdin_ack:type_name -> graft.v1.StdinAck
-	1,   // 25: graft.v1.CommandInfo.persistence:type_name -> graft.v1.CommandPersistence
-	75,  // 26: graft.v1.ListCommandsResponse.commands:type_name -> graft.v1.CommandInfo
-	84,  // 27: graft.v1.WaitCommandResponse.waiting:type_name -> graft.v1.CommandWaiting
-	85,  // 28: graft.v1.WaitCommandResponse.unreachable:type_name -> graft.v1.CommandUnreachable
-	86,  // 29: graft.v1.WaitCommandResponse.exited:type_name -> graft.v1.CommandExited
-	89,  // 30: graft.v1.WatchPortsResponse.ports:type_name -> graft.v1.PortInfo
-	93,  // 31: graft.v1.ForwardPortRequest.start:type_name -> graft.v1.ForwardPortStart
-	97,  // 32: graft.v1.AddPortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
-	97,  // 33: graft.v1.RemovePortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
-	97,  // 34: graft.v1.RemovePortForwardsResponse.auto_detected_ports:type_name -> graft.v1.ExplicitPortForwardSpec
-	17,  // 35: graft.v1.ListConnectionsResponse.ConnectionsEntry.value:type_name -> graft.v1.ConnectionStatus
-	27,  // 36: graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry.value:type_name -> graft.v1.DiscoveredCommands
-	61,  // 37: graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry.value:type_name -> graft.v1.CommandForwardings
-	3,   // 38: graft.v1.GraftService.Status:input_type -> graft.v1.StatusRequest
-	5,   // 39: graft.v1.GraftService.Ping:input_type -> graft.v1.PingRequest
-	7,   // 40: graft.v1.GraftService.Shutdown:input_type -> graft.v1.ShutdownRequest
-	9,   // 41: graft.v1.GraftService.Restart:input_type -> graft.v1.RestartRequest
-	11,  // 42: graft.v1.GraftService.OOBMessages:input_type -> graft.v1.OOBMessagesRequest
-	18,  // 43: graft.v1.GraftService.ListConnections:input_type -> graft.v1.ListConnectionsRequest
-	20,  // 44: graft.v1.GraftService.InitializeSSHConnection:input_type -> graft.v1.InitializeSSHConnectionRequest
-	22,  // 45: graft.v1.GraftService.InitializeContainerConnection:input_type -> graft.v1.InitializeContainerConnectionRequest
-	24,  // 46: graft.v1.GraftService.RemoveConnection:input_type -> graft.v1.RemoveConnectionRequest
-	26,  // 47: graft.v1.GraftService.DiscoverCommands:input_type -> graft.v1.DiscoverCommandsRequest
-	29,  // 48: graft.v1.GraftService.UpdateConnectionRoots:input_type -> graft.v1.UpdateConnectionRootsRequest
-	31,  // 49: graft.v1.GraftService.GetConnectionAvailableCommands:input_type -> graft.v1.GetConnectionAvailableCommandsRequest
-	33,  // 50: graft.v1.GraftService.UpdateConnectionForwardCommands:input_type -> graft.v1.UpdateConnectionForwardCommandsRequest
-	35,  // 51: graft.v1.GraftService.RemoveConnectionForwardCommands:input_type -> graft.v1.RemoveConnectionForwardCommandsRequest
-	37,  // 52: graft.v1.GraftService.UpdateConnectionEnvForward:input_type -> graft.v1.UpdateConnectionEnvForwardRequest
-	39,  // 53: graft.v1.GraftService.RemoveConnectionEnvForward:input_type -> graft.v1.RemoveConnectionEnvForwardRequest
-	41,  // 54: graft.v1.GraftService.GetConnectionEnvForward:input_type -> graft.v1.GetConnectionEnvForwardRequest
-	43,  // 55: graft.v1.GraftService.SetConnectionForwardAgent:input_type -> graft.v1.SetConnectionForwardAgentRequest
-	45,  // 56: graft.v1.GraftService.SyncFilesToConnection:input_type -> graft.v1.SyncFilesToConnectionRequest
-	49,  // 57: graft.v1.GraftService.DumpLogs:input_type -> graft.v1.DumpLogsRequest
-	47,  // 58: graft.v1.GraftService.SyncFilesToConnectionProtocol:input_type -> graft.v1.SyncFilesToConnectionProtocolRequest
-	51,  // 59: graft.v1.GraftService.ForwardSSHAgent:input_type -> graft.v1.ForwardSSHAgentRequest
-	90,  // 60: graft.v1.GraftService.WatchPorts:input_type -> graft.v1.WatchPortsRequest
-	92,  // 61: graft.v1.GraftService.ForwardPort:input_type -> graft.v1.ForwardPortRequest
-	98,  // 62: graft.v1.GraftService.AddPortForwards:input_type -> graft.v1.AddPortForwardsRequest
-	100, // 63: graft.v1.GraftService.RemovePortForwards:input_type -> graft.v1.RemovePortForwardsRequest
-	53,  // 64: graft.v1.GraftService.SessionReportCWD:input_type -> graft.v1.SessionReportCWDRequest
-	55,  // 65: graft.v1.GraftService.SessionWhich:input_type -> graft.v1.SessionWhichRequest
-	62,  // 66: graft.v1.GraftService.SessionShimmedCommands:input_type -> graft.v1.SessionShimmedCommandsRequest
-	57,  // 67: graft.v1.GraftService.SessionSelectConnection:input_type -> graft.v1.SessionSelectConnectionRequest
-	95,  // 68: graft.v1.GraftService.SessionPinConnection:input_type -> graft.v1.SessionPinConnectionRequest
-	69,  // 69: graft.v1.GraftService.RunCommand:input_type -> graft.v1.RunCommandRequest
-	76,  // 70: graft.v1.GraftService.ListCommands:input_type -> graft.v1.ListCommandsRequest
-	78,  // 71: graft.v1.GraftService.KillCommand:input_type -> graft.v1.KillCommandRequest
-	80,  // 72: graft.v1.GraftService.DetachCommand:input_type -> graft.v1.DetachCommandRequest
-	82,  // 73: graft.v1.GraftService.WaitCommand:input_type -> graft.v1.WaitCommandRequest
-	87,  // 74: graft.v1.GraftService.RemoveCommand:input_type -> graft.v1.RemoveCommandRequest
-	4,   // 75: graft.v1.GraftService.Status:output_type -> graft.v1.StatusResponse
-	6,   // 76: graft.v1.GraftService.Ping:output_type -> graft.v1.PingResponse
-	8,   // 77: graft.v1.GraftService.Shutdown:output_type -> graft.v1.ShutdownResponse
-	10,  // 78: graft.v1.GraftService.Restart:output_type -> graft.v1.RestartResponse
-	12,  // 79: graft.v1.GraftService.OOBMessages:output_type -> graft.v1.OOBMessagesResponse
-	19,  // 80: graft.v1.GraftService.ListConnections:output_type -> graft.v1.ListConnectionsResponse
-	21,  // 81: graft.v1.GraftService.InitializeSSHConnection:output_type -> graft.v1.InitializeSSHConnectionResponse
-	23,  // 82: graft.v1.GraftService.InitializeContainerConnection:output_type -> graft.v1.InitializeContainerConnectionResponse
-	25,  // 83: graft.v1.GraftService.RemoveConnection:output_type -> graft.v1.RemoveConnectionResponse
-	28,  // 84: graft.v1.GraftService.DiscoverCommands:output_type -> graft.v1.DiscoverCommandsResponse
-	30,  // 85: graft.v1.GraftService.UpdateConnectionRoots:output_type -> graft.v1.UpdateConnectionRootsResponse
-	32,  // 86: graft.v1.GraftService.GetConnectionAvailableCommands:output_type -> graft.v1.GetConnectionAvailableCommandsResponse
-	34,  // 87: graft.v1.GraftService.UpdateConnectionForwardCommands:output_type -> graft.v1.UpdateConnectionForwardCommandsResponse
-	36,  // 88: graft.v1.GraftService.RemoveConnectionForwardCommands:output_type -> graft.v1.RemoveConnectionForwardCommandsResponse
-	38,  // 89: graft.v1.GraftService.UpdateConnectionEnvForward:output_type -> graft.v1.UpdateConnectionEnvForwardResponse
-	40,  // 90: graft.v1.GraftService.RemoveConnectionEnvForward:output_type -> graft.v1.RemoveConnectionEnvForwardResponse
-	42,  // 91: graft.v1.GraftService.GetConnectionEnvForward:output_type -> graft.v1.GetConnectionEnvForwardResponse
-	44,  // 92: graft.v1.GraftService.SetConnectionForwardAgent:output_type -> graft.v1.SetConnectionForwardAgentResponse
-	46,  // 93: graft.v1.GraftService.SyncFilesToConnection:output_type -> graft.v1.SyncFilesToConnectionResponse
-	50,  // 94: graft.v1.GraftService.DumpLogs:output_type -> graft.v1.DumpLogsResponse
-	48,  // 95: graft.v1.GraftService.SyncFilesToConnectionProtocol:output_type -> graft.v1.SyncFilesToConnectionProtocolResponse
-	52,  // 96: graft.v1.GraftService.ForwardSSHAgent:output_type -> graft.v1.ForwardSSHAgentResponse
-	91,  // 97: graft.v1.GraftService.WatchPorts:output_type -> graft.v1.WatchPortsResponse
-	94,  // 98: graft.v1.GraftService.ForwardPort:output_type -> graft.v1.ForwardPortResponse
-	99,  // 99: graft.v1.GraftService.AddPortForwards:output_type -> graft.v1.AddPortForwardsResponse
-	101, // 100: graft.v1.GraftService.RemovePortForwards:output_type -> graft.v1.RemovePortForwardsResponse
-	54,  // 101: graft.v1.GraftService.SessionReportCWD:output_type -> graft.v1.SessionReportCWDResponse
-	56,  // 102: graft.v1.GraftService.SessionWhich:output_type -> graft.v1.SessionWhichResponse
-	63,  // 103: graft.v1.GraftService.SessionShimmedCommands:output_type -> graft.v1.SessionShimmedCommandsResponse
-	59,  // 104: graft.v1.GraftService.SessionSelectConnection:output_type -> graft.v1.SessionSelectConnectionResponse
-	96,  // 105: graft.v1.GraftService.SessionPinConnection:output_type -> graft.v1.SessionPinConnectionResponse
-	74,  // 106: graft.v1.GraftService.RunCommand:output_type -> graft.v1.RunCommandResponse
-	77,  // 107: graft.v1.GraftService.ListCommands:output_type -> graft.v1.ListCommandsResponse
-	79,  // 108: graft.v1.GraftService.KillCommand:output_type -> graft.v1.KillCommandResponse
-	81,  // 109: graft.v1.GraftService.DetachCommand:output_type -> graft.v1.DetachCommandResponse
-	83,  // 110: graft.v1.GraftService.WaitCommand:output_type -> graft.v1.WaitCommandResponse
-	88,  // 111: graft.v1.GraftService.RemoveCommand:output_type -> graft.v1.RemoveCommandResponse
-	75,  // [75:112] is the sub-list for method output_type
-	38,  // [38:75] is the sub-list for method input_type
-	38,  // [38:38] is the sub-list for extension type_name
-	38,  // [38:38] is the sub-list for extension extendee
-	0,   // [0:38] is the sub-list for field type_name
+	67,  // 14: graft.v1.StartCommand.window:type_name -> graft.v1.WindowChange
+	64,  // 15: graft.v1.RunCommandRequest.start:type_name -> graft.v1.StartCommand
+	66,  // 16: graft.v1.RunCommandRequest.env_var:type_name -> graft.v1.SetEnvVar
+	67,  // 17: graft.v1.RunCommandRequest.window_change:type_name -> graft.v1.WindowChange
+	65,  // 18: graft.v1.RunCommandRequest.attach:type_name -> graft.v1.AttachCommand
+	68,  // 19: graft.v1.RunCommandRequest.ack:type_name -> graft.v1.CommandAck
+	70,  // 20: graft.v1.RunCommandRequest.stdin_eof:type_name -> graft.v1.StdinEOF
+	1,   // 21: graft.v1.CommandStarted.persistence:type_name -> graft.v1.CommandPersistence
+	1,   // 22: graft.v1.CommandAttached.persistence:type_name -> graft.v1.CommandPersistence
+	71,  // 23: graft.v1.RunCommandResponse.started:type_name -> graft.v1.CommandStarted
+	72,  // 24: graft.v1.RunCommandResponse.attached:type_name -> graft.v1.CommandAttached
+	73,  // 25: graft.v1.RunCommandResponse.stdin_ack:type_name -> graft.v1.StdinAck
+	1,   // 26: graft.v1.CommandInfo.persistence:type_name -> graft.v1.CommandPersistence
+	75,  // 27: graft.v1.ListCommandsResponse.commands:type_name -> graft.v1.CommandInfo
+	84,  // 28: graft.v1.WaitCommandResponse.waiting:type_name -> graft.v1.CommandWaiting
+	85,  // 29: graft.v1.WaitCommandResponse.unreachable:type_name -> graft.v1.CommandUnreachable
+	86,  // 30: graft.v1.WaitCommandResponse.exited:type_name -> graft.v1.CommandExited
+	89,  // 31: graft.v1.WatchPortsResponse.ports:type_name -> graft.v1.PortInfo
+	93,  // 32: graft.v1.ForwardPortRequest.start:type_name -> graft.v1.ForwardPortStart
+	97,  // 33: graft.v1.AddPortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
+	97,  // 34: graft.v1.RemovePortForwardsRequest.ports:type_name -> graft.v1.ExplicitPortForwardSpec
+	97,  // 35: graft.v1.RemovePortForwardsResponse.auto_detected_ports:type_name -> graft.v1.ExplicitPortForwardSpec
+	17,  // 36: graft.v1.ListConnectionsResponse.ConnectionsEntry.value:type_name -> graft.v1.ConnectionStatus
+	27,  // 37: graft.v1.DiscoverCommandsResponse.CommandsByDirectoryEntry.value:type_name -> graft.v1.DiscoveredCommands
+	61,  // 38: graft.v1.SessionShimmedCommandsResponse.DestinationCommandsEntry.value:type_name -> graft.v1.CommandForwardings
+	3,   // 39: graft.v1.GraftService.Status:input_type -> graft.v1.StatusRequest
+	5,   // 40: graft.v1.GraftService.Ping:input_type -> graft.v1.PingRequest
+	7,   // 41: graft.v1.GraftService.Shutdown:input_type -> graft.v1.ShutdownRequest
+	9,   // 42: graft.v1.GraftService.Restart:input_type -> graft.v1.RestartRequest
+	11,  // 43: graft.v1.GraftService.OOBMessages:input_type -> graft.v1.OOBMessagesRequest
+	18,  // 44: graft.v1.GraftService.ListConnections:input_type -> graft.v1.ListConnectionsRequest
+	20,  // 45: graft.v1.GraftService.InitializeSSHConnection:input_type -> graft.v1.InitializeSSHConnectionRequest
+	22,  // 46: graft.v1.GraftService.InitializeContainerConnection:input_type -> graft.v1.InitializeContainerConnectionRequest
+	24,  // 47: graft.v1.GraftService.RemoveConnection:input_type -> graft.v1.RemoveConnectionRequest
+	26,  // 48: graft.v1.GraftService.DiscoverCommands:input_type -> graft.v1.DiscoverCommandsRequest
+	29,  // 49: graft.v1.GraftService.UpdateConnectionRoots:input_type -> graft.v1.UpdateConnectionRootsRequest
+	31,  // 50: graft.v1.GraftService.GetConnectionAvailableCommands:input_type -> graft.v1.GetConnectionAvailableCommandsRequest
+	33,  // 51: graft.v1.GraftService.UpdateConnectionForwardCommands:input_type -> graft.v1.UpdateConnectionForwardCommandsRequest
+	35,  // 52: graft.v1.GraftService.RemoveConnectionForwardCommands:input_type -> graft.v1.RemoveConnectionForwardCommandsRequest
+	37,  // 53: graft.v1.GraftService.UpdateConnectionEnvForward:input_type -> graft.v1.UpdateConnectionEnvForwardRequest
+	39,  // 54: graft.v1.GraftService.RemoveConnectionEnvForward:input_type -> graft.v1.RemoveConnectionEnvForwardRequest
+	41,  // 55: graft.v1.GraftService.GetConnectionEnvForward:input_type -> graft.v1.GetConnectionEnvForwardRequest
+	43,  // 56: graft.v1.GraftService.SetConnectionForwardAgent:input_type -> graft.v1.SetConnectionForwardAgentRequest
+	45,  // 57: graft.v1.GraftService.SyncFilesToConnection:input_type -> graft.v1.SyncFilesToConnectionRequest
+	49,  // 58: graft.v1.GraftService.DumpLogs:input_type -> graft.v1.DumpLogsRequest
+	47,  // 59: graft.v1.GraftService.SyncFilesToConnectionProtocol:input_type -> graft.v1.SyncFilesToConnectionProtocolRequest
+	51,  // 60: graft.v1.GraftService.ForwardSSHAgent:input_type -> graft.v1.ForwardSSHAgentRequest
+	90,  // 61: graft.v1.GraftService.WatchPorts:input_type -> graft.v1.WatchPortsRequest
+	92,  // 62: graft.v1.GraftService.ForwardPort:input_type -> graft.v1.ForwardPortRequest
+	98,  // 63: graft.v1.GraftService.AddPortForwards:input_type -> graft.v1.AddPortForwardsRequest
+	100, // 64: graft.v1.GraftService.RemovePortForwards:input_type -> graft.v1.RemovePortForwardsRequest
+	53,  // 65: graft.v1.GraftService.SessionReportCWD:input_type -> graft.v1.SessionReportCWDRequest
+	55,  // 66: graft.v1.GraftService.SessionWhich:input_type -> graft.v1.SessionWhichRequest
+	62,  // 67: graft.v1.GraftService.SessionShimmedCommands:input_type -> graft.v1.SessionShimmedCommandsRequest
+	57,  // 68: graft.v1.GraftService.SessionSelectConnection:input_type -> graft.v1.SessionSelectConnectionRequest
+	95,  // 69: graft.v1.GraftService.SessionPinConnection:input_type -> graft.v1.SessionPinConnectionRequest
+	69,  // 70: graft.v1.GraftService.RunCommand:input_type -> graft.v1.RunCommandRequest
+	76,  // 71: graft.v1.GraftService.ListCommands:input_type -> graft.v1.ListCommandsRequest
+	78,  // 72: graft.v1.GraftService.KillCommand:input_type -> graft.v1.KillCommandRequest
+	80,  // 73: graft.v1.GraftService.DetachCommand:input_type -> graft.v1.DetachCommandRequest
+	82,  // 74: graft.v1.GraftService.WaitCommand:input_type -> graft.v1.WaitCommandRequest
+	87,  // 75: graft.v1.GraftService.RemoveCommand:input_type -> graft.v1.RemoveCommandRequest
+	4,   // 76: graft.v1.GraftService.Status:output_type -> graft.v1.StatusResponse
+	6,   // 77: graft.v1.GraftService.Ping:output_type -> graft.v1.PingResponse
+	8,   // 78: graft.v1.GraftService.Shutdown:output_type -> graft.v1.ShutdownResponse
+	10,  // 79: graft.v1.GraftService.Restart:output_type -> graft.v1.RestartResponse
+	12,  // 80: graft.v1.GraftService.OOBMessages:output_type -> graft.v1.OOBMessagesResponse
+	19,  // 81: graft.v1.GraftService.ListConnections:output_type -> graft.v1.ListConnectionsResponse
+	21,  // 82: graft.v1.GraftService.InitializeSSHConnection:output_type -> graft.v1.InitializeSSHConnectionResponse
+	23,  // 83: graft.v1.GraftService.InitializeContainerConnection:output_type -> graft.v1.InitializeContainerConnectionResponse
+	25,  // 84: graft.v1.GraftService.RemoveConnection:output_type -> graft.v1.RemoveConnectionResponse
+	28,  // 85: graft.v1.GraftService.DiscoverCommands:output_type -> graft.v1.DiscoverCommandsResponse
+	30,  // 86: graft.v1.GraftService.UpdateConnectionRoots:output_type -> graft.v1.UpdateConnectionRootsResponse
+	32,  // 87: graft.v1.GraftService.GetConnectionAvailableCommands:output_type -> graft.v1.GetConnectionAvailableCommandsResponse
+	34,  // 88: graft.v1.GraftService.UpdateConnectionForwardCommands:output_type -> graft.v1.UpdateConnectionForwardCommandsResponse
+	36,  // 89: graft.v1.GraftService.RemoveConnectionForwardCommands:output_type -> graft.v1.RemoveConnectionForwardCommandsResponse
+	38,  // 90: graft.v1.GraftService.UpdateConnectionEnvForward:output_type -> graft.v1.UpdateConnectionEnvForwardResponse
+	40,  // 91: graft.v1.GraftService.RemoveConnectionEnvForward:output_type -> graft.v1.RemoveConnectionEnvForwardResponse
+	42,  // 92: graft.v1.GraftService.GetConnectionEnvForward:output_type -> graft.v1.GetConnectionEnvForwardResponse
+	44,  // 93: graft.v1.GraftService.SetConnectionForwardAgent:output_type -> graft.v1.SetConnectionForwardAgentResponse
+	46,  // 94: graft.v1.GraftService.SyncFilesToConnection:output_type -> graft.v1.SyncFilesToConnectionResponse
+	50,  // 95: graft.v1.GraftService.DumpLogs:output_type -> graft.v1.DumpLogsResponse
+	48,  // 96: graft.v1.GraftService.SyncFilesToConnectionProtocol:output_type -> graft.v1.SyncFilesToConnectionProtocolResponse
+	52,  // 97: graft.v1.GraftService.ForwardSSHAgent:output_type -> graft.v1.ForwardSSHAgentResponse
+	91,  // 98: graft.v1.GraftService.WatchPorts:output_type -> graft.v1.WatchPortsResponse
+	94,  // 99: graft.v1.GraftService.ForwardPort:output_type -> graft.v1.ForwardPortResponse
+	99,  // 100: graft.v1.GraftService.AddPortForwards:output_type -> graft.v1.AddPortForwardsResponse
+	101, // 101: graft.v1.GraftService.RemovePortForwards:output_type -> graft.v1.RemovePortForwardsResponse
+	54,  // 102: graft.v1.GraftService.SessionReportCWD:output_type -> graft.v1.SessionReportCWDResponse
+	56,  // 103: graft.v1.GraftService.SessionWhich:output_type -> graft.v1.SessionWhichResponse
+	63,  // 104: graft.v1.GraftService.SessionShimmedCommands:output_type -> graft.v1.SessionShimmedCommandsResponse
+	59,  // 105: graft.v1.GraftService.SessionSelectConnection:output_type -> graft.v1.SessionSelectConnectionResponse
+	96,  // 106: graft.v1.GraftService.SessionPinConnection:output_type -> graft.v1.SessionPinConnectionResponse
+	74,  // 107: graft.v1.GraftService.RunCommand:output_type -> graft.v1.RunCommandResponse
+	77,  // 108: graft.v1.GraftService.ListCommands:output_type -> graft.v1.ListCommandsResponse
+	79,  // 109: graft.v1.GraftService.KillCommand:output_type -> graft.v1.KillCommandResponse
+	81,  // 110: graft.v1.GraftService.DetachCommand:output_type -> graft.v1.DetachCommandResponse
+	83,  // 111: graft.v1.GraftService.WaitCommand:output_type -> graft.v1.WaitCommandResponse
+	88,  // 112: graft.v1.GraftService.RemoveCommand:output_type -> graft.v1.RemoveCommandResponse
+	76,  // [76:113] is the sub-list for method output_type
+	39,  // [39:76] is the sub-list for method input_type
+	39,  // [39:39] is the sub-list for extension type_name
+	39,  // [39:39] is the sub-list for extension extendee
+	0,   // [0:39] is the sub-list for field type_name
 }
 
 func init() { file_graft_v1_graft_proto_init() }

@@ -402,7 +402,8 @@ func runOneShotViaConn(t *testing.T, conn *Connection, extraEnv []string, comman
 	runningCmd, err := conn.RunCommand(
 		t.Context(), "", false, command, args, extraEnv, false, false, true, true,
 		graftv1.CommandPersistence_COMMAND_PERSISTENCE_UNKNOWN,
-		"", // name
+		"",  // name
+		nil, // window
 	)
 	test.That(t, err, test.ShouldBeNil)
 

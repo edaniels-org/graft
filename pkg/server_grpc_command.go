@@ -231,6 +231,8 @@ func (srv *Server) startHeldCommand(
 		Argv:           argv,
 		ExtraEnv:       extraEnv,
 		Pty:            startReqStart.GetAllocatePty(),
+		Rows:           startReqStart.GetWindow().GetHeight(),
+		Cols:           startReqStart.GetWindow().GetWidth(),
 		RedirectStdout: startReqStart.GetRedirectStdout(),
 		RedirectStderr: startReqStart.GetRedirectStderr(),
 	}, spec)
@@ -687,7 +689,7 @@ func (srv *Server) runLocalCommand(ctx context.Context, cmdReq *graftv1.StartCom
 	return ExecuteLocalCommand(
 		ctx,
 		cmd,
-		cmdReq.GetAllocatePty(),
+		terminalSize(cmdReq.GetAllocatePty(), cmdReq.GetWindow().GetHeight(), cmdReq.GetWindow().GetWidth()),
 		cmdReq.GetRedirectStdout(),
 		cmdReq.GetRedirectStderr(),
 		extraEnv...,

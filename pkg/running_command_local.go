@@ -219,14 +219,28 @@ func (rc *LocalRunningCommand) NotifyWindowChange(h, w int) error {
 	return nil
 }
 
+// terminalSize returns the size of a new pty, or nil if there is to be none. Older clients do not send the size with the
+// command, but only after it.
+func terminalSize(allocatePty bool, rows, cols int64) *pty.Winsize {
+	if !allocatePty {
+		return nil
+	}
+
+	if rows <= 0 || cols <= 0 {
+		rows, cols = 40, 80
+	}
+
+	return &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)} //nolint:gosec // overflow okay
+}
+
 // ExecuteLocalCommand prepares an exec.Cmd based on the given input to be executed in an interactive
-// terminal and processed by a LocalRunningCommand.
+// terminal of the given size, or in none if that is nil, and processed by a LocalRunningCommand.
 //
 //nolint:gocognit // disagree
 func ExecuteLocalCommand(
 	ctx context.Context,
 	command []string,
-	allocatePty bool,
+	terminal *pty.Winsize,
 	redirectStdout bool,
 	redirectStderr bool,
 	extraEnv ...string,
@@ -242,7 +256,7 @@ func ExecuteLocalCommand(
 	// Daemons before the spawn ID look for the first variable.
 	execCmd.Env = append(os.Environ(), "_GRAFT_SPAWNED=true", spawnIDEnv+"="+spawnID)
 
-	if allocatePty {
+	if terminal != nil {
 		execCmd.Env = append(execCmd.Env, "TERM=xterm-256color")
 	}
 
@@ -279,7 +293,7 @@ func ExecuteLocalCommand(
 
 	childCloser := func() error { return nil }
 
-	if allocatePty {
+	if terminal != nil {
 		ptyFile, ttyFile, err := pty.Open()
 		if err != nil {
 			return nil, errors.WrapPrefix(err, "error opening pty")
@@ -287,10 +301,7 @@ func ExecuteLocalCommand(
 		// if err := syscall.SetNonblock(int(ptyFile.Fd()), true); err != nil {
 		// 	return nil, errors.WrapPrefix(err, "error setting pty to nonblocking")
 		// }
-		if err := pty.Setsize(ptyFile, &pty.Winsize{
-			X: 40,
-			Y: 80,
-		}); err != nil {
+		if err := pty.Setsize(ptyFile, terminal); err != nil {
 			_ = ptyFile.Close()
 			_ = ttyFile.Close()
 
@@ -415,7 +426,7 @@ func ExecuteLocalCommand(
 		stdoutW,
 		stderrR,
 		stderrW,
-		allocatePty,
+		terminal != nil,
 		childCloser,
 	)
 	runningCmd.spawnID = spawnID

@@ -182,6 +182,7 @@ func (conn *Connection) RunCommand(
 	redirectStdout, redirectStderr bool,
 	persistence graftv1.CommandPersistence,
 	name string,
+	window *graftv1.WindowChange,
 ) (RunningCommand, error) {
 	remClient, err := conn.remoteServiceClient()
 	if err != nil {
@@ -214,6 +215,7 @@ func (conn *Connection) RunCommand(
 				Persistence:          persistence,
 				OriginConnectionName: conn.Name(),
 				Name:                 name,
+				Window:               window,
 			},
 		},
 	})
