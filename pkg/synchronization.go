@@ -164,6 +164,24 @@ func canonicalizeSyncIntentConfigs(localRoot string, confs []SynchronizationInte
 	return out
 }
 
+// syncSessionsOf returns graft's sync sessions of the given connection name.
+func syncSessionsOf(ctx context.Context, mgr *synchronization.Manager, connName string) ([]*synchronization.Session, error) {
+	_, states, err := mgr.List(ctx, &selection.Selection{All: true}, 0)
+	if err != nil {
+		return nil, errors.Wrap(err)
+	}
+
+	var sessions []*synchronization.Session
+
+	for _, state := range states {
+		if session := state.GetSession(); isGraftSyncName(session.GetName()) && session.GetBeta().GetHost() == connName {
+			sessions = append(sessions, session)
+		}
+	}
+
+	return sessions, nil
+}
+
 // findExistingSessionByName returns the session with the given name, or nil if
 // there is none. It keeps the oldest if there are several and ends the others.
 func findExistingSessionByName(
@@ -214,6 +232,33 @@ func copySyncHistory(fromID, toID string) error {
 	}
 
 	return errors.Wrap(filesystem.WriteFileAtomic(filepath.Join(archives, toID), history, 0o600))
+}
+
+// syncHostLabel returns the label for a sync session whose history is about the host of a connector. The key has the kind
+// of its HostID and the value a hash of the ID. Both are empty if the connector does not know its host.
+func syncHostLabel(connector RemoteConnector) (string, string) {
+	kind, id := hostID(connector)
+	if id == "" {
+		return "", ""
+	}
+
+	hashed := sha256.Sum256([]byte(id))
+
+	return syncHostLabelPrefix + strings.ReplaceAll(kind, "@", "-"), hex.EncodeToString(hashed[:10])
+}
+
+const syncHostLabelPrefix = "graft-host-"
+
+// isOtherSyncHost returns whether a session with these labels is for another host than the one with the given label. SSH
+// host keys of different types say nothing, but a container and an SSH host are never the same.
+func isOtherSyncHost(labels map[string]string, hostKind, host string) bool {
+	if synced := labels[hostKind]; synced != "" {
+		return synced != host
+	}
+
+	const container = syncHostLabelPrefix + dockerSchemeName
+
+	return len(labels) > 0 && (hostKind == container || labels[container] != "")
 }
 
 // syncSessionConfigStale reports whether an existing session's recorded

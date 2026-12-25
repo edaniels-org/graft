@@ -31,6 +31,22 @@ type sharedConnector interface {
 	ConnectAs(requested, agreedKey string) error
 }
 
+// A hostIdentifier is a [RemoteConnector] that knows which host it is connected to, whatever address that has.
+type hostIdentifier interface {
+	// HostID returns the kind of ID and an ID, both empty before the first connect. Two IDs of one kind are from
+	// different hosts if they differ. An SSH server has a key of each type, and shows one of them.
+	HostID() (kind, id string)
+}
+
+// hostID returns the HostID of a connector, and empty strings if it has none.
+func hostID(connector RemoteConnector) (string, string) {
+	if identifier, ok := connector.(hostIdentifier); ok {
+		return identifier.HostID()
+	}
+
+	return "", ""
+}
+
 // RemoteConnector is a transport-level abstraction for communicating with a remote host.
 // It handles SSH/Docker connection setup, file copying, and command execution.
 // A single RemoteConnector is shared by all connections to the same host via remoteDaemon.

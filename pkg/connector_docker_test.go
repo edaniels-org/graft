@@ -506,7 +506,7 @@ func TestRemovedContainerIsReplacedOnce(t *testing.T) {
 
 	daemon := newRemoteDaemon(newTestDockerConnector(t, newDockerEngine(startNoDockerEngine), "gone"), slog.LevelDebug)
 	replaced := 0
-	daemon.afterNewContainer = func(context.Context) error {
+	daemon.afterNewHost = func(context.Context) error {
 		replaced++
 
 		return nil

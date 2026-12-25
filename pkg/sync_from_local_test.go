@@ -500,6 +500,55 @@ func (h closingSyncProtocolHandler) Connect(
 	return h.stubSyncProtocolHandler.Connect(ctx, logger, url, prompter, session, version, configuration, alpha)
 }
 
+// newHostSyncProtocolHandler vends stubEndpoints. When a .git replica first connects, it runs newHost, and does not wait
+// long for it.
+type newHostSyncProtocolHandler struct {
+	stubSyncProtocolHandler
+
+	newHost func()
+	once    *sync.Once
+	ended   chan struct{}
+}
+
+func (h newHostSyncProtocolHandler) Connect(
+	ctx context.Context, logger *logging.Logger, url *urlpkg.URL, prompter, session string, version synchronization.Version,
+	configuration *synchronization.Configuration, alpha bool,
+) (synchronization.Endpoint, error) {
+	if filepath.Base(url.GetPath()) == gitDirName {
+		go h.once.Do(func() {
+			h.newHost()
+			close(h.ended)
+		})
+
+		select {
+		case <-h.ended:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	return h.stubSyncProtocolHandler.Connect(ctx, logger, url, prompter, session, version, configuration, alpha)
+}
+
+func TestNewHostWaitsForSyncThatIsSetUp(t *testing.T) {
+	localRoot := t.TempDir()
+	test.That(t, os.Mkdir(filepath.Join(localRoot, gitDirName), 0o700), test.ShouldBeNil)
+
+	conn, mgr := newSyncTestConn(t, localRoot)
+	handler := newHostSyncProtocolHandler{once: &sync.Once{}, ended: make(chan struct{})}
+	discarded := make(chan error, 1)
+	handler.newHost = func() { discarded <- conn.discardSyncHistory(t.Context(), mgr) }
+	synchronization.ProtocolHandlers[urlpkg.Protocol(syncProtoNum)] = handler
+
+	_, err := conn.EstablishSynchronization(
+		t.Context(), SynchronizationIntent{FromLocal: localRoot, ToRemote: "/remote/x", SyncGit: true}, mgr)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, <-discarded, test.ShouldBeNil)
+
+	// A sync that stayed active without its session would never be established again.
+	test.That(t, sessionNames(t, mgr), test.ShouldBeEmpty)
+	test.That(t, conn.Synchronizations(), test.ShouldBeEmpty)
+}
+
 func TestEstablishSynchronizationPausesSessionWhenClosedMidway(t *testing.T) {
 	localRoot := t.TempDir()
 	conn, mgr := newSyncTestConn(t, localRoot)

@@ -1,6 +1,7 @@
 package graft
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
 	"log/slog"
@@ -27,11 +28,17 @@ type testContainerConnector struct {
 	*localHostConnector
 
 	id string
+	// hostKind is the kind of the HostID, or docker. The ID is always id.
+	hostKind string
 	// nextID is the ID of the container that the next InitializeRemote makes, if set.
 	nextID string
 }
 
 func (c *testContainerConnector) Destination() string { return "docker://" + c.id + "?imageTag=i" }
+
+func (c *testContainerConnector) HostID() (string, string) {
+	return cmp.Or(c.hostKind, dockerSchemeName), c.id
+}
 
 func (c *testContainerConnector) InitializeRemote(context.Context) (bool, error) {
 	if c.nextID == "" {
@@ -74,7 +81,8 @@ func newSyncTest(t *testing.T, files map[string]string) *syncTest {
 	t.Cleanup(srv.synchronizationManager.Shutdown)
 	t.Cleanup(srv.connMgr.Close)
 
-	st := &syncTest{srv, &testContainerConnector{localHostConnector: host, id: "old"}, t.TempDir(), filepath.Join(host.home, "synced")}
+	connector := &testContainerConnector{localHostConnector: host, id: "old"}
+	st := &syncTest{srv, connector, t.TempDir(), filepath.Join(host.home, "synced")}
 	srv.connMgr.RegisterConnectorFactory(dockerSchemeName, &fakeConnectorFactory{connector: st.connector})
 
 	writeFiles(t, st.localDir, files)
@@ -214,6 +222,46 @@ func TestChangedIgnoresKeepHistory(t *testing.T) {
 	test.That(t, sessionNames(t, st.srv.synchronizationManager), test.ShouldHaveLength, 1)
 }
 
+func TestHistoryIsForOneHost(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1", "b": "1"})
+
+	// The name was for a container before, whose history does not count. An SSH server has a key of each type and shows any
+	// of them.
+	for _, key := range []struct{ kind, id, edit, want string }{{"rsa", "r", "2", "1"}, {"ed25519", "e", "3", "3"}, {"rsa", "r", "4", "4"}} {
+		st.disconnect(t)
+		st.connector.hostKind, st.connector.id = key.kind, key.id
+		writeFiles(t, st.remoteDir, map[string]string{"a": key.edit})
+		st.connect(t)
+		st.waitForFiles(t, map[string]string{"a": key.want, "b": "1"})
+	}
+
+	// The name is for another host now, which has an old copy without b.
+	st.disconnect(t)
+	st.connector.hostKind, st.connector.id = "ed25519", "other"
+	writeFiles(t, st.remoteDir, map[string]string{"a": "old"})
+	test.That(t, os.Remove(filepath.Join(st.remoteDir, "b")), test.ShouldBeNil)
+	st.connect(t)
+	st.waitForFiles(t, map[string]string{"a": "4", "b": "1"})
+}
+
+func TestReconnectToAnotherHostDiscardsHistory(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1", "b": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	// The sync does not see the other files while it still runs with the old host.
+	test.That(t, st.srv.synchronizationManager.Pause(t.Context(), &selection.Selection{All: true}, ""), test.ShouldBeNil)
+	writeFiles(t, st.remoteDir, map[string]string{"a": "old"})
+	test.That(t, os.Remove(filepath.Join(st.remoteDir, "b")), test.ShouldBeNil)
+
+	st.connector.nextID = "new"
+
+	conn.lockedDaemon().setStateWithReason(ConnectionStateReconnecting, "")
+	test.That(t, conn.lockedDaemon().retry(t.Context()), test.ShouldBeNil)
+	st.srv.reconcileConnections(t.Context())
+	st.waitForFiles(t, map[string]string{"a": "1", "b": "1"})
+}
+
 func TestSyncGoesOnAfterFailedResume(t *testing.T) {
 	st := newSyncTest(t, map[string]string{"a": "0"})
 	st.disconnect(t)
@@ -257,6 +305,36 @@ func TestSyncGoesOnAfterFailedResume(t *testing.T) {
 	down.Store(true)
 	test.That(t, st.sync(t, true), test.ShouldNotBeNil)
 	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
+}
+
+func TestSyncOfKilledDaemonWaitsForItsHost(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1", "b": "1"})
+
+	// Mutagen runs the session of a killed daemon by itself when the next one starts.
+	runWithoutConnection := func() {
+		selected := &selection.Selection{Specifications: []string{st.onlySession(t).GetIdentifier()}}
+		test.That(t, st.srv.synchronizationManager.Resume(t.Context(), selected, ""), test.ShouldNotBeNil)
+		test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
+	}
+
+	st.disconnect(t)
+	runWithoutConnection()
+
+	saved := st.srv.registerSavedConnections(t.Context())
+	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeTrue)
+
+	writeFiles(t, st.remoteDir, map[string]string{"a": "2"})
+	st.srv.connectSavedConnections(t.Context(), saved)
+	st.waitForFiles(t, map[string]string{"a": "2", "b": "1"})
+
+	// The name goes to another host, and the user does not sync with it.
+	test.That(t, disconnect(t.Context(), st.srv, "box"), test.ShouldBeNil)
+	runWithoutConnection()
+
+	st.connector.id = "other"
+	_, err := st.srv.InitializeContainerConnection(t.Context(), &graftv1.InitializeContainerConnectionRequest{Name: "box", ImageTag: "i"})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeTrue)
 }
 
 func TestOldestSyncSessionIsKept(t *testing.T) {

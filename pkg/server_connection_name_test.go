@@ -312,6 +312,17 @@ func TestClosedConnectionDoesNotRestartLaterSync(t *testing.T) {
 	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
 }
 
+func TestNewHostOfClosedConnectionKeepsLaterSync(t *testing.T) {
+	st := newSyncTest(t, map[string]string{"a": "1"})
+	conn, err := st.srv.connMgr.Connection("box")
+	test.That(t, err, test.ShouldBeNil)
+
+	st.disconnect(t)
+	st.connect(t)
+	test.That(t, conn.discardSyncHistory(t.Context(), st.srv.synchronizationManager), test.ShouldBeNil)
+	test.That(t, st.onlySession(t).GetPaused(), test.ShouldBeFalse)
+}
+
 // onlySession returns the sync session, of which there must be one.
 func (st *syncTest) onlySession(t *testing.T) *synchronization.Session {
 	t.Helper()

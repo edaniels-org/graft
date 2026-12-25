@@ -433,9 +433,7 @@ func (checker *sshHostKeyChecker) check(_ string, _ net.Addr, key ssh.PublicKey)
 		}
 	}
 
-	if cert, ok := key.(*ssh.Certificate); ok {
-		key = cert.Key
-	}
+	key = withoutCertificate(key)
 
 	//exhaustive:enforce
 	switch keyStatus {
@@ -455,6 +453,15 @@ func (checker *sshHostKeyChecker) check(_ string, _ net.Addr, key ssh.PublicKey)
 	}
 
 	return checker.handleUnknownKey(key)
+}
+
+// withoutCertificate returns the key that a certificate is for, and any other key as it is.
+func withoutCertificate(key ssh.PublicKey) ssh.PublicKey {
+	if cert, ok := key.(*ssh.Certificate); ok {
+		return cert.Key
+	}
+
+	return key
 }
 
 // handleUnknownKey applies StrictHostKeyChecking to a key that no known_hosts file has.

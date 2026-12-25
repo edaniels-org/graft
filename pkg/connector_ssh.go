@@ -71,6 +71,8 @@ type sshConnector struct {
 	// sshClientMu guards the fields below.
 	sshClientMu sync.Mutex
 	sshClient   *ssh.Client
+	// hostKey is the key that the server of sshClient has shown.
+	hostKey ssh.PublicKey
 	// requestedURL is the destination as it was given, before the ssh config resolved it into destURL.
 	requestedURL url.URL
 	destURL      url.URL
@@ -95,6 +97,18 @@ func (conn *sshConnector) Destination() string {
 	defer conn.sshClientMu.Unlock()
 
 	return conn.destURL.String()
+}
+
+// HostID implements [hostIdentifier] with the type and fingerprint of the host key.
+func (conn *sshConnector) HostID() (string, string) {
+	conn.sshClientMu.Lock()
+	defer conn.sshClientMu.Unlock()
+
+	if conn.hostKey == nil {
+		return "", ""
+	}
+
+	return conn.hostKey.Type(), ssh.FingerprintSHA256(conn.hostKey)
 }
 
 func (conn *sshConnector) SafeDestination() string {
@@ -188,12 +202,18 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 	signers, closeAgent := conn.scheme.getAllSSHSigners(initCtx, logger, resolved.IdentityFiles)
 	defer closeAgent()
 
+	var hostKey ssh.PublicKey
+
 	clientConfig := &ssh.ClientConfig{
 		User: resolved.User,
 		Auth: []ssh.AuthMethod{
 			ssh.PublicKeys(signers...),
 		},
-		HostKeyCallback:   hostKeys.check,
+		HostKeyCallback: func(hostname string, address net.Addr, key ssh.PublicKey) error {
+			hostKey = withoutCertificate(key)
+
+			return hostKeys.check(hostname, address, key)
+		},
 		HostKeyAlgorithms: hostKeys.algorithms(),
 	}
 	clientConfig.SetDefaults()
@@ -258,6 +278,7 @@ func (conn *sshConnector) InitializeRemote(initCtx context.Context) (bool, error
 	conn.sshClientMu.Lock()
 	previousClient := conn.sshClient
 	conn.sshClient = client
+	conn.hostKey = hostKey
 	conn.sshClientMu.Unlock()
 
 	if previousClient != nil {
