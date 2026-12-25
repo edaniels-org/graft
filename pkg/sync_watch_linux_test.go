@@ -199,7 +199,8 @@ func TestWatcherLooksIntoReopenedDirectory(t *testing.T) {
 	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
 
 	// Nobody reads the first event yet, so the watcher handles the others only after the directory is closed.
-	writeFiles(t, dir, map[string]string{"first": "1", "a/b/new/f": "1"})
+	writeFiles(t, dir, map[string]string{"first": "1"})
+	writeFiles(t, dir, map[string]string{"a/b/new/f": "1"})
 	test.That(t, os.Chmod(closed, 0), test.ShouldBeNil)
 
 	for event := ""; event != "a/b/new"; {
@@ -208,6 +209,59 @@ func TestWatcherLooksIntoReopenedDirectory(t *testing.T) {
 
 	test.That(t, os.Chmod(closed, 0o700), test.ShouldBeNil)
 	waitForEdit(t, watcher, dir, "a/b/new/f")
+}
+
+// TestWatcherFailsIfRootIsClosed closes the watched directory, or its parent, before the watcher gets to a new one below it.
+// The watcher can not tell when the parent is open again, so it must fail, for its caller to watch and scan again.
+func TestWatcherFailsIfRootIsClosed(t *testing.T) {
+	for _, closed := range []string{".", ".."} {
+		dir := filepath.Join(t.TempDir(), "synced")
+		writeFiles(t, dir, map[string]string{"a/f": "1"})
+
+		watcher, err := watching.NewRecursiveWatcher(dir)
+		test.That(t, err, test.ShouldBeNil)
+
+		// Nobody reads the first event yet, so the watcher handles the others only after the directory is closed.
+		writeFiles(t, dir, map[string]string{"first": "1"})
+		writeFiles(t, dir, map[string]string{"a/new/f": "1"})
+
+		closed = filepath.Join(dir, closed)
+		test.That(t, os.Chmod(closed, 0), test.ShouldBeNil)
+		t.Cleanup(func() { test.That(t, os.Chmod(closed, 0o700), test.ShouldBeNil) })
+
+		test.That(t, waitForWatcherError(t, watcher), test.ShouldNotBeNil)
+		test.That(t, watcher.Terminate(), test.ShouldBeNil)
+	}
+}
+
+// TestWatcherFailsIfRootChangesAroundUnwatched changes the permissions of the watched directory while one in it is not
+// watched. They can be the reason for that, so the watcher must fail, for its caller to watch and scan again.
+func TestWatcherFailsIfRootChangesAroundUnwatched(t *testing.T) {
+	dir := t.TempDir()
+	closed := filepath.Join(dir, "closed")
+
+	test.That(t, os.Mkdir(closed, 0), test.ShouldBeNil)
+	t.Cleanup(func() { test.That(t, os.Chmod(closed, 0o700), test.ShouldBeNil) })
+
+	watcher, err := watching.NewRecursiveWatcher(dir)
+	test.That(t, err, test.ShouldBeNil)
+
+	test.That(t, os.Chmod(dir, 0o750), test.ShouldBeNil)
+	test.That(t, waitForWatcherError(t, watcher), test.ShouldNotBeNil)
+	test.That(t, watcher.Terminate(), test.ShouldBeNil)
+}
+
+// waitForWatcherError reads events until the watcher fails, and returns the error.
+func waitForWatcherError(t *testing.T, watcher watching.RecursiveWatcher) error {
+	t.Helper()
+
+	for {
+		select {
+		case <-watcher.Events():
+		case err := <-watcher.Errors():
+			return err
+		}
+	}
 }
 
 // TestWatcherFollowsMovedDirectory moves a directory away, adds a subdirectory there, and moves it back.
@@ -246,7 +300,8 @@ func TestWatcherDoesNotFollowLinks(t *testing.T) {
 	defer func() { test.That(t, watcher.Terminate(), test.ShouldBeNil) }()
 
 	// Nobody reads the first event yet, so the watcher handles the others only after the link is there.
-	writeFiles(t, dir, map[string]string{"first": "1", "a/x/f": "1"})
+	writeFiles(t, dir, map[string]string{"first": "1"})
+	writeFiles(t, dir, map[string]string{"a/x/f": "1"})
 	test.That(t, os.RemoveAll(replaced), test.ShouldBeNil)
 	test.That(t, os.Symlink("d", replaced), test.ShouldBeNil)
 
@@ -332,14 +387,7 @@ func TestWatcherReportsWatchLimit(t *testing.T) {
 		test.That(t, os.Mkdir(filepath.Join(dir, strconv.Itoa(i)), 0o700), test.ShouldBeNil)
 	}
 
-	for err == nil {
-		select {
-		case <-watcher.Events():
-		case err = <-watcher.Errors():
-		}
-	}
-
-	test.That(t, errors.Is(err, watching.ErrWatchLimitReached), test.ShouldBeTrue)
+	test.That(t, errors.Is(waitForWatcherError(t, watcher), watching.ErrWatchLimitReached), test.ShouldBeTrue)
 	test.That(t, watcher.Terminate(), test.ShouldBeNil)
 
 	_, err = watching.NewRecursiveWatcher(dir)
@@ -384,12 +432,5 @@ func TestWatcherReportsLostEvents(t *testing.T) {
 		test.That(t, err, test.ShouldBeNil)
 	}
 
-	for err == nil {
-		select {
-		case <-watcher.Events():
-		case err = <-watcher.Errors():
-		}
-	}
-
-	test.That(t, err, test.ShouldEqual, watching.ErrWatchInternalOverflow)
+	test.That(t, waitForWatcherError(t, watcher), test.ShouldEqual, watching.ErrWatchInternalOverflow)
 }

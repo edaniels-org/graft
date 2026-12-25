@@ -42,6 +42,10 @@ const (
 // not the one at the watch target path.
 var errWatchRootReplaced = errors.New("watch root removed or replaced")
 
+// errWatchRootReopened indicates that directories that weren't accessible may
+// be now.
+var errWatchRootReopened = errors.New("watch root permissions changed")
+
 // LinuxRecursiveWatcher implements RecursiveWatcher using inotify, with one
 // watch for each directory.
 type LinuxRecursiveWatcher struct {
@@ -154,7 +158,7 @@ func (w *LinuxRecursiveWatcher) watchTree(path string, record func(int32, string
 // visitUnwatched calls visit for a directory that could not be opened, if the
 // error means that it is gone or can't be read. It returns other errors.
 func (w *LinuxRecursiveWatcher) visitUnwatched(path string, err error, visit func(string) error) error {
-	if path == "" || !isUnwatchable(err) {
+	if !isUnwatchable(err) {
 		return fmt.Errorf("unable to open directory: %w", err)
 	}
 	if errors.Is(err, unix.EACCES) {
@@ -170,13 +174,17 @@ func (w *LinuxRecursiveWatcher) visitUnwatched(path string, err error, visit fun
 // link to another one, and because the whole path can be too long for the
 // kernel.
 func (w *LinuxRecursiveWatcher) open(path string) (*os.File, error) {
+	var directory *os.File
 	descriptor, err := unix.Open(w.target+"/", openFlags, 0)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		directory, err = newDirectory(descriptor)
 	}
-	directory, err := newDirectory(descriptor)
-	if err != nil || path == "" {
-		return directory, err
+	if err != nil {
+		// Don't wrap the error, because the watcher has to fail. No event tells
+		// when a directory above the root can be entered again.
+		return nil, fmt.Errorf("watch root: %v", err)
+	} else if path == "" {
+		return directory, nil
 	}
 	for _, name := range strings.Split(path, "/") {
 		next, err := openIn(directory, name)
@@ -340,6 +348,11 @@ func (w *LinuxRecursiveWatcher) process(watch int32, mask uint32, name string, s
 	for _, directory := range directories {
 		// Events for the directory itself have no name.
 		if name == "" {
+			// The permissions of the root can have kept any directory from being
+			// watched.
+			if directory == "" && mask&unix.IN_ATTRIB != 0 && len(w.inaccessible) > 0 {
+				return errWatchRootReopened
+			}
 			if err := send(directory); err != nil {
 				return err
 			}
