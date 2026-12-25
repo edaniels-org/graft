@@ -275,7 +275,7 @@ sleep 1 while 1;
 				{"USR1 trap", "trap 'echo reload' USR1; server 0; echo second", []string{SignalUser1}, "reload\nsecond\n", 0},
 				{"USR1 trap in the background", "trap 'echo reload' USR1; server 0 & wait; echo second", []string{SignalUser1}, "reload\nsecond\n", 0},
 				{
-					"second signal", "trap : TERM; server 0; trap - TERM; echo next; echo up >&2; sleep 300; echo second",
+					"second signal", "trap : TERM; server 0; trap - TERM; echo next; server 0; echo second",
 					[]string{SignalTerminate, SignalTerminate},
 					"next\n", 143,
 				},
