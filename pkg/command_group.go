@@ -22,7 +22,7 @@ type groupMember struct {
 // also if nothing took its exit status yet.
 func runningInGroup(group int) []int {
 	// Zero and -1 mean other processes than those of a group.
-	if group <= 1 || errors.Is(syscall.Kill(-group, 0), syscall.ESRCH) {
+	if group <= 1 || !groupExists(group) {
 		return nil
 	}
 
@@ -33,6 +33,11 @@ func runningInGroup(group int) []int {
 	}
 
 	return pids
+}
+
+// groupExists returns whether any process is in a process group, also one that has ended and was not reaped.
+func groupExists(group int) bool {
+	return !errors.Is(syscall.Kill(-group, 0), syscall.ESRCH)
 }
 
 // groupMembers returns the running processes of a process group. It returns nil only if there are some, but the host does
@@ -55,6 +60,34 @@ func groupMembers(group int) []groupMember {
 	return members
 }
 
+// leftBy returns what a command that has ended left running in its process group. Assumes mc.mu held.
+func (mc *ManagedCommand) leftBy(cmd *LocalRunningCommand) []groupMember {
+	// A signal can be followed by a SIGKILL, which needs the id of the group to stay taken. If waiting for the command
+	// failed, it may still run.
+	if mc.signaled || !cmd.ended.Load() {
+		return groupMembers(cmd.PID())
+	}
+
+	// Most commands leave nothing. Their group is gone with their first process, which spares a look at every process of
+	// the host.
+	mc.reaped = true
+
+	cmd.Reap()
+
+	rest := groupMembers(cmd.PID())
+	if slices.ContainsFunc(rest, func(member groupMember) bool { return member.PID == cmd.PID() }) {
+		// Nothing was left, and another group got the id at once.
+		return []groupMember{}
+	}
+
+	// Processes that each start the next one and end can hide from the list of processes.
+	if len(rest) == 0 && groupExists(cmd.PID()) {
+		return nil
+	}
+
+	return rest
+}
+
 // ownsGroup returns whether the process group with the command's id is the command's for certain. It is while the
 // command's first process has not been reaped, because its PID is not given out again before that. Afterwards it is as
 // long as a process is in it that the command left there. Assumes mc.mu held.
@@ -63,8 +96,10 @@ func (mc *ManagedCommand) ownsGroup(running []int) bool {
 		return true
 	}
 
-	// The holder has no other child, and one from before this check reaps it at once.
-	if mc.holder != nil && processParent(mc.PID()) == mc.holder.holderPID {
+	// The holder has no other child, and one from before this check reaps it at once. It exits soon after the command, and
+	// other processes can have both PIDs then. A daemon that is stopping has let go of a command that still runs.
+	mayRun := !mc.exited || errors.Is(mc.exitErr, errCommandHolderLost)
+	if mc.holder != nil && mayRun && processParent(mc.PID()) == mc.holder.holderPID {
 		return true
 	}
 
@@ -82,8 +117,9 @@ func (mc *ManagedCommand) signalGroup(sig string) error {
 	defer mc.mu.Unlock()
 
 	running := runningInGroup(mc.PID())
+	hidden := mc.exited && mc.rest == nil && groupExists(mc.PID()) // see leftBy
 
-	if len(running) == 0 || mc.rest != nil && len(mc.rest) == 0 {
+	if len(running) == 0 && !hidden || mc.rest != nil && len(mc.rest) == 0 {
 		return errors.Wrap(errCommandFinished)
 	}
 
