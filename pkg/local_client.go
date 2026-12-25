@@ -45,21 +45,17 @@ type LocalClient struct {
 	cancel        func()
 }
 
-// ErrDaemonNotRunning is returned when the daemon socket does not exist.
+// ErrDaemonNotRunning is returned when nothing listens on the daemon socket.
 var ErrDaemonNotRunning = errors.New("graft daemon is not running (start it with 'graft daemon')")
 
 // ConnectAndCheck dials the daemon socket and makes a Status health check. It returns the gRPC
 // connection, service client, and the daemon's version info on success.
-// Returns ErrDaemonNotRunning if the socket does not exist.
+// Returns ErrDaemonNotRunning if nothing listens on the socket.
 func ConnectAndCheck(
 	ctx context.Context, sockPath string,
 ) (*grpc.ClientConn, graftv1.GraftServiceClient, *graftv1.VersionInfo, error) {
-	if _, err := os.Stat(sockPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil, ErrDaemonNotRunning
-		}
-
-		return nil, nil, nil, errors.Wrap(err)
+	if !isSocketServed(sockPath) {
+		return nil, nil, nil, ErrDaemonNotRunning
 	}
 
 	clientConn, err := grpc.NewClient(
@@ -88,13 +84,15 @@ func ConnectAndCheck(
 // WaitForDaemon polls the daemon at the given socket path until a healthy connection can be
 // established or the context is cancelled.
 func WaitForDaemon(ctx context.Context, sockPath string) error {
-	const pollInterval = 250 * time.Millisecond
+	return waitForDaemonSince(ctx, sockPath, time.Time{})
+}
+
+// waitForDaemonSince is WaitForDaemon for a daemon that started after the given time.
+func waitForDaemonSince(ctx context.Context, sockPath string, since time.Time) error {
+	const pollInterval = 100 * time.Millisecond
 
 	for {
-		conn, _, _, err := ConnectAndCheck(ctx, sockPath)
-		if err == nil {
-			conn.Close()
-
+		if startedSince(ctx, sockPath, since) {
 			return nil
 		}
 
@@ -104,6 +102,19 @@ func WaitForDaemon(ctx context.Context, sockPath string) error {
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// startedSince returns whether a daemon answers that started after the given time.
+func startedSince(ctx context.Context, sockPath string, since time.Time) bool {
+	conn, svcClient, _, err := ConnectAndCheck(ctx, sockPath)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+
+	resp, err := svcClient.Status(ctx, &graftv1.StatusRequest{})
+
+	return err == nil && resp.GetUptime().AsDuration() < time.Since(since)
 }
 
 // NewLocalClient returns a client connected to the local graft daemon. The returned context

@@ -96,21 +96,11 @@ func checkForUpdates(ctx context.Context) graft.CheckResult {
 }
 
 func dialDaemonStatus(ctx context.Context, sockPath string) (*graftv1.StatusResponse, error) {
-	if _, err := os.Stat(sockPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil, graft.ErrDaemonNotRunning
-		}
-
-		return nil, errors.Wrap(err)
-	}
-
-	conn, err := graft.DialDaemonSocket(sockPath)
+	conn, svcClient, _, err := graft.ConnectAndCheck(ctx, sockPath)
 	if err != nil {
-		return nil, errors.Wrap(err)
+		return nil, err //nolint:wrapcheck
 	}
 	defer conn.Close()
-
-	svcClient := graftv1.NewGraftServiceClient(conn)
 
 	statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

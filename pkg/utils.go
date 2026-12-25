@@ -35,6 +35,11 @@ const (
 	// initializeTimeout is the default timeout to use for long-running initialization operations.
 	initializeTimeout = 5 * time.Minute
 
+	// daemonSocketName is the name of the socket that a daemon listens on.
+	daemonSocketName = "graftd.sock"
+	// daemonPIDFileName is the name of the file next to the socket that has the PID of the daemon.
+	daemonPIDFileName = "graftd.pid"
+
 	// graftDirName is the directory name used for Graft's config, state, and runtime directories.
 	graftDirName = "graft"
 )
@@ -369,10 +374,10 @@ func daemonSocketPath(stateHome string, role ServerRole, identity string) (strin
 	}
 
 	if identity != "" {
-		return filepath.Join(stateHome, roleDir, identity, "graftd.sock"), nil
+		return filepath.Join(stateHome, roleDir, identity, daemonSocketName), nil
 	}
 
-	return filepath.Join(stateHome, roleDir, "graftd.sock"), nil
+	return filepath.Join(stateHome, roleDir, daemonSocketName), nil
 }
 
 // DaemonSocketPathForCurrentHost returns the expected graft daemon socket path for the current user.

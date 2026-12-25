@@ -47,6 +47,9 @@ func TestReportCwdToSilentDaemon(t *testing.T) {
 
 	test.That(t, reportCwd(ctx, 12345, "/"), test.ShouldNotBeNil)
 	test.That(t, ctx.Err(), test.ShouldBeNil)
+
+	// It connects once to see whether a daemon listens, and then to ask.
+	(<-clients).Close()
 	(<-clients).Close()
 
 	// The next prompts do not ask, for a while.
