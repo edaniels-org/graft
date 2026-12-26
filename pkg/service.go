@@ -1,7 +1,9 @@
 package graft
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -27,6 +29,16 @@ type ServiceStatus struct {
 	PID        int
 	BinaryPath string
 	Label      string
+}
+
+// runServiceCommand runs the given command and returns its output. If it fails, the error also says what the command said.
+func runServiceCommand(name string, args ...string) ([]byte, error) {
+	output, err := exec.CommandContext(context.Background(), name, args...).CombinedOutput()
+	if reason := strings.TrimSpace(string(output)); err != nil && reason != "" {
+		err = errors.WrapSuffix(err, reason)
+	}
+
+	return output, errors.Wrap(err)
 }
 
 // serviceVariables are the variables that the daemon and the programs it runs need from the shell of the user, besides PATH.
