@@ -288,3 +288,25 @@ func TestStatusShowsSyncThatIsNotSetUp(t *testing.T) {
 	test.That(t, conn.recordSync(st.localDir, conn.synchronizations[st.localDir]), test.ShouldBeNil)
 	test.That(t, syncs(), test.ShouldHaveLength, 1)
 }
+
+func TestResetIgnoresKeepsDestination(t *testing.T) {
+	st := newSyncTest(t, map[string]string{".gitignore": ".env\n", "a": "1"})
+	writeFiles(t, st.localDir, map[string]string{".env": "mine", ".gitignore": ""})
+
+	sync := func(destDir string) error {
+		_, err := st.srv.SyncFilesToConnection(t.Context(), &graftv1.SyncFilesToConnectionRequest{
+			ToConnectionName: "box", SourceDir: st.localDir, DestDir: destDir, ResetIgnores: true,
+		})
+
+		return err
+	}
+
+	err := sync(filepath.Join(st.connector.home, "elsewhere"))
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "already exists with destination")
+	test.That(t, savedSyncIgnores(st.localDir), test.ShouldResemble, []string{".env"})
+	test.That(t, st.waitForRemote(t, "b"), test.ShouldNotContainKey, ".env")
+
+	test.That(t, sync(st.remoteDir), test.ShouldBeNil)
+	test.That(t, st.waitForRemote(t, "c")[".env"], test.ShouldEqual, "mine")
+}
