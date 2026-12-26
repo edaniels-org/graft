@@ -237,7 +237,8 @@ Not kept are:
   noticed every 10 seconds, and its daemon log says so. A larger `fs.inotify.max_user_watches`, set with `sysctl`, makes
   room.
 - If a host stops answering, it can take a minute until `graft sync` and `graft status` say so.
-- Graft's own state folder is never synced, also if it is in the directory.
+- Graft's own state folder is never synced, also if it is in the directory. Only if you name the remote directory by another
+  path than the remote's `$HOME`, because one of them is a link, add `.local/state/graft` to `.gitignore` yourself.
 
 ## Syncing .git (read-only remote git)
 
@@ -277,7 +278,8 @@ By default sync skips what the `.gitignore` at the top of the synced directory
 ignores. It does not read `.gitignore` files in directories below that, your
 global one or `.git/info/exclude`, so add their lines to the top one if those
 files should stay on your machine. Unlike in git, `*.{jpg,png}` means both
-endings, and upper and lower case always differ, also on a Mac.
+endings, `a[^b]c` also matches `a/c`, and upper and lower case always differ, also
+on a Mac.
 
 Graft reads `.gitignore` when it connects. New rules apply from then on, on
 whichever side you wrote them. If the file ignores less than before, the old
