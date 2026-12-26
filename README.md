@@ -166,6 +166,8 @@ Characters in a connection name that are not safe in a command name become `_` i
 
 `graft forward which make` prints the connection a command runs on and the others that forward it, and `graft status` lists the commands of each connection.
 
+`graft forward 8080` and `graft forward 5353/udp` do the same for a port of the remote. If the remote is a Mac, a UDP program that listens only on `::1` is not reached.
+
 ## When a synced directory loses its files
 
 Sync works in both directions and cannot tell files that you deleted from files that went missing, so if a remote

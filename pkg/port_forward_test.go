@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -849,9 +850,14 @@ func TestPortForwardReachesProgramOnIPv6Loopback(t *testing.T) {
 	test.That(t, daemon.AddExplicitPortForward(t.Context(), spec), test.ShouldBeNil)
 	echoes("tcp")
 
-	// Nothing refuses a UDP packet at once, so this one has to follow what the remote detects.
+	// Nothing refuses a UDP packet at once, so this one has to follow what the remote detects, or see in /proc.
 	spec = PortForwardSpec{RemotePort: remotePort, LocalPort: localPort, Protocol: ProtocolUDP}
 	test.That(t, daemon.AddExplicitPortForward(t.Context(), spec), test.ShouldBeNil)
+
+	if runtime.GOOS == osLinux {
+		echoes("udp")
+	}
+
 	daemon.reconcilePortForwards(t.Context(), []*graftv1.PortInfo{{Port: spec.RemotePort, Host: "::1", Protocol: "udp"}})
 	echoes("udp")
 

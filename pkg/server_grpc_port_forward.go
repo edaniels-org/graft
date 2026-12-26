@@ -117,6 +117,34 @@ func dialableHost(host string) string {
 	}
 }
 
+var otherLoopback = map[string]string{loopbackIPv4: loopbackIPv6, loopbackIPv6: loopbackIPv4}
+
+// listeningUDPHost returns the other loopback address if a program has the port only there, and else host. Dialing does not
+// tell, since it works without a program.
+func listeningUDPHost(host string, port int) string {
+	other, ok := otherLoopback[host]
+	if !ok {
+		return host
+	}
+
+	found := host
+
+	for _, listening := range getListeningPorts() {
+		if listening.Protocol != ProtocolUDP || listening.Port != port {
+			continue
+		}
+
+		switch dialable := dialableHost(listening.Host); {
+		case dialable == host, listening.Host == "::": // the latter usually means IPv4 too
+			return host
+		case dialable == other:
+			found = other
+		}
+	}
+
+	return found
+}
+
 // ForwardPort handles a single forwarded TCP connection or UDP session.
 // The first message must be ForwardPortStart identifying the target; subsequent messages
 // relay raw bytes between the gRPC stream and a local network connection on the remote.
@@ -142,6 +170,10 @@ func (srv *Server) ForwardPort(stream graftv1.GraftService_ForwardPortServer) er
 	}
 
 	host := dialableHost(startMsg.GetHost())
+	if protocol == ProtocolUDP {
+		host = listeningUDPHost(host, int(startMsg.GetPort()))
+	}
+
 	addr := net.JoinHostPort(host, strconv.Itoa(int(startMsg.GetPort())))
 
 	slog.DebugContext(stream.Context(), "forwarding port",
@@ -152,7 +184,7 @@ func (srv *Server) ForwardPort(stream graftv1.GraftService_ForwardPortServer) er
 	}
 
 	conn, err := dialer.DialContext(stream.Context(), protocol, addr)
-	if other := map[string]string{loopbackIPv4: loopbackIPv6, loopbackIPv6: loopbackIPv4}[host]; err != nil && other != "" {
+	if other := otherLoopback[host]; err != nil && other != "" {
 		// Nobody says on which one a program listens that graft did not start, or that has just restarted.
 		otherAddr := net.JoinHostPort(other, strconv.Itoa(int(startMsg.GetPort())))
 		if otherConn, otherErr := dialer.DialContext(stream.Context(), protocol, otherAddr); otherErr == nil {

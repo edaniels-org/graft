@@ -89,9 +89,11 @@ func listenDaemonSocket(path string) (net.Listener, error) {
 	}
 
 	if info, err := os.Lstat(path); err == nil && info.Mode().Type() == os.ModeSocket {
-		if err := os.Remove(path); err != nil {
+		if err = os.Remove(path); err != nil {
 			return nil, errors.Wrap(err)
 		}
+	} else if err == nil && (info.Mode().IsRegular() || info.IsDir()) {
+		return nil, errors.Errorf("%s is not a socket, and graft needs that path for one: move it away and start the daemon again", path)
 	}
 
 	return listenUnixSocket(path)
