@@ -239,6 +239,7 @@ echo "CONNECTION=$GRAFT_CONNECTION"
 		script := fmt.Sprintf(`
 %s activate fish | source 2>/dev/null
 set -gx GRAFT_SESSION 12345
+function cat; echo "cat: no such file on the remote"; end # as if it was forwarded
 _graft_update_connection
 echo "CONNECTION=$GRAFT_CONNECTION"
 `, testGraftBinary)

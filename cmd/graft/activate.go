@@ -162,7 +162,7 @@ func withoutExpansions(completionScript, exe string) string {
     out=$(set -f; eval "\"\$exe\" ${requestComp}" 2>/dev/null)`,
 		// fish
 		`    set -l results (eval $requestComp 2> /dev/null)`, `    set -l current (commandline -ct)
-    set -l results (env GRAFT_ACTIVE_HELP=0 `+exe+` __complete $args[2..-1] "$current" 2> /dev/null)`,
+    set -l results (test -x `+exe+`; and GRAFT_ACTIVE_HELP=0 `+exe+` __complete $args[2..-1] "$current" 2> /dev/null)`,
 	).Replace(completionScript)
 }
 
@@ -451,7 +451,7 @@ function _graft_update_connection
   set -l _gc_conn_file $_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/current_connection
   set -gx GRAFT_CONNECTION ""
   if test -f $_gc_conn_file
-    set -gx GRAFT_CONNECTION (cat $_gc_conn_file)
+    read -gx GRAFT_CONNECTION <$_gc_conn_file # a builtin, since cat can be a forwarded command
   end
 end
 
