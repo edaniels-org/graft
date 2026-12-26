@@ -33,7 +33,9 @@ import (
 
 // Shutdown tells the daemon to shutdown.
 func (client *LocalClient) Shutdown(ctx context.Context) error {
-	if _, err := client.GraftServiceClient.Shutdown(ctx, &graftv1.ShutdownRequest{}); err != nil {
+	// the daemon can be gone before its answer is sent
+	_, err := client.GraftServiceClient.Shutdown(ctx, &graftv1.ShutdownRequest{})
+	if err != nil && grpcstatus.Code(err) != grpccodes.Unavailable {
 		return client.handleError(err)
 	}
 
@@ -52,7 +54,9 @@ func (client *LocalClient) Restart(ctx context.Context) error {
 
 	asked := time.Now()
 
-	if _, err := client.GraftServiceClient.Restart(ctx, &graftv1.RestartRequest{}); err != nil {
+	// as in Shutdown, and the wait below shows if it restarted
+	_, err = client.GraftServiceClient.Restart(ctx, &graftv1.RestartRequest{})
+	if err != nil && grpcstatus.Code(err) != grpccodes.Unavailable {
 		return client.handleError(err)
 	}
 

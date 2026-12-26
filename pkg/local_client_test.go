@@ -64,6 +64,7 @@ type minimalStatusServer struct {
 	started    time.Time
 	restarting chan struct{} // closed by a request to restart
 	delay      atomic.Int64  // how many nanoseconds an answer takes to arrive
+	end        func()        // ends the server before it answers a request to restart or shut down, if set
 }
 
 func (s *minimalStatusServer) Status(
@@ -77,10 +78,24 @@ func (s *minimalStatusServer) Status(
 }
 
 // Restart answers like a daemon that goes on for a while before another one replaces it.
-func (s *minimalStatusServer) Restart(context.Context, *graftv1.RestartRequest) (*graftv1.RestartResponse, error) {
+func (s *minimalStatusServer) Restart(ctx context.Context, _ *graftv1.RestartRequest) (*graftv1.RestartResponse, error) {
 	close(s.restarting)
 
+	if s.end != nil {
+		go s.end()
+
+		<-ctx.Done()
+	}
+
 	return &graftv1.RestartResponse{}, nil
+}
+
+func (s *minimalStatusServer) Shutdown(ctx context.Context, _ *graftv1.ShutdownRequest) (*graftv1.ShutdownResponse, error) {
+	go s.end()
+
+	<-ctx.Done()
+
+	return &graftv1.ShutdownResponse{}, nil
 }
 
 // serveMinimalStatus serves a daemon that has just started on the socket at path.
@@ -129,6 +144,42 @@ func TestRestartWaitsForNewDaemon(t *testing.T) {
 	}
 
 	oldServer.Stop()
+	serveMinimalStatus(t, sockPath)
+	test.That(t, <-restarted, test.ShouldBeNil)
+}
+
+func TestDaemonEndsBeforeItAnswers(t *testing.T) {
+	useTestStateHome(t)
+
+	sockPath, err := DaemonSocketPathForCurrentHost(ServerRoleLocal)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, os.MkdirAll(filepath.Dir(sockPath), DirPerms), test.ShouldBeNil)
+
+	connect := func(end func(*grpc.Server)) (*LocalClient, context.Context) {
+		daemon, grpcServer := serveMinimalStatus(t, sockPath)
+		daemon.end = func() { end(grpcServer) }
+
+		client, ctx, err := NewLocalClient(t.Context(), os.Stdout, os.Stderr, nil, false, slog.Default())
+		test.That(t, err, test.ShouldBeNil)
+		t.Cleanup(client.Close)
+
+		return client, ctx
+	}
+
+	client, ctx := connect((*grpc.Server).Stop)
+	test.That(t, client.Shutdown(ctx), test.ShouldBeNil)
+
+	stopped := make(chan struct{})
+	client, ctx = connect(func(grpcServer *grpc.Server) {
+		grpcServer.Stop()
+		close(stopped)
+	})
+
+	restarted := make(chan error, 1)
+
+	go func() { restarted <- client.Restart(ctx) }()
+
+	<-stopped
 	serveMinimalStatus(t, sockPath)
 	test.That(t, <-restarted, test.ShouldBeNil)
 }
