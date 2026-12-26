@@ -32,6 +32,10 @@ const (
 	processStartFileName      = "process_start"
 	// activatedFileName is created by the activation script each time a shell activates graft.
 	activatedFileName = "activated"
+
+	// UnansweredCWDFileName is the name of the file with the directory that a shell could not report, as the daemon did not
+	// answer.
+	UnansweredCWDFileName = "unanswered"
 )
 
 // The SessionManager is responsible for the lifetime of [Session]s. It is essentially a controller
@@ -101,6 +105,12 @@ func (mgr *SessionManager) tick(runCtx context.Context, lastSum uint64) uint64 {
 	mgr.tickPruneSessions(runCtx)
 
 	for _, sess := range mgr.sessions {
+		if cwd := readSessionFile(sess.dir, UnansweredCWDFileName); filepath.IsAbs(cwd) {
+			os.Remove(filepath.Join(sess.dir, UnansweredCWDFileName))
+			sess.setCWD(cwd)
+			writeSessionFile(sess.dir, cwdFileName, cwd)
+		}
+
 		mgr.tickReconcileSession(runCtx, sess)
 	}
 
@@ -341,10 +351,17 @@ func (mgr *SessionManager) UpdateSessionCWD(ctx context.Context, sessionPID uint
 	mgr.sessMgrMu.Lock()
 	defer mgr.sessMgrMu.Unlock()
 
+	// A shell that has stopped waiting can be elsewhere by now, and leaves that in the file.
+	if ctx.Err() != nil {
+		return errors.Wrap(ctx.Err())
+	}
+
 	sess, err := mgr.getOrCreateSession(sessionPID)
 	if err != nil {
 		return err
 	}
+
+	os.Remove(filepath.Join(sess.dir, UnansweredCWDFileName)) // it would replace this one
 
 	if sess.CWD() == cwd {
 		return nil

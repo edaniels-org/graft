@@ -52,11 +52,21 @@ func TestReportCwdToSilentDaemon(t *testing.T) {
 	(<-clients).Close()
 	(<-clients).Close()
 
-	// The next prompts do not ask, for a while.
-	test.That(t, reportCwd(t.Context(), 12345, "/"), test.ShouldNotBeNil)
+	// The next prompts do not ask, for a while, and leave the directory for the daemon.
+	past := time.Now().Add(-reportCwdPause / 2)
+	test.That(t, os.Chtimes(unanswered, past, past), test.ShouldBeNil)
+	test.That(t, reportCwd(t.Context(), 12345, "/tmp"), test.ShouldNotBeNil)
 	test.That(t, clients, test.ShouldBeEmpty)
 
-	past := time.Now().Add(-reportCwdPause)
+	directory, err := os.ReadFile(unanswered)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, string(directory), test.ShouldEqual, "/tmp")
+
+	info, err := os.Stat(unanswered)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, info.ModTime().Equal(past), test.ShouldBeTrue)
+
+	past = time.Now().Add(-reportCwdPause)
 	test.That(t, os.Chtimes(unanswered, past, past), test.ShouldBeNil)
 	test.That(t, reportCwd(t.Context(), 12345, "/"), test.ShouldNotBeNil)
 	(<-clients).Close()

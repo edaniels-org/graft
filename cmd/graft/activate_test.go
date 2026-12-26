@@ -327,7 +327,8 @@ func activateFakeGraft(t *testing.T, shell, home string) string {
 		"tool": "echo local",
 		"sudo": "echo real sudo",
 		// Reconciles the shims like the daemon does. The arguments are report-cwd --pid=<pid> <cwd>.
-		"graft": `shims="$HOME/state/graft/local/sessions/${2#--pid=}/shims"
+		"graft": `[ -e "$HOME/silent" ] && exit 1
+shims="$HOME/state/graft/local/sessions/${2#--pid=}/shims"
 rm -f "$shims/tool"
 case "$3" in */project) printf '#!/bin/sh\necho remote\n' > "$shims/tool"; chmod +x "$shims/tool" ;; esac`,
 	} {
@@ -388,6 +389,25 @@ func TestActivatedShellUsesShimsOfNewDirectoryAtOnce(t *testing.T) {
 
 			output = runActivatedShell(t, shell, home, "cd project\n"+activate+"; tool")
 			test.That(t, output, test.ShouldEqual, "remote\n")
+		})
+	}
+}
+
+func TestActivatedShellReportsAgainWithoutAnswer(t *testing.T) {
+	for _, shell := range []string{shellBash, shellZsh, shellFish} {
+		t.Run(shell, func(t *testing.T) {
+			home := t.TempDir()
+			activate := activateFakeGraft(t, shell, home)
+
+			// The daemon learns of the home directory after the shell stopped waiting, so going back has to be reported too.
+			output := runActivatedShell(t, shell, home, activate+`
+cd project && tool
+touch ~/silent
+cd ..
+rm ~/silent
+graft report-cwd --pid=$GRAFT_SESSION ~
+cd project && tool`)
+			test.That(t, output, test.ShouldEqual, "remote\nremote\n")
 		})
 	}
 }
