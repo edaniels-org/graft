@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -572,5 +573,44 @@ func TestTerminalHasItsSizeFromTheStart(t *testing.T) {
 			test.That(t, err, test.ShouldBeNil)
 			test.That(t, strings.TrimSpace(string(output)), test.ShouldEqual, want)
 		}
+	}
+}
+
+func TestTerminalHasALocale(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh") // reads no startup files here
+
+	names := []string{"LANG", "LC_ALL", "LC_CTYPE"}
+	for _, name := range names {
+		t.Setenv(name, "")
+	}
+
+	daemon := connectToTestLocalDaemon(t, startTestRemoteDaemon(t))
+	locale := func(withTerminal bool, extraEnv ...string) string {
+		req := startShellRequest(`echo "$LANG$LC_ALL$LC_CTYPE"`, "conn1")
+		req.GetStart().AllocatePty = withTerminal
+		req.GetStart().ExtraEnv = extraEnv
+
+		_, rc := openRunningCommand(t, daemon, req)
+		output, err := io.ReadAll(rc.Stdout())
+		test.That(t, err, test.ShouldBeNil)
+
+		return strings.TrimSpace(string(output))
+	}
+
+	want := "C.UTF-8"
+	if runtime.GOOS == osDarwin {
+		want = "en_US.UTF-8"
+	}
+
+	test.That(t, locale(true), test.ShouldEqual, want)
+	test.That(t, locale(false), test.ShouldBeEmpty)
+
+	for _, name := range names {
+		test.That(t, locale(true, name+"=C"), test.ShouldEqual, "C")
+
+		// The daemons run in this process, so this is the locale of the host.
+		t.Setenv(name, "C")
+		test.That(t, locale(true), test.ShouldEqual, "C")
+		t.Setenv(name, "")
 	}
 }

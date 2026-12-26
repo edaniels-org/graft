@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -258,6 +260,16 @@ func ExecuteLocalCommand(
 
 	if terminal != nil {
 		execCmd.Env = append(execCmd.Env, "TERM=xterm-256color")
+
+		// Without a locale, shells count each byte of a character as a column.
+		if !hasLocale(execCmd.Env) && !hasLocale(extraEnv) {
+			lang := "C.UTF-8"
+			if runtime.GOOS == osDarwin {
+				lang = "en_US.UTF-8" // older versions do not have C.UTF-8
+			}
+
+			execCmd.Env = append(execCmd.Env, "LANG="+lang)
+		}
 	}
 
 	execCmd.Env = append(execCmd.Env, extraEnv...)
@@ -643,6 +655,15 @@ func makeCommandWrappedInShell(
 	}
 
 	return []string{shellPath, "-c", strings.Join(wrappedCmd, "")}
+}
+
+// hasLocale returns if the given environment has a locale for characters.
+func hasLocale(env []string) bool {
+	return slices.ContainsFunc(env, func(keyVal string) bool {
+		name, value, _ := strings.Cut(keyVal, "=")
+
+		return value != "" && (name == "LANG" || name == "LC_ALL" || name == "LC_CTYPE")
+	})
 }
 
 type noopWriteCloser struct {
