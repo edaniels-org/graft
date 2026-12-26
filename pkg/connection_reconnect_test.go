@@ -32,22 +32,14 @@ type mockRemoteDaemonConnection struct {
 }
 
 func newMockRemoteDaemonConnection() *mockRemoteDaemonConnection {
-	var lc net.ListenConfig
-
-	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		panic(err)
-	}
-
-	cc, err := grpc.NewClient(lis.Addr().String(),
+	// Another program could get a port that was let go.
+	cc, err := grpc.NewClient("passthrough:///nobody",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return nil, syscall.ECONNREFUSED }),
 	)
 	if err != nil {
-		lis.Close()
 		panic(err)
 	}
-
-	lis.Close()
 
 	return &mockRemoteDaemonConnection{clientConn: cc}
 }

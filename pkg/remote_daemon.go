@@ -115,6 +115,9 @@ type remoteDaemon struct {
 	initErr      error         // result stored by the first Initialize caller
 	supersededBy *remoteDaemon // set when an existing daemon already handles this destination
 
+	// firstConnectHangs is set once a command has waited in vain for the first attempt to connect.
+	firstConnectHangs atomic.Bool
+
 	mapKey    string // key in ConnectionManager.daemons; managed under connMgrMu
 	connectAs string // requested destination that the connector looks up in the ssh config; managed under connMgrMu
 	refCount  int    // managed by ConnectionManager under connMgrMu
@@ -202,6 +205,28 @@ func (d *remoteDaemon) lockedRemoteClientConn() (*grpc.ClientConn, error) {
 // AvailableCommands returns the commands discovered on the remote.
 func (d *remoteDaemon) AvailableCommands() ([]string, map[string][]string) {
 	return *d.availableCommands.Load(), *d.availableCommandsByDirectory.Load()
+}
+
+// commandListWait is how long waitForCommandList waits. The list usually comes right after the connection is up.
+const commandListWait = 3 * time.Second
+
+// waitForCommandList waits until the remote has listed its commands, if it is connected.
+func (d *remoteDaemon) waitForCommandList(ctx context.Context) {
+	timeout := time.After(commandListWait)
+
+	for len(*d.availableCommands.Load()) == 0 {
+		if state, _ := d.State(); state != ConnectionStateConnected {
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-timeout:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // PortForwardStatuses returns the current status of all port forwards.

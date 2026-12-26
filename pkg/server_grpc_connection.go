@@ -651,9 +651,6 @@ func (srv *Server) GetConnectionAvailableCommands(
 	ctx context.Context,
 	req *graftv1.GetConnectionAvailableCommandsRequest,
 ) (*graftv1.GetConnectionAvailableCommandsResponse, error) {
-	srv.serverMu.Lock()
-	defer srv.serverMu.Unlock()
-
 	sess, err := srv.sessMgr.SessionByPID(req.GetPid())
 	if err != nil {
 		return nil, err
@@ -664,9 +661,15 @@ func (srv *Server) GetConnectionAvailableCommands(
 		return nil, err
 	}
 
-	return &graftv1.GetConnectionAvailableCommandsResponse{
-		Commands: conn.AvailableCommands(),
-	}, nil
+	waitForFirstConnect(ctx, conn)
+	conn.lockedDaemon().waitForCommandList(ctx)
+
+	commands := conn.AvailableCommands()
+	if state, reason := conn.State(); len(commands) == 0 && state != ConnectionStateConnected {
+		return nil, errors.WrapSuffix(errConnectionNotConnected, fmt.Sprintf("%s (%s)", conn.Name(), stateWithReason(state, reason)))
+	}
+
+	return &graftv1.GetConnectionAvailableCommandsResponse{Commands: commands}, nil
 }
 
 // UpdateConnectionForwardCommands adds the specified commands to be forwarded for a connection.
