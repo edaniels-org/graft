@@ -450,7 +450,8 @@ func (conn *sshConnector) CopyFile(
 // leaves remotePath alone unless it receives exactly size bytes, since a lost connection looks like
 // the end of the file.
 func receiveFileCommand(remotePath, permissions string, size int64) string {
-	const script = `umask 077 && cat > "$1.partial" && test "$(wc -c < "$1.partial")" -eq "$3" && ` +
+	const script = `umask 077 && cat > "$1.partial" && size=$(wc -c < "$1.partial") && ` +
+		`{ test "$size" -eq "$3" || { echo $size "of $3 bytes arrived" >&2; false; }; } && ` +
 		`chmod -- "$2" "$1.partial" && mv -f -- "$1.partial" "$1"`
 
 	return fmt.Sprintf("sh -c %s sh %s %s %d", quoteForShell(script), quoteForShell(remotePath), permissions, size)

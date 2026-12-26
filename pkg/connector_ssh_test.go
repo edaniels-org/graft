@@ -522,6 +522,21 @@ func TestSSHCopyFileTakesRemotePathLiterally(t *testing.T) {
 	}
 }
 
+func TestSSHCopyFileSaysHowMuchArrived(t *testing.T) {
+	conn := serveSSHCommands(t)
+	tools := t.TempDir()
+	cat := filepath.Join(tools, "cat")
+	test.That(t, os.WriteFile(cat, []byte("#!/bin/sh\nexec head -c 3\n"), 0o700), test.ShouldBeNil) //nolint:gosec // must be executable
+	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+
+	source := filepath.Join(tools, "source")
+	test.That(t, os.WriteFile(source, []byte("contents"), 0o600), test.ShouldBeNil)
+
+	err := conn.CopyFile(t.Context(), source, filepath.Join(tools, "copy"), "700")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldEndWith, "3 of 8 bytes arrived\n")
+}
+
 func TestReceiveFileCommandKeepsFileWhenCopyIsCutShort(t *testing.T) {
 	remotePath := filepath.Join(t.TempDir(), "graft")
 	test.That(t, os.WriteFile(remotePath, []byte("old"), 0o600), test.ShouldBeNil)
