@@ -46,13 +46,24 @@ const (
 // session when its recorded ignores no longer match the patterns returned
 // here.
 func parseGitignoreToMutagenIgnores(dir string) ([]string, error) {
+	ignores, skippedLines, err := parseGitignore(dir)
+	if len(skippedLines) > 0 {
+		slog.Warn("skipped .gitignore lines that match no file", "dir", dir,
+			"count", len(skippedLines), "first_lines", skippedLines[:min(5, len(skippedLines))])
+	}
+
+	return ignores, err
+}
+
+// parseGitignore is parseGitignoreToMutagenIgnores, but returns the numbers of the skipped lines instead of logging them.
+func parseGitignore(dir string) ([]string, []int, error) {
 	rd, err := readGitignore(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
 
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Going through runes replaces invalid UTF-8, which a session can not store.
@@ -90,12 +101,7 @@ func parseGitignoreToMutagenIgnores(dir string) ([]string, error) {
 		ignores = append(ignores, pattern)
 	}
 
-	if len(skippedLines) > 0 {
-		slog.Warn("skipped .gitignore lines that match no file", "dir", dir,
-			"count", len(skippedLines), "first_lines", skippedLines[:min(5, len(skippedLines))])
-	}
-
-	return ignores, nil
+	return ignores, skippedLines, nil
 }
 
 // readGitignore reads dir's .gitignore. Like git it does not follow a link, which can come from the remote and name a file
