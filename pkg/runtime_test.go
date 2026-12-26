@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -88,6 +89,8 @@ func TestCollectCommandsFromPATH(t *testing.T) {
 // parsing, dedupe, $PATH rewrite, shell gating, error handling, TTL; through
 // the public entrypoint. Helper-level tests would be redundant.
 func TestRefreshPATHFromShellInit(t *testing.T) {
+	waitForCommandDiscovery(t)
+
 	prevRunner := refreshPATHShellRunner
 
 	t.Cleanup(func() {
@@ -397,11 +400,23 @@ func trackLeftProcesses(t *testing.T) func() int {
 	}
 }
 
+// waitForCommandDiscovery waits until no daemon looks for commands. One that an earlier test stopped can still do so.
+func waitForCommandDiscovery(t *testing.T) {
+	t.Helper()
+
+	stacks := make([]byte, 1<<22)
+
+	test.That(t, waitFor(t, func() bool {
+		return !strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "graft/pkg.(*Server).DiscoverCommands(")
+	}), test.ShouldBeNil)
+}
+
 // disablePATHRefresh forces refreshPATHFromShellInit to be a cache hit
 // for the duration of the test so it doesn't perturb $PATH while the test is
 // exercising an unrelated PATH-scanning code path.
 func disablePATHRefresh(t *testing.T) {
 	t.Helper()
+	waitForCommandDiscovery(t)
 
 	freshPATHMu.Lock()
 
