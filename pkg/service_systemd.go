@@ -4,9 +4,7 @@ package graft
 
 import (
 	"bytes"
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -54,10 +52,8 @@ func NewServiceManager() (ServiceManager, error) {
 	}
 
 	return &SystemdServiceManager{
-		homeDir: homeDir,
-		runCommand: func(name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(context.Background(), name, args...).CombinedOutput()
-		},
+		homeDir:    homeDir,
+		runCommand: runServiceCommand,
 	}, nil
 }
 
