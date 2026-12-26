@@ -46,6 +46,12 @@ jobs:
         if: steps.check.outputs.passed != 'true'
       - run: just ci-build
         if: steps.check.outputs.passed != 'true'
+      # Without fish its tests would only be skipped. This is one file, while the package brings many others.
+      - run: |
+          curl -fsSL --retry 3 -o /tmp/fish.tar.xz https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz
+          echo "8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095  /tmp/fish.tar.xz" | sha256sum -c
+          sudo tar -xJf /tmp/fish.tar.xz -C /usr/local/bin --no-same-owner
+        if: steps.check.outputs.passed != 'true'
       # Lets TestWatcherReportsWatchLimit set a limit of its own in a user namespace.
       - run: sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
         if: steps.check.outputs.passed != 'true'
