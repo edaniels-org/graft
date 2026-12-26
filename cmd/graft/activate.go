@@ -93,6 +93,7 @@ __graft_init_completion () {
 }
 
 _graft_complete () {
+  local IFS=$' \t\n'
   __start_graft
   # Bash replaces only what comes from the @ on
   local cur="${COMP_LINE:0:COMP_POINT}" i
@@ -128,7 +129,7 @@ unset _gc_trap
 fi
 `
 
-func generateCompletion(shellName string) string {
+func generateCompletion(shellName, exe string) string {
 	var buf bytes.Buffer
 
 	switch shellName {
@@ -140,15 +141,37 @@ func generateCompletion(shellName string) string {
 		rootCmd.GenFishCompletion(&buf, true) //nolint:errcheck
 	}
 
-	return buf.String()
+	return withoutExpansions(buf.String(), exe)
+}
+
+// withoutExpansions changes cobra's completion script, which passes the typed line to eval, so that TAB would run what is in
+// a $(...) and make the file after a >. In zsh and fish, the words go to graft without eval. Bash only takes the quotes off
+// with it, so there the characters that expand something become underscores. No completion depends on them.
+func withoutExpansions(completionScript, exe string) string {
+	return strings.NewReplacer(
+		// zsh
+		`    words=("${=words[1,CURRENT]}")`, `    local -a typed
+    typed=("${(@)words[1,CURRENT]}")
+    words=("${=words[1,CURRENT]}")`,
+		`    out=$(eval ${requestComp} 2>/dev/null)`, `    out=$(`+exe+` __complete "${(@Q)typed[2,-1]}" 2>/dev/null)`,
+		`flagPrefix="-P ${BASH_REMATCH}"`, `flagPrefix="-P ${(q)BASH_REMATCH}"`,
+		// bash
+		`requestComp="${words[0]} __completeNoDesc ${args[*]}"`, `requestComp="__completeNoDesc ${args[*]}"`,
+		`    out=$(eval "${requestComp}" 2>/dev/null)`, `    local exe=`+exe+`
+    requestComp="${requestComp//[\$\`+"`"+`<>;|&()\{]/_}"
+    out=$(set -f; eval "\"\$exe\" ${requestComp}" 2>/dev/null)`,
+		// fish
+		`    set -l results (eval $requestComp 2> /dev/null)`, `    set -l current (commandline -ct)
+    set -l results (env GRAFT_ACTIVE_HELP=0 `+exe+` __complete $args[2..-1] "$current" 2> /dev/null)`,
+	).Replace(completionScript)
 }
 
 // generateActivateScript builds the shell activation script for the given shell.
 // Writing to a buffer instead of directly to stdout makes this testable and avoids
 // the custom printf linter's ban on fmt.Fprintf(os.Stdout, ...).
 func generateActivateScript(shellName, exePath string) (string, error) {
-	completionScript := generateCompletion(shellName)
 	binDir, exe := graft.QuotePathForShell(filepath.Dir(exePath)), graft.QuotePathForShell(exePath)
+	completionScript := generateCompletion(shellName, exe)
 
 	var buf bytes.Buffer
 
