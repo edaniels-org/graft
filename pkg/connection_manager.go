@@ -572,6 +572,38 @@ func (mgr *ConnectionManager) LookupConnection(name string) (*Connection, error)
 	return mgr.connection(name, false)
 }
 
+// awaitedConnection is Connection, but first waits for a connection that the daemon is making for the first time.
+func (mgr *ConnectionManager) awaitedConnection(ctx context.Context, name string) (*Connection, error) {
+	if conn, err := mgr.LookupConnection(name); err == nil {
+		waitForFirstConnect(ctx, conn)
+	}
+
+	return mgr.Connection(name)
+}
+
+// firstConnectWait is how long a command waits for a connection that the daemon makes when it starts.
+const firstConnectWait = 10 * time.Second
+
+// waitForFirstConnect waits until the first attempt to connect has ended, at most for firstConnectWait. Once a command has
+// waited that long, the later ones do not wait for the same attempt.
+func waitForFirstConnect(ctx context.Context, conn *Connection) {
+	timeout := time.After(firstConnectWait)
+
+	for !conn.lockedDaemon().firstConnectHangs.Load() {
+		if state, _ := conn.State(); state != ConnectionStateNew && state != ConnectionStateInitializing {
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-timeout:
+			conn.lockedDaemon().firstConnectHangs.Store(true)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // publishConnectionsLocked republishes the lock-free connections snapshot.
 // Must be called with connMgrMu held after every change to connections.
 func (mgr *ConnectionManager) publishConnectionsLocked() {
