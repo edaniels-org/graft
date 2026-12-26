@@ -18,7 +18,7 @@ func warnIfServiceManaged() bool {
 	}
 
 	status, statusErr := mgr.Status()
-	if statusErr != nil || !status.Installed || !status.Loaded {
+	if statusErr != nil || !status.Installed || (!status.Running && !status.Starting) {
 		return false
 	}
 

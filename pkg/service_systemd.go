@@ -165,6 +165,7 @@ func (m *SystemdServiceManager) Status() (ServiceStatus, error) {
 	parsed := parseSystemctlShow(string(output))
 	st.Loaded = parsed.Loaded
 	st.Running = parsed.Running
+	st.Starting = parsed.Starting
 	st.PID = parsed.PID
 	st.BinaryPath = parsed.BinaryPath
 
@@ -212,6 +213,7 @@ var execStartPathRegex = regexp.MustCompile(`path=(.+?) ;`)
 type systemctlShowResult struct {
 	Loaded     bool
 	Running    bool
+	Starting   bool
 	PID        int
 	BinaryPath string
 }
@@ -233,6 +235,7 @@ func parseSystemctlShow(output string) systemctlShowResult {
 			result.Loaded = value == "loaded"
 		case "ActiveState":
 			result.Running = value == "active"
+			result.Starting = value == "activating"
 		case "MainPID":
 			if pid, err := strconv.Atoi(value); err == nil && pid > 0 {
 				result.PID = pid
