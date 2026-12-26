@@ -6,3 +6,5 @@ package graft
 func GetPortsForParent(_ ...int) ([]ListeningPort, error) {
 	return []ListeningPort{}, nil
 }
+
+func getListeningPorts() []ListeningPort { return nil }

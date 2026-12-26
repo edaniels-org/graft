@@ -202,6 +202,16 @@ func TestNoDaemonStartsBesideOneThatHangs(t *testing.T) {
 	listener.Close()
 }
 
+func TestListenDaemonSocketOnPlainFile(t *testing.T) {
+	path := filepath.Join(mkShortTempDir(t, "pid-"), daemonSocketName)
+	test.That(t, os.WriteFile(path, []byte("mine"), 0o600), test.ShouldBeNil)
+
+	_, err := listenDaemonSocket(path)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, path+" is not a socket")
+	test.That(t, localPathExists(path), test.ShouldBeTrue)
+}
+
 func TestKillDaemonByPIDFileStartingProcess(t *testing.T) {
 	threadID := os.Getpid()
 
