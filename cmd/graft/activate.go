@@ -21,20 +21,21 @@ const grAlias = "gr"
 // make a shim that looks for a local command find another shim. The folder of this graft goes in front only if
 // the PATH has another graft or none. A gr that is something else stays.
 const sessionSetup = `export GRAFT_SESSION=$$
+_gc_path="${PATH}:"
+_gc_local_path=
+while [ -n "$_gc_path" ]; do
+  case "${_gc_path%%%%:*}" in
+    */local/sessions/*/shims) ;;
+    *) _gc_local_path="${_gc_local_path}:${_gc_path%%%%:*}" ;;
+  esac
+  _gc_path="${_gc_path#*:}"
+done
+PATH="${_gc_local_path#:}" # the commands below can be forwarded in an outer shell
 _GC_STATE_HOME="$(printenv GRAFT_STATE_HOME || true)"
 _GC_STATE_HOME="${_GC_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/graft}"
 _GC_SHIMS_PATH="$_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/shims"
 (umask 077 && command mkdir -p "$_GC_SHIMS_PATH")
 command touch "$_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/activated"
-_gc_path="${PATH}:"
-_gc_local_path=
-while [ -n "$_gc_path" ]; do
-  case "${_gc_path%%%%:*}" in
-    "$_GC_STATE_HOME"/local/sessions/*/shims) ;;
-    *) _gc_local_path="${_gc_local_path}:${_gc_path%%%%:*}" ;;
-  esac
-  _gc_path="${_gc_path#*:}"
-done
 if [ "$(command -v graft)" -ef %[2]s ]; then
   export _GC_LOCAL_PATH="${_gc_local_path#:}"
 else
@@ -397,11 +398,13 @@ else
   set -g _GC_STATE_HOME $HOME/.local/state/graft
 end
 set -g _GC_SHIMS_PATH $_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/shims
+# The shims of an outer shell would make a shim that looks for a local command find another shim, and can be in front of
+# the commands below.
+set -gx _GC_LOCAL_PATH (string match -v -- "$_GC_STATE_HOME/local/sessions/*/shims" $PATH)
+set -gx PATH $_GC_LOCAL_PATH
 command sh -c 'umask 077 && mkdir -p "$1"' sh $_GC_SHIMS_PATH
 # Tells the daemon that a shell uses the folder, even if a shell that had the same PID left it.
 command touch $_GC_STATE_HOME/local/sessions/$GRAFT_SESSION/activated
-# The shims of an outer shell would make a shim that looks for a local command find another shim.
-set -gx _GC_LOCAL_PATH (string match -v -- "$_GC_STATE_HOME/local/sessions/*/shims" $PATH)
 # The folder of this graft goes in front only if the PATH has another graft or none.
 if not contains -- %[2]s (command -s graft)
   set -gx _GC_LOCAL_PATH %[1]s $_GC_LOCAL_PATH
