@@ -23,6 +23,7 @@ type ServiceStatus struct {
 	Installed  bool
 	Loaded     bool
 	Running    bool
+	Starting   bool // also while systemd waits to start it again
 	PID        int
 	BinaryPath string
 	Label      string
