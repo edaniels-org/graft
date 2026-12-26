@@ -162,6 +162,14 @@ Examples:
 EOF
 }
 
+# Removes the download and ends by the given signal, as a script that called this one expects.
+# dash and busybox do not run the EXIT trap after a signal.
+end_by_signal() {
+    rm -rf "$TMP_DIR"
+    trap - EXIT "$1"
+    kill -"$1" $$
+}
+
 main() {
     # Parse arguments
     INSTALL_DIR="${GRAFT_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
@@ -226,6 +234,9 @@ main() {
     # Create temp directory
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT
+    trap 'end_by_signal HUP' HUP
+    trap 'end_by_signal INT' INT
+    trap 'end_by_signal TERM' TERM
 
     BINARY_NAME_PLATFORM="graft-${PLATFORM}"
 
