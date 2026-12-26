@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 
 	"go.viam.com/test"
@@ -19,11 +20,11 @@ while [ $# -gt 0 ]; do
   case "$1" in -o) out="$2"; shift ;; *) url="$1" ;; esac
   shift
 done
-exec cat "$RELEASE/${url##*/}" > "$out"
+cat "$RELEASE/${url##*/}" > "$out"
 `
 
-// runInstallScript runs install.sh with a fake release in the given directory, and returns its output.
-func runInstallScript(t *testing.T, shellPath, dir string, args ...string) string {
+// installScriptCmd returns the command that runs install.sh in the given directory, with a fake release and the given curl.
+func installScriptCmd(t *testing.T, shellPath, dir, curl string, args ...string) *exec.Cmd {
 	t.Helper()
 
 	platform := runtime.GOOS + "-" + runtime.GOARCH
@@ -39,7 +40,7 @@ func runInstallScript(t *testing.T, shellPath, dir string, args ...string) strin
 	test.That(t, os.WriteFile(filepath.Join(release, "checksums.txt"), []byte(checksums), 0o600), test.ShouldBeNil)
 	test.That(t, os.WriteFile(filepath.Join(release, "version.txt"), []byte("v1.0.0\n"), 0o600), test.ShouldBeNil)
 	//nolint:gosec // must be executable
-	test.That(t, os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o755), test.ShouldBeNil)
+	test.That(t, os.WriteFile(filepath.Join(binDir, "curl"), []byte(curl), 0o755), test.ShouldBeNil)
 
 	script, err := filepath.Abs("../../scripts/install.sh")
 	test.That(t, err, test.ShouldBeNil)
@@ -47,7 +48,15 @@ func runInstallScript(t *testing.T, shellPath, dir string, args ...string) strin
 	cmd := exec.CommandContext(t.Context(), shellPath, append([]string{script}, args...)...) //nolint:gosec // our script
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "PATH=" + binDir + ":/usr/bin:/bin:/usr/sbin:/sbin", "SHELL=/bin/zsh", "RELEASE=" + release}
-	output, err := cmd.CombinedOutput()
+
+	return cmd
+}
+
+// runInstallScript runs install.sh with a fake release in the given directory, and returns its output.
+func runInstallScript(t *testing.T, shellPath, dir string, args ...string) string {
+	t.Helper()
+
+	output, err := installScriptCmd(t, shellPath, dir, fakeCurl, args...).CombinedOutput()
 	test.That(t, err, test.ShouldBeNil)
 
 	return string(output)
@@ -85,4 +94,34 @@ func TestInstallScript(t *testing.T) {
 			test.That(t, string(content), test.ShouldEqual, "mine")
 		})
 	}
+}
+
+func TestInterruptedInstallLeavesNoDownload(t *testing.T) {
+	shellPath, err := exec.LookPath("dash")
+	if err != nil {
+		t.Skip("dash not available on this system")
+	}
+
+	dir := t.TempDir()
+
+	// The signal goes to the whole process group of the script, as from a terminal.
+	cmd := installScriptCmd(t, shellPath, dir,
+		fakeCurl+"case \"$url\" in */graft-*) printf %s \"$out\" > \"$HOME/download\"; kill -TERM 0 ;; esac\n")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	output, err := cmd.CombinedOutput()
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, string(output), test.ShouldContainSubstring, "Downloading graft-")
+	test.That(t, string(output), test.ShouldNotContainSubstring, "Verifying")
+
+	// A script that called it only stops on Ctrl-C if the signal ended this one.
+	status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	test.That(t, ok, test.ShouldBeTrue)
+	test.That(t, status.Signal(), test.ShouldEqual, syscall.SIGTERM)
+
+	download, err := os.ReadFile(filepath.Join(dir, "download"))
+	test.That(t, err, test.ShouldBeNil)
+
+	_, err = os.Stat(filepath.Dir(string(download)))
+	test.That(t, os.IsNotExist(err), test.ShouldBeTrue)
 }
