@@ -436,3 +436,26 @@ true`)
 		})
 	}
 }
+
+func TestActivationRunsNoForwardedCommands(t *testing.T) {
+	for _, shell := range []string{shellBash, shellZsh, shellFish} {
+		t.Run(shell, func(t *testing.T) {
+			home := t.TempDir()
+			activate := activateFakeGraft(t, shell, home)
+
+			forwarded := filepath.Join(home, "forwarded")
+			test.That(t, os.Mkdir(forwarded, 0o700), test.ShouldBeNil)
+
+			for _, name := range []string{"printenv", "mkdir", "touch", "sh"} {
+				script := "#!/bin/sh\necho ${0##*/} >> ~/ran\n"
+				test.That(t, os.WriteFile(filepath.Join(forwarded, name), []byte(script), 0o700), test.ShouldBeNil) //nolint:gosec
+			}
+
+			output := runActivatedShell(t, shell, home, activate+`
+cp ~/forwarded/* $_GC_SHIMS_PATH
+$INNER_SHELL -c '`+activate+`
+cat ~/ran; test -e $_GC_SHIMS_PATH/../activated && echo activated'`)
+			test.That(t, output, test.ShouldEqual, "activated\n")
+		})
+	}
+}
