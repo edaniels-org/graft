@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -243,14 +244,27 @@ func TestCommandExitStatusAfterSignal(t *testing.T) {
 	binDir := t.TempDir()
 	test.That(t, os.WriteFile(filepath.Join(binDir, "mise"), []byte("#!/bin/sh\necho \"export HOOK_DIR=$PWD\"\n"), ExecFilePerms),
 		test.ShouldBeNil)
-	// Perl can handle a SIGINT that is ignored when it starts, as it is for a program in the background.
-	test.That(t, os.WriteFile(filepath.Join(binDir, "server"), []byte(`#!/usr/bin/perl
+	// Perl can handle a SIGINT that is ignored when it starts, as it is for a program in the background. The server waits for
+	// the lock of its file before it ends.
+	serverPath := filepath.Join(binDir, "server")
+	test.That(t, os.WriteFile(serverPath, []byte(`#!/usr/bin/perl
 $| = 1;
-$SIG{INT} = $SIG{TERM} = sub { print "x" x $ARGV[1] if $ARGV[1]; exit $ARGV[0] };
-$SIG{USR1} = sub { exit 9 };
+sub signaled { open(my $server, "<", $0) or die "open: $!"; flock($server, 1) or die "lock: $!" }
+$SIG{INT} = $SIG{TERM} = sub {
+	signaled();
+	if ($ARGV[0] eq "INT") { $SIG{INT} = "DEFAULT"; kill INT => $$; return }
+	print "x" x $ARGV[1] if $ARGV[1];
+	exit $ARGV[0];
+};
+$SIG{USR1} = sub { signaled(); exit 9 };
 print STDERR "up\n";
 sleep 1 while 1;
 `), ExecFilePerms), test.ShouldBeNil)
+
+	server, err := os.Open(serverPath)
+	test.That(t, err, test.ShouldBeNil)
+	t.Cleanup(func() { server.Close() })
+
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, shellPath := range slices.Compact(append(findShellPaths(t, "bash", "zsh"), "/bin/bash")) {
@@ -265,7 +279,7 @@ sleep 1 while 1;
 				{"killed half-way", "server 0; echo second", []string{SignalTerminate}, "", 143},
 				{"program with a status of its own", "server 42; echo second", []string{SignalTerminate}, "", 143},
 				{"last program", "server 42", []string{SignalTerminate}, "", 42},
-				{"program that ends from SIGINT", "sh -c 'echo up >&2; exec sleep 300'; echo second", []string{SignalInterrupt}, "", 130},
+				{"program that ends from SIGINT", "server INT; echo second", []string{SignalInterrupt}, "", 130},
 				{"waiting builtin", "echo up >&2; read line", []string{SignalTerminate}, "", 143},
 				{"background program", "server 0 & wait", []string{SignalTerminate}, "", 143},
 				{"output read by the shell", "out=$(server 0 200000); echo second", []string{SignalTerminate}, "", 143},
@@ -295,7 +309,20 @@ sleep 1 while 1;
 						test.That(t, err, test.ShouldBeNil)
 						waitForSleepingShell(t, cmd.PID(), tc.name == "waiting builtin" || tc.name == "EXIT trap")
 						logGroup(t, cmd.PID(), "before "+signal)
-						test.That(t, cmd.Signal(signal), test.ShouldBeNil)
+
+						// macOS signals the processes of a group one after the other, so the shell could see the server end
+						// before it gets the signal itself. Linux signals them all at once.
+						if runtime.GOOS == osDarwin {
+							test.That(t, syscall.Flock(int(server.Fd()), syscall.LOCK_EX), test.ShouldBeNil)
+						}
+
+						err = cmd.Signal(signal)
+
+						if runtime.GOOS == osDarwin {
+							test.That(t, syscall.Flock(int(server.Fd()), syscall.LOCK_UN), test.ShouldBeNil)
+						}
+
+						test.That(t, err, test.ShouldBeNil)
 						logGroup(t, cmd.PID(), "after "+signal)
 					}
 
