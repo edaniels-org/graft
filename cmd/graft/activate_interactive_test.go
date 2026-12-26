@@ -273,6 +273,19 @@ complete_line() { words=(${(z)1}); CURRENT=$#words; _graft; }
 	}
 
 	test.That(t, generateCompletion(shellFish, "graft"), test.ShouldNotContainSubstring, "(eval")
+
+	t.Run(shellFish, func(t *testing.T) {
+		home := t.TempDir()
+		output := runActivatedShell(t, shellFish, home, testGraftBinary+` activate fish | source
+function env; end # as if it was forwarded
+function complete_line; echo "completed=["(complete -C $argv[1] | string replace -r '\t.*' '')"]"; end
+`+lines)
+		test.That(t, strings.Count(output, "completed=[--dest-dir]"), test.ShouldEqual, 2)
+
+		made, err := filepath.Glob(filepath.Join(home, "made*"))
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, made, test.ShouldBeEmpty)
+	})
 }
 
 func TestActivateKeepsAnotherGr(t *testing.T) {
