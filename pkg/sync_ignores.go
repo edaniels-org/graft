@@ -69,7 +69,7 @@ func resetSyncIgnores(fromLocal string) error {
 
 // ignoresNotes returns what the user should know if .gitignore ignores less than the saved patterns.
 func ignoresNotes(fromLocal string) []string {
-	ignores, _ := parseGitignoreToMutagenIgnores(fromLocal) //nolint:errcheck // one that can not be read has no rules
+	ignores, _, _ := parseGitignore(fromLocal) //nolint:errcheck // one that can not be read has no rules
 	if !ignoresLess(ignores, savedSyncIgnores(fromLocal)) {
 		return nil
 	}

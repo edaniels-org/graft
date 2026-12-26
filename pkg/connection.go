@@ -128,6 +128,8 @@ type Connection struct {
 	fwdList          []ForwardCommandIntent
 	envFwdList       []string
 	synchronizations map[string]activeSync
+	// failedSyncs are the synchronizations that could not be set up, by local directory, until they are.
+	failedSyncs map[string]*graftv1.SyncStatus
 	// awaitedSync is set from before the connection is up until its first sync is, if one was announced.
 	awaitedSync *announcedSync
 	// requested is the destination that was asked for, before the ssh config resolved it. Guarded by the
@@ -146,6 +148,7 @@ func newConnection(daemon *remoteDaemon, name, localRoot, remoteRoot string, bac
 		background:       background,
 		syncMu:           newContextMutex(),
 		synchronizations: map[string]activeSync{},
+		failedSyncs:      map[string]*graftv1.SyncStatus{},
 	}
 	conn.daemon.Store(daemon)
 	conn.closing, conn.close = context.WithCancelCause(context.Background())
@@ -954,6 +957,7 @@ func (conn *Connection) recordSync(fromLocal string, entry activeSync) error {
 	if !closed {
 		conn.synchronizations[fromLocal] = entry
 		conn.awaitedSync = nil
+		clear(conn.failedSyncs) // reconcile lists again what it still can not set up
 	}
 
 	conn.mu.Unlock()
@@ -971,6 +975,30 @@ func (conn *Connection) recordSync(fromLocal string, entry activeSync) error {
 	}
 
 	return nil
+}
+
+// noteFailedSync makes graft status show a sync that could not be set up. One that the user asked for by hand has said so
+// already, and nothing sets it up later, so it only counts if graft connect announced it.
+func (conn *Connection) noteFailedSync(intent SynchronizationIntent, err error, byHand bool) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	if _, active := conn.synchronizations[intent.FromLocal]; active || byHand && conn.awaitedSync == nil {
+		return
+	}
+
+	conn.failedSyncs[intent.FromLocal] = &graftv1.SyncStatus{
+		FromLocal: intent.FromLocal, ToRemote: intent.ToRemote, SyncInclude: intent.SyncInclude,
+		Status: "Not set up", LastError: reasonText(err.Error()),
+	}
+}
+
+// failedSyncStatuses returns the synchronizations that could not be set up.
+func (conn *Connection) failedSyncStatuses() []*graftv1.SyncStatus {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	return slices.Collect(maps.Values(conn.failedSyncs))
 }
 
 // forgetSync pauses the sync of the given local directory, if there is one, and

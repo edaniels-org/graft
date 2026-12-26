@@ -770,6 +770,7 @@ func (srv *Server) reconcileSyncs(ctx context.Context, conn *Connection, conf Co
 		if err != nil {
 			slog.WarnContext(ctx, "reconcile: error establishing synchronization",
 				"name", conf.Name, "from", intent.FromLocal, "to", intent.ToRemote, "error", err)
+			conn.noteFailedSync(intent, err, false)
 
 			continue
 		}

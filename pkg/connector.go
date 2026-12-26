@@ -105,8 +105,11 @@ const maxCommandOutput = 16 << 20
 // connections that are down, and one message has room for 4 MiB.
 const maxReasonLength = 4 << 10
 
-// reasonText returns the end of a text that is too long for an error.
+// reasonText returns a text of the remote as an error can have it: printable, and only the end if it is too long. A message
+// with text that is not UTF-8 can not be sent.
 func reasonText(text string) string {
+	text = Printable(text)
+
 	if len(text) <= maxReasonLength {
 		return text
 	}
