@@ -1,9 +1,13 @@
 package graft
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -349,4 +353,46 @@ func TestCommandEndsIfItsClientLeavesWhileItStarts(t *testing.T) {
 			t.Fatalf("the command goes on with %s", persistence)
 		}
 	}
+}
+
+func TestConnectionsExtractTheSameBinaryAtOnce(t *testing.T) {
+	t.Setenv("GRAFT_CACHE_HOME", t.TempDir())
+
+	const callers = 32
+
+	binData := bytes.Repeat([]byte("graft"), 1<<18)
+	start := make(chan struct{})
+	paths := make([]string, callers)
+	contents := make([][]byte, callers)
+	errs := make([]error, callers)
+
+	var wg sync.WaitGroup
+	for idx := range callers {
+		wg.Go(func() {
+			<-start
+
+			paths[idx], errs[idx] = extractEmbeddedBinary("linux", "arm64", binData)
+			if errs[idx] == nil {
+				// a caller uploads the file as soon as it has the path
+				contents[idx], errs[idx] = os.ReadFile(paths[idx])
+			}
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	for idx := range callers {
+		test.That(t, errs[idx], test.ShouldBeNil)
+		test.That(t, paths[idx], test.ShouldEqual, paths[0])
+		test.That(t, bytes.Equal(contents[idx], binData), test.ShouldBeTrue)
+	}
+
+	info, err := os.Stat(paths[0])
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, info.Mode().Perm()&0o100, test.ShouldNotEqual, 0)
+
+	entries, err := os.ReadDir(filepath.Dir(paths[0]))
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, len(entries), test.ShouldEqual, 1)
 }
