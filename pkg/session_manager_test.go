@@ -583,6 +583,32 @@ func TestClientShowsForwardsOfSeveralConnections(t *testing.T) {
 		"dev is reconnecting, so make fails until it is connected\nalso forwarded by build (as build-make)\n")
 }
 
+// A shell leaves its directory in a file if the daemon does not answer.
+func TestDaemonTakesUnansweredCWD(t *testing.T) {
+	rootA, rootB := t.TempDir(), t.TempDir()
+	connA, connB := newTestConnection("connA", rootA), newTestConnection("connB", rootB)
+	mgr, _ := newTestSessionManager(t, map[string]*Connection{"connA": connA, "connB": connB})
+	_, prompt := newTestShell(t, mgr, rootA)
+
+	unanswered := filepath.Join(SessionPathFromRoot(mgr.rootPath, strconv.FormatUint(testSessionPID, 10)), UnansweredCWDFileName)
+	test.That(t, os.WriteFile(unanswered, []byte(rootB), 0o600), test.ShouldBeNil)
+
+	// The report of before comes late.
+	stoppedWaiting, cancel := context.WithCancel(t.Context())
+	cancel()
+	test.That(t, mgr.UpdateSessionCWD(stoppedWaiting, testSessionPID, rootA), test.ShouldNotBeNil)
+
+	mgr.tick(t.Context(), 0)
+	test.That(t, prompt(), test.ShouldEqual, "connB")
+	test.That(t, localPathExists(unanswered), test.ShouldBeFalse)
+
+	// What the shell reports later counts.
+	test.That(t, os.WriteFile(unanswered, []byte(rootB), 0o600), test.ShouldBeNil)
+	test.That(t, mgr.UpdateSessionCWD(t.Context(), testSessionPID, rootA), test.ShouldBeNil)
+	mgr.tick(t.Context(), 0)
+	test.That(t, prompt(), test.ShouldEqual, "connA")
+}
+
 // firstConnectRequests are the requests that need a connection, by name or as that of the directory.
 var firstConnectRequests = map[string]func(ctx context.Context, srv *Server, cwd string) error{
 	"run by name": func(ctx context.Context, srv *Server, cwd string) error {

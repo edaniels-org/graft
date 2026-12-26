@@ -32,20 +32,23 @@ var reportCwdCmd = &cobra.Command{
 const (
 	// reportCwdTimeout is how long a prompt waits for a daemon that does not answer.
 	reportCwdTimeout = 500 * time.Millisecond
-	// reportCwdPause is how long the prompts after that one do not wait at all.
+	// reportCwdPause is how long the prompts after that one do not wait at all, unless the daemon answers again before.
 	reportCwdPause = 10 * time.Second
 )
 
-// reportCwd tells the daemon the directory of a session. The file "unanswered" in the folder of the session records
-// when the daemon last did not answer in time.
+// reportCwd tells the daemon the directory of a session. If the daemon did not answer in time, a file in the folder of the
+// session has the last directory since then. The daemon takes it from there once it works again, and removes the file.
 func reportCwd(ctx context.Context, pid uint64, cwd string) error {
 	sessionPath, err := graft.SessionPath(pid)
 	if err != nil {
 		return errors.Wrap(err)
 	}
 
-	unanswered := filepath.Join(sessionPath, "unanswered")
+	unanswered := filepath.Join(sessionPath, graft.UnansweredCWDFileName)
 	if info, statErr := os.Stat(unanswered); statErr == nil && time.Since(info.ModTime()).Abs() < reportCwdPause {
+		errors.Unchecked(os.WriteFile(unanswered, []byte(cwd), graft.FilePerms))
+		errors.Unchecked(os.Chtimes(unanswered, time.Time{}, info.ModTime())) // the pause is not longer for that
+
 		return errors.New("the daemon did not answer a moment ago")
 	}
 
@@ -54,7 +57,7 @@ func reportCwd(ctx context.Context, pid uint64, cwd string) error {
 
 	err = sendCwd(ctx, pid, cwd)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		errors.Unchecked(os.WriteFile(unanswered, []byte("\n"), graft.FilePerms))
+		errors.Unchecked(os.WriteFile(unanswered, []byte(cwd), graft.FilePerms))
 	}
 
 	return err
