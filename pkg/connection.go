@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1553,19 +1552,23 @@ func extractEmbeddedBinary(osName, archName string, binData []byte) (string, err
 		return binPath, nil
 	}
 
-	if err := os.MkdirAll(versionedCacheDir, DirPerms); err != nil {
+	if err = os.MkdirAll(versionedCacheDir, DirPerms); err != nil {
 		return "", errors.WrapPrefix(err, "error creating cache directory")
 	}
 
-	// Write to temp file then rename for atomicity; include PID to avoid races
-	tmpPath := binPath + ".tmp." + strconv.Itoa(os.Getpid())
+	// other connections may be extracting the same binary
+	tmpDir, err := os.MkdirTemp(versionedCacheDir, binName+".tmp.")
+	if err != nil {
+		return "", errors.WrapPrefix(err, "error creating temporary directory")
+	}
+	defer os.RemoveAll(tmpDir)
+
+	tmpPath := filepath.Join(tmpDir, binName)
 	if err := os.WriteFile(tmpPath, binData, ExecFilePerms); err != nil {
 		return "", errors.WrapPrefix(err, "error writing binary")
 	}
 
 	if err := os.Rename(tmpPath, binPath); err != nil {
-		os.Remove(tmpPath)
-
 		return "", errors.WrapPrefix(err, "error renaming binary")
 	}
 
